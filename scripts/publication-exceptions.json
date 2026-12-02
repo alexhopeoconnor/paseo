@@ -72,6 +72,12 @@
     "reason": "The exact 0.17.6-workstation.2 ASAR repeats the reviewed public Anthropic SDK 0.3.326 bridge.mjs table literal. The whole member (f230ea93ce198da102556cc3a34e84f38c41041dd76c8d69d436ce2a64e4fd42), flagged line and byte offsets match the independently reviewed prior payload; aggregate fragment scanning reports the same additional match. This exception pins only this emitted archive and rule."
   },
   {
+    "path": "package.deb!data.tar.xz!opt/Paseo/resources/app.asar",
+    "sha256": "a95c3a5defbc825f647cc50c5b3694ee0d96965e2a4d1e22385cc55897af047e",
+    "rule": "generic-api-key",
+    "reason": "Both findings on aggregate line 21146 map to the public Anthropic SDK 0.3.326 bridge.mjs table literal. The member SHA-256 f230ea93ce198da102556cc3a34e84f38c41041dd76c8d69d436ce2a64e4fd42, complete line SHA-256 ac82f4b2bbb48e05c14f943da443c73fac5d9fc88336891ca5e2760de6c1987a and member-relative offset 689849 match the reviewed 0.17.6 archive. Applies only to this emitted ASAR."
+  },
+  {
     "path": "package.deb!data.tar.xz!opt/Paseo/resources/app.asar!node_modules/zod/src/v4/mini/tests/string.test.ts",
     "sha256": "efb9ef22f2179e700a2033edd4e1e03a6fe4f6b95fa4bc0bd29223065e1ec0a0",
     "rule": "jwt",
