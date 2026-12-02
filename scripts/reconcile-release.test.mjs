@@ -221,6 +221,55 @@ test("reconcileRelease updates changelogs, F-Droid files, and versions only when
   }
 });
 
+test("reconcileRelease leaves an independent workspace outside the release train", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "reconcile-independent-"));
+  try {
+    writeFileSync(path.join(dir, "CHANGELOG.md"), MAIN_CHANGELOG_WITH_BETA);
+    writeFileSync(
+      path.join(dir, "CHANGELOG.zh-CN.md"),
+      "# Changelog\n\n## 0.17.0-beta.1 - 2026-11-19\n\n- 旧内容\n",
+    );
+    writeFileSync(
+      path.join(dir, "package.json"),
+      `${JSON.stringify({ name: "paseo", version: "0.17.0", workspaces: ["packages/workflows"] }, null, 2)}\n`,
+    );
+    writeFileSync(
+      path.join(dir, "package-lock.json"),
+      `${JSON.stringify(
+        {
+          name: "paseo",
+          version: "0.17.0",
+          packages: {
+            "": { version: "0.17.0" },
+            "packages/workflows": { name: "@getpaseo/workflows", version: "0.1.0" },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+
+    const ranCommands = [];
+    const result = reconcileRelease(
+      { tag: "v0.17.0", cwd: dir },
+      {
+        getFdroidVersionCodes: () => [],
+        readTagFile: () =>
+          "# Changelog\n\n## 0.17.0 - 2026-11-22\n\n- Shipped.\n\n## 0.16.2 - 2026-11-18\n",
+        verifyTag: () => {},
+        runNpm(args) {
+          ranCommands.push(args);
+        },
+      },
+    );
+
+    assert.equal(result.versionUpdated, false);
+    assert.deepEqual(ranCommands, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("reconcileRelease retries version sync and lockfile install when a prior run failed before updating package-lock.json", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "reconcile-retry-"));
   try {

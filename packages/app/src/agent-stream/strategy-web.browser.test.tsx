@@ -22,10 +22,35 @@ function row(index: number, height = ROW_HEIGHT): Extract<StreamItem, { kind: "u
   };
 }
 
+function assistantRow(
+  index: number,
+  height = ROW_HEIGHT,
+): Extract<StreamItem, { kind: "assistant_message" }> {
+  return {
+    kind: "assistant_message",
+    id: `assistant-${index}`,
+    text: String(height),
+    timestamp: new Date(`2026-04-20T00:00:${String(index % 60).padStart(2, "0")}.000Z`),
+  };
+}
+
+function thoughtRow(index: number, height = ROW_HEIGHT): Extract<StreamItem, { kind: "thought" }> {
+  return {
+    kind: "thought",
+    id: `thought-${index}`,
+    text: String(height),
+    status: "ready",
+    timestamp: new Date(`2026-04-20T00:00:${String(index % 60).padStart(2, "0")}.000Z`),
+  };
+}
+
 const rowStyleByHeight = new Map<number, { height: number }>();
 
 function renderRow(item: StreamItem) {
-  const height = item.kind === "user_message" ? Number(item.text) : ROW_HEIGHT;
+  const height =
+    item.kind === "user_message" || item.kind === "assistant_message" || item.kind === "thought"
+      ? Number(item.text)
+      : ROW_HEIGHT;
   let style = rowStyleByHeight.get(height);
   if (!style) {
     style = { height };
@@ -57,18 +82,30 @@ type OlderHistoryInput = Pick<
 interface MountTimelineOptions {
   olderHistory?: OlderHistoryInput;
   isMobileBreakpoint?: boolean;
+  historyVirtualized?: StreamItem[];
+  viewportHeight?: number;
 }
 
 function mountTimeline(
   historyMounted: StreamItem[],
-  { olderHistory, isMobileBreakpoint = true }: MountTimelineOptions = {},
+  {
+    olderHistory,
+    isMobileBreakpoint = true,
+    historyVirtualized = [],
+    viewportHeight = VIEWPORT_HEIGHT,
+  }: MountTimelineOptions = {},
 ) {
+  host.style.height = `${viewportHeight}px`;
   const strategy = createWebStreamStrategy({ isMobileBreakpoint });
   const viewportRef = React.createRef<StreamViewportHandle>();
-  const input: StreamRenderInput = {
+  let currentInput: StreamRenderInput = {
     agentId: "agent",
-    segments: { historyVirtualized: [], historyMounted, liveHead: [] },
-    boundary: { hasVirtualizedHistory: false, hasMountedHistory: true, hasLiveHead: false },
+    segments: { historyVirtualized, historyMounted, liveHead: [] },
+    boundary: {
+      hasVirtualizedHistory: historyVirtualized.length > 0,
+      hasMountedHistory: historyMounted.length > 0,
+      hasLiveHead: false,
+    },
     renderers: {
       renderHistoryVirtualizedRow: renderRow,
       renderHistoryMountedRow: renderRow,
@@ -91,8 +128,23 @@ function mountTimeline(
     contentMaxWidth: DEFAULT_CONTENT_MAX_WIDTH,
     ...olderHistory,
   };
-  const render = (segments: Partial<StreamRenderInput["segments"]>) =>
-    root.render(strategy.render({ ...input, segments: { ...input.segments, ...segments } }));
+  const render = (
+    segments: Partial<StreamRenderInput["segments"]>,
+    overrides: Partial<Omit<StreamRenderInput, "segments">> = {},
+  ) => {
+    const nextSegments = { ...currentInput.segments, ...segments };
+    currentInput = {
+      ...currentInput,
+      ...overrides,
+      segments: nextSegments,
+      boundary: {
+        hasVirtualizedHistory: nextSegments.historyVirtualized.length > 0,
+        hasMountedHistory: nextSegments.historyMounted.length > 0,
+        hasLiveHead: nextSegments.liveHead.length > 0,
+      },
+    };
+    root.render(strategy.render(currentInput));
+  };
   act(() => render({}));
 
   const scrollContainer = host.querySelector<HTMLElement>('[data-testid="agent-chat-scroll"]');
@@ -104,9 +156,12 @@ function mountTimeline(
   };
 
   return {
-    render: (segments: Partial<StreamRenderInput["segments"]>) => act(() => render(segments)),
+    render: (
+      segments: Partial<StreamRenderInput["segments"]>,
+      overrides?: Partial<Omit<StreamRenderInput, "segments">>,
+    ) => act(() => render(segments, overrides)),
     retarget: (agentId: string, segments: Partial<StreamRenderInput["segments"]>) => {
-      input.agentId = agentId;
+      currentInput.agentId = agentId;
       act(() => render(segments));
     },
     hold: (rowId: string, apply: () => void, triggerEdge: DisclosureTriggerEdge = "top") =>
@@ -142,13 +197,25 @@ function mountTimeline(
         scrollContainer.dispatchEvent(new Event("scroll"));
       }),
     // Resize observers and the hold's settle run on animation frames.
-    settle: () =>
+    settle: (frames = 4) =>
       act(async () => {
-        for (let frame = 0; frame < 4; frame += 1) {
+        for (let frame = 0; frame < frames; frame += 1) {
           await new Promise((resolve) => requestAnimationFrame(resolve));
         }
       }),
   };
+}
+
+// Firefox keeps fractional layout rects while its scroll offsets round, so a preserved
+// position can differ by the strategy's own 0.5px correction threshold. Chromium snaps to
+// whole pixels and stays exact; assert the contract instead of one engine's rounding.
+const POSITION_TOLERANCE_PX = 0.5;
+
+function expectPosition(actual: number, expected: number): void {
+  expect(
+    Math.abs(actual - expected),
+    `expected ${actual} to be within ${POSITION_TOLERANCE_PX}px of ${expected}`,
+  ).toBeLessThanOrEqual(POSITION_TOLERANCE_PX);
 }
 
 async function expectTimelineKeepsFollowingAfterIgnoredPageUp(
@@ -190,7 +257,7 @@ describe("web disclosure hold", () => {
       await timeline.settle();
 
       expect(timeline.scrollTop()).toBe(offset);
-      expect(timeline.rowTop("message-64")).toBe(readingTop);
+      expectPosition(timeline.rowTop("message-64"), readingTop);
     },
   );
 
@@ -220,7 +287,7 @@ describe("web disclosure hold", () => {
       });
       await timeline.settle();
 
-      expect(timeline.rowTop("message-64")).toBe(readingTop);
+      expectPosition(timeline.rowTop("message-64"), readingTop);
     },
   );
 
@@ -292,11 +359,11 @@ describe("web disclosure hold", () => {
       timeline.render({ historyMounted: [...history.slice(0, 5), row(7, 200), history[5]!] }),
     );
     await timeline.settle();
-    expect(timeline.rowTop("message-5")).toBe(triggerTop);
+    expectPosition(timeline.rowTop("message-5"), triggerTop);
 
     timeline.render({ liveHead: [row(8)] });
     await timeline.settle();
-    expect(timeline.rowTop("message-5")).toBe(triggerTop);
+    expectPosition(timeline.rowTop("message-5"), triggerTop);
   });
 
   it("keeps the trigger's top when its row grows while following output", async () => {
@@ -309,7 +376,7 @@ describe("web disclosure hold", () => {
       timeline.render({ historyMounted: [...history.slice(0, 4), row(5, 240), history[5]!] }),
     );
     await timeline.settle();
-    expect(timeline.rowTop("message-5")).toBe(triggerTop);
+    expectPosition(timeline.rowTop("message-5"), triggerTop);
   });
 
   // A long message's show more sits under the text it opens, on the bottom edge of its row.
@@ -325,11 +392,11 @@ describe("web disclosure hold", () => {
       "bottom",
     );
     await timeline.settle();
-    expect(timeline.rowBottom("message-5")).toBe(triggerBottom);
+    expectPosition(timeline.rowBottom("message-5"), triggerBottom);
 
     timeline.hold("message-5", () => timeline.render({ historyMounted: history }), "bottom");
     await timeline.settle();
-    expect(timeline.rowBottom("message-5")).toBe(triggerBottom);
+    expectPosition(timeline.rowBottom("message-5"), triggerBottom);
   });
 
   it("keeps the bottom of a bottom-trigger row through show more and show less when scrolled up", async () => {
@@ -347,7 +414,7 @@ describe("web disclosure hold", () => {
 
       timeline.hold(`message-${index}`, () => timeline.render({ historyMounted: grown }), "bottom");
       await timeline.settle();
-      expect(timeline.rowBottom(`message-${index}`)).toBe(triggerBottom);
+      expectPosition(timeline.rowBottom(`message-${index}`), triggerBottom);
 
       timeline.hold(
         `message-${index}`,
@@ -355,7 +422,7 @@ describe("web disclosure hold", () => {
         "bottom",
       );
       await timeline.settle();
-      expect(timeline.rowBottom(`message-${index}`)).toBe(triggerBottom);
+      expectPosition(timeline.rowBottom(`message-${index}`), triggerBottom);
     }
   });
 
@@ -527,5 +594,150 @@ describe("web history start", () => {
     await timeline.settle();
 
     expect(olderHistoryLoads).toBe(1);
+  });
+});
+
+describe("web virtualizer reconcile stability", () => {
+  it("settles without nested update loops when virtualized rows grow far past estimates above a mounted anchor", async () => {
+    const mounted = Array.from({ length: 10 }, (_, index) => row(500 + index));
+    const timeline = mountTimeline(mounted, { viewportHeight: 200 });
+    await timeline.settle();
+    timeline.scrollUp(200);
+    await timeline.settle();
+    const readingTop = timeline.rowTop("message-500");
+
+    const virtualized = Array.from({ length: 500 }, (_, index) => thoughtRow(index, 800));
+    timeline.render({ historyVirtualized: virtualized, historyMounted: mounted });
+    await timeline.settle();
+
+    expectPosition(timeline.rowTop("message-500"), readingTop);
+    expectPosition(timeline.rowBottom("thought-499"), readingTop);
+  });
+
+  it("does not overflow React update depth via reconcileReadingPosition when growing virtualized rows reach the start on desktop", async () => {
+    const mounted = Array.from({ length: 10 }, (_, index) => row(400 + index));
+    const timeline = mountTimeline(mounted, {
+      viewportHeight: 200,
+      isMobileBreakpoint: false,
+    });
+    await timeline.settle();
+    timeline.scrollUp(200);
+    await timeline.settle();
+    const readingTop = timeline.rowTop("message-400");
+
+    const virtualized = Array.from({ length: 170 }, (_, index) => thoughtRow(index, 800));
+    timeline.render({ historyVirtualized: virtualized, historyMounted: mounted });
+    await timeline.settle();
+
+    expectPosition(timeline.rowTop("message-400"), readingTop);
+    expectPosition(timeline.rowBottom("thought-169"), readingTop);
+  });
+
+  it("does not runaway-loop when unmeasured virtualized rows shrink near the bottom of a long chat", async () => {
+    const virtualized = Array.from({ length: 2000 }, (_, index) => assistantRow(index, 20));
+    const mounted = Array.from({ length: 10 }, (_, index) => row(2000 + index, 40));
+    const timeline = mountTimeline(mounted, {
+      historyVirtualized: virtualized,
+      viewportHeight: 600,
+    });
+    await timeline.settle(10);
+    timeline.scrollUp(120);
+    await timeline.settle(10);
+
+    const readingTop = timeline.rowTop("message-2000");
+    timeline.render({}, { contentMaxWidth: 360 });
+    await timeline.settle(10);
+
+    expectPosition(timeline.rowTop("message-2000"), readingTop);
+    expectPosition(timeline.rowBottom("assistant-1999"), readingTop);
+    expectPosition(timeline.rowTop("assistant-1990"), readingTop - 200);
+  });
+
+  it("keeps a mounted anchor near the bottom when prepended virtualized rows shrink below estimate", async () => {
+    const mounted = Array.from({ length: 10 }, (_, index) => row(40 + index, 40));
+    const timeline = mountTimeline(mounted, { viewportHeight: 200 });
+    await timeline.settle();
+    timeline.scrollUp(60);
+    await timeline.settle();
+    const readingTop = timeline.rowTop("message-44");
+
+    const virtualized = Array.from({ length: 40 }, (_, index) => assistantRow(index, 40));
+    timeline.render({ historyVirtualized: virtualized, historyMounted: mounted });
+    await timeline.settle();
+
+    expectPosition(timeline.rowTop("message-44"), readingTop);
+    expect(timeline.rowBottom("assistant-39")).toBe(timeline.rowTop("message-40"));
+  });
+
+  it("settles across frames without hitting React update depth limits for hundreds of tiny virtualized rows", async () => {
+    const mounted = Array.from({ length: 4 }, (_, index) => row(800 + index, 40));
+    const virtualized = Array.from({ length: 800 }, (_, index) => assistantRow(index, 2));
+    const timeline = mountTimeline(mounted, {
+      historyVirtualized: virtualized,
+      viewportHeight: 1200,
+    });
+    await timeline.settle(16);
+    expect(timeline.distanceFromEnd()).toBeLessThanOrEqual(1);
+
+    const readingTop = timeline.rowTop("message-800");
+    timeline.hold("message-800", () => timeline.render({}, { contentMaxWidth: 360 }));
+    await timeline.settle(16);
+
+    expectPosition(timeline.rowTop("message-800"), readingTop);
+    expectPosition(timeline.rowBottom("assistant-799"), readingTop);
+    expectPosition(timeline.rowTop("assistant-700"), readingTop - 200);
+  });
+
+  it("resumes following when a layout commit precedes the scroll event at the bottom", async () => {
+    const mounted = Array.from({ length: 10 }, (_, index) => row(index, 40));
+    const timeline = mountTimeline(mounted, { viewportHeight: 200 });
+    await timeline.settle();
+    timeline.scrollUp(120);
+    await timeline.settle();
+
+    timeline.scrollTo(1000);
+    timeline.render({ historyMounted: [...mounted] });
+    await timeline.settle();
+
+    timeline.render({ liveHead: [row(10, 40)] });
+    await timeline.settle();
+
+    expect(timeline.distanceFromEnd()).toBe(0);
+  });
+
+  it("mounts the top of a newly virtualized block when all history fits in the viewport", async () => {
+    const timeline = mountTimeline([row(99, 40)], {
+      viewportHeight: 1200,
+      isMobileBreakpoint: false,
+    });
+    await timeline.settle();
+
+    timeline.render({
+      historyVirtualized: Array.from({ length: 24 }, (_, index) => thoughtRow(index, 40)),
+    });
+    await timeline.settle();
+
+    expect(timeline.scrollTop()).toBe(0);
+    expect(timeline.rowTop("thought-0")).toBe(48);
+    expect(timeline.rowTop("message-99")).toBe(48 + 24 * 40);
+  });
+
+  it("mounts the top of a newly virtualized block when a mounted row shrinks in the same commit", async () => {
+    const timeline = mountTimeline([row(99, 1100)], {
+      viewportHeight: 1200,
+      isMobileBreakpoint: false,
+    });
+    await timeline.settle();
+    expect(timeline.scrollTop()).toBe(0);
+
+    timeline.render({
+      historyVirtualized: Array.from({ length: 24 }, (_, index) => thoughtRow(index, 40)),
+      historyMounted: [row(99, 40)],
+    });
+    await timeline.settle();
+
+    expect(timeline.scrollTop()).toBe(0);
+    expect(timeline.rowTop("message-99")).toBe(1008);
+    expect(timeline.rowTop("thought-0")).toBe(48);
   });
 });

@@ -246,6 +246,9 @@ export const ru: TranslationResources = {
       searchPlaceholder: "Поиск режимов...",
       selectWithValue: "Выбрать режим агента ({{value}})",
     },
+    sheet: {
+      title: "Настройки агента",
+    },
     hints: {
       thinking: "Режим рассуждений",
       model: "Изменить модель",
@@ -278,6 +281,8 @@ export const ru: TranslationResources = {
       failedToLoad: "Не удалось загрузить агента",
       reconnecting: "Повторное подключение",
       updating: "Обновление сообщений",
+      loadingAgent: "Загрузка агента",
+      loadingHistory: "Загрузка истории агента",
       timelineSyncFailed: "Не удалось обновить историю агента.",
       timelineSyncRetrying: "Повторная попытка…",
       archivingTitle: "Агент перемещается в архив...",
@@ -530,7 +535,20 @@ export const ru: TranslationResources = {
       copyBranchName: "Копировать имя ветки",
       copied: "Скопировано",
     },
+    linkActions: {
+      openInPaseo: "Открыть в Paseo",
+      openInDefaultBrowser: "Открыть в браузере по умолчанию",
+      copyLink: "Копировать ссылку",
+      linkCopiedLabel: "Ссылка",
+    },
     fileActions: {
+      revealInFiles: "Показать в «Файлах»",
+      openInDefaultApp: "Открыть в приложении по умолчанию",
+      pathCopiedLabel: "Путь",
+      relativePathCopiedLabel: "Относительный путь",
+      openInDefaultAppFailed: "Не удалось открыть файл в приложении по умолчанию",
+      outsideWorkspace: "Этот файл находится вне рабочего пространства",
+      notFoundInFiles: "Файл не найден в «Файлах»",
       openFile: "Открыть файл",
       openIn: "Открыть в {{target}}",
       openToSide: "Открыть сбоку",
@@ -563,6 +581,12 @@ export const ru: TranslationResources = {
       },
     },
     fileExplorer: {
+      filter: {
+        placeholder: "Поиск файлов",
+        clear: "Очистить поиск",
+        loading: "Поиск файлов...",
+        empty: "Нет подходящих файлов",
+      },
       sort: {
         name: "Имя",
         modified: "Дата изменения",
@@ -676,6 +700,24 @@ export const ru: TranslationResources = {
         unsupportedProtocol:
           "URL браузера с неподдерживаемым протоколом заблокирован: {{protocol}}",
       },
+      routing: {
+        tooltipHost: "Просмотр через {{hostName}}. Нажмите, чтобы перейти в локальный режим.",
+        tooltipLocal: "Локальный просмотр. Нажмите, чтобы просматривать через {{hostName}}.",
+        switchToLocal: "Переключить маршрутизацию браузера с {{hostName}} на локальную",
+        switchToHost: "Переключить маршрутизацию браузера с локальной на {{hostName}}",
+      },
+      proxy: {
+        connecting: "Подключение к {{hostName}}...",
+        reconnecting: "Повторное подключение к {{hostName}}...",
+        updateTitle: "Обновите {{hostName}}, чтобы просматривать через этот хост",
+        updateDescription: "Этот хост пока не поддерживает проксирование браузера.",
+        routedTitle: "Прокси браузера недоступен для маршрутизируемых хостов",
+        routedDescription: "Подключитесь к хосту напрямую или просматривайте локально.",
+        offlineTitle: "{{hostName}} не в сети",
+        offlineDescription: "Дождитесь повторного подключения хоста или просматривайте локально.",
+        errorTitle: "Не удалось подключить прокси браузера",
+        browseLocally: "Просматривать локально",
+      },
     },
     terminal: {
       hostDisconnected: "Хост не подключён",
@@ -757,7 +799,6 @@ export const ru: TranslationResources = {
         agentIdCopiedLabel: "ID агента",
         terminalIdCopiedLabel: "Идентификатор терминала",
         resumeCommandCopiedLabel: "команда продолжения",
-        filePathCopiedLabel: "Путь к файлу",
         resumeIdUnavailable: "ID возобновления недоступен",
         resumeCommandUnavailable: "Команда возобновления недоступна",
         reloadingAgent: "Перезагрузка агента...",
@@ -1895,6 +1936,11 @@ export const ru: TranslationResources = {
     searchAllPlaceholder: "Поиск по всем моделям...",
     searchPlaceholder: "Поиск моделей...",
     openProviderSettings: "Открыть настройки {{provider}}",
+    searchModelsAndProfilesPlaceholder: "Поиск моделей и профилей...",
+    olderModels: "Старые модели ({{count}})",
+    allModels: "Все модели ({{count}})",
+    olderTag: "Старая",
+    allModelsTag: "Все модели",
   },
   providerCatalog: {
     title: "Добавить провайдера",
@@ -2493,6 +2539,49 @@ export const ru: TranslationResources = {
     },
     notifications: {
       title: "Уведомления",
+      enabled: {
+        label: "Включить уведомления",
+        description: "Получать уведомления от агентов, терминалов и плагинов на этом устройстве",
+        pausedDescription:
+          "Все уведомления, включая уведомления от плагинов, приостановлены на этом устройстве",
+      },
+      events: {
+        title: "События",
+        agentPermission: {
+          label: "Агенту требуется разрешение",
+          description: "Подтверждения, планы и вопросы",
+        },
+        agentError: {
+          label: "Ошибка агента",
+          description: "Когда агент останавливается из-за ошибки",
+        },
+        agentFinished: {
+          label: "Агент завершил работу",
+          description: "Когда агент завершает ход",
+        },
+        terminalNeedsInput: {
+          label: "Терминал ожидает ввода",
+          description: "Когда команда в терминале ждёт ввода",
+        },
+        terminalFinished: {
+          label: "Терминал завершил команду",
+          description: "Когда команда в терминале завершается",
+        },
+      },
+      plugins: {
+        title: "Плагины",
+        enabled: {
+          label: "Уведомления плагинов",
+          description: "Разрешить установленным плагинам отправлять уведомления",
+        },
+        empty: "Установленные плагины появятся здесь, чтобы вы могли отключать их по отдельности",
+      },
+      legacyHostTitle: "Обновите хост для настроек push-уведомлений",
+      legacyHostHint:
+        "Обновите подключённые хосты для синхронизации настроек push-уведомлений с этого устройства",
+      desktop: {
+        title: "Система",
+      },
       permission: "Разрешение на уведомления",
       refreshAccessibility: "Обновить разрешение на уведомления",
       playSound: "Воспроизводить звук",
@@ -2526,7 +2615,7 @@ export const ru: TranslationResources = {
     metadataGeneration: {
       title: "Генерация метаданных",
       description:
-        "Выберите модель, которую Paseo будет использовать для названий рабочих пространств и веток, сообщений коммитов и черновиков PR",
+        "Выберите модель и инструкции, которые Paseo будет использовать для названий рабочих пространств и веток, сообщений коммитов и черновиков PR",
       selection: "Выбор модели",
       automatic: "Автоматически",
       preferred: "Вручную",
@@ -2535,6 +2624,10 @@ export const ru: TranslationResources = {
       model: "Модель",
       modelHint:
         "Используется только эта модель. Если она не сработает, Paseo не будет пробовать другую модель",
+      instructions: "Инструкции",
+      instructionsHint: "Применяются ко всем метаданным, создаваемым на этом хосте",
+      instructionsPlaceholder:
+        "Пример: Пиши на русском языке. Сохраняй единый стиль в названиях и коммитах. Не используй длинное тире.",
       docs: "Документация",
       saveError: "Не удалось обновить настройки генерации метаданных",
     },
@@ -3155,6 +3248,8 @@ export const ru: TranslationResources = {
       },
       agentProfiles: {
         sectionTitle: "Профили агентов",
+        sectionDescription:
+          "Сохраняйте настройки агентов, чтобы быстро выбирать их и позволять агентам использовать их при делегировании задач",
         unavailable: "Подключитесь к этому хосту, чтобы управлять профилями агентов",
         unsupported: "На этом хосте запущен демон, который пока не поддерживает профили агентов",
         emptyState:
@@ -3179,6 +3274,9 @@ export const ru: TranslationResources = {
         featuresLabel: "Функции",
         featureCount: "Функции: {{count}}",
         featureCountOne: "{{count}} функция",
+        systemPromptLabel: "Системный промпт",
+        systemPromptPlaceholder: "Сосредоточься на вёрстке, доступности и дизайн-токенах.",
+        systemPromptHint: "Применяется только к новым агентам",
         notesLabel: "Когда использовать",
         notesPlaceholder: "Используйте для работы над UI — компоненты, макет и токены дизайна.",
         notesHint: "Помогает агентам выбрать этот профиль при запуске другого агента.",
@@ -3354,6 +3452,14 @@ export const ru: TranslationResources = {
         retrying: "Повторная попытка...",
         noSearchMatches: "Ни одна модель не соответствует вашему запросу",
         noneDetected: "Модели не обнаружены",
+        shownInfo:
+          "Отмеченные модели показываются первыми в списках выбора. Поиск по-прежнему находит остальные.",
+        shownCount: "Показаны ({{count}})",
+        allShown: "Показаны все модели",
+        resetShown: "Сбросить",
+        resetShownLabel: "Показывать все модели в списках выбора",
+        shownReset: "Показаны все модели",
+        failedToSaveShown: "Не удалось сохранить показываемые модели",
         noCustom: "Нет пользовательских моделей",
         title: "Модели",
         custom: "Пользовательские модели",

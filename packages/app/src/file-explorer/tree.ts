@@ -2,6 +2,7 @@ import type { ExplorerDirectory, ExplorerEntry } from "@/stores/session-store";
 import type { SortOption } from "@/stores/panel-store/state";
 import { DIRECTORY_LISTING_INVALIDATED, type DirectoryListingResult } from "./directory-listings";
 import { filterVisibleExplorerEntries, isHiddenExplorerPath } from "./visibility";
+import { parentExplorerPath } from "@/utils/explorer-paths";
 
 export const MAX_AUTO_EXPANDED_DIRECTORY_DEPTH = 5;
 
@@ -209,13 +210,16 @@ function sortExplorerEntries(entries: ExplorerEntry[], sortOption: SortOption): 
   return sorted;
 }
 
-/** Load and expand the path to a directory selected outside the tree. */
+/**
+ * Load and expand the path to a directory selected outside the tree, the directory included.
+ * Resolves false when one of those listings cannot be loaded.
+ */
 export async function revealExplorerDirectory(input: {
   directoryPath: string;
   requestDirectoryListing: (path: string) => Promise<DirectoryListingResult>;
   expandPaths: (paths: string[]) => void;
   showHiddenFiles: () => void;
-}): Promise<void> {
+}): Promise<boolean> {
   if (isHiddenExplorerPath(input.directoryPath)) input.showHiddenFiles();
   const paths = ["."];
   if (input.directoryPath !== ".") {
@@ -226,9 +230,43 @@ export async function revealExplorerDirectory(input: {
   }
   for (const path of paths) {
     const directory = await input.requestDirectoryListing(path);
-    if (!directory || directory === DIRECTORY_LISTING_INVALIDATED) return;
+    if (!directory || directory === DIRECTORY_LISTING_INVALIDATED) return false;
   }
   input.expandPaths(paths);
+  return true;
+}
+
+/**
+ * Load and expand the ancestors of an entry selected outside the tree. Resolves false when the
+ * entry is not in its parent's listing.
+ */
+export async function revealExplorerEntry({
+  entryPath,
+  requestDirectoryListing,
+  expandPaths,
+  showHiddenFiles,
+}: {
+  entryPath: string;
+  requestDirectoryListing: (path: string) => Promise<DirectoryListingResult>;
+  expandPaths: (paths: string[]) => void;
+  showHiddenFiles: () => void;
+}): Promise<boolean> {
+  if (isHiddenExplorerPath(entryPath)) showHiddenFiles();
+  const parentPath = parentExplorerPath(entryPath);
+  let found = false;
+  await revealExplorerDirectory({
+    directoryPath: parentPath,
+    expandPaths,
+    showHiddenFiles,
+    requestDirectoryListing: async (path) => {
+      const directory = await requestDirectoryListing(path);
+      if (path === parentPath && directory && directory !== DIRECTORY_LISTING_INVALIDATED) {
+        found = directory.entries.some((entry) => entry.path === entryPath);
+      }
+      return directory;
+    },
+  });
+  return found;
 }
 /**
  * Files Refresh: re-lists the expanded directories (and the root), and drops the cached
@@ -298,45 +336,105 @@ async function requestRevealDirectory(
   }
 }
 
-/**
- * Load and expand a file's ancestor directories without changing the tree's current directory.
- * Answers `missing` when the parent listing still does not contain the path after one re-list.
- */
-export async function revealExplorerFile(input: {
+interface RevealFileInput {
   filePath: string;
   requestDirectoryListing: (
     path: string,
     options?: { recordHistory?: boolean; setCurrentPath?: boolean },
   ) => Promise<DirectoryListingResult>;
   expandPaths: (paths: string[]) => void;
+  /** Also list and expand a directory target, so its children are visible in the same walk. */
+  expandDirectory?: boolean;
   /** Re-checked before expansion so a hidden preference that turned off wins. */
   isVisible?: () => boolean;
   signal?: AbortSignal;
-}): Promise<"revealed" | "missing" | "hidden" | "cancelled"> {
-  const segments = input.filePath.split("/").filter(Boolean);
-  if (segments.length === 0) return "missing";
+}
+
+interface RevealPath {
+  fileName: string;
+  paths: string[];
+  parent: string;
+}
+
+function resolveRevealPath(filePath: string): RevealPath | null {
+  const segments = filePath.split("/").filter(Boolean);
+  if (segments.length === 0) return null;
   const fileName = segments.pop()!;
   const paths = ["."];
   for (let length = 1; length <= segments.length; length += 1) {
     paths.push(segments.slice(0, length).join("/"));
   }
-  const parent = paths[paths.length - 1] ?? ".";
+  return { fileName, paths, parent: paths[paths.length - 1] ?? "." };
+}
+
+async function loadRevealDirectories(
+  input: RevealFileInput,
+  paths: readonly string[],
+): Promise<ExplorerDirectory | "cancelled" | "missing"> {
   let lastDirectory: ExplorerDirectory | null = null;
   for (const path of paths) {
     const directory = await requestRevealDirectory(input, path);
     if (directory === CANCELLED_REVEAL) return "cancelled";
     if (!directory) return "missing";
     lastDirectory = directory;
-    if (path === parent) break;
   }
-  if (!lastDirectory?.entries.some((entry) => entry.name === fileName)) {
-    // A cached parent can predate a just-created file. Re-list once before reporting missing.
-    const directory = await requestRevealDirectory(input, parent);
-    if (directory === CANCELLED_REVEAL) return "cancelled";
-    if (!directory?.entries.some((entry) => entry.name === fileName)) return "missing";
-  }
+  return lastDirectory ?? "missing";
+}
+
+async function findRevealTarget(
+  input: RevealFileInput,
+  lastDirectory: ExplorerDirectory,
+  parent: string,
+  fileName: string,
+): Promise<ExplorerEntry | null | typeof CANCELLED_REVEAL> {
+  const found = lastDirectory.entries.find((entry) => entry.name === fileName);
+  if (found) return found;
+  // A cached parent can predate a just-created file. Re-list once before reporting missing.
+  const directory = await requestRevealDirectory(input, parent);
+  if (directory === CANCELLED_REVEAL) return CANCELLED_REVEAL;
+  return directory?.entries.find((entry) => entry.name === fileName) ?? null;
+}
+
+function revealBlockedStatus(input: RevealFileInput): "cancelled" | "hidden" | null {
   if (input.signal?.aborted) return "cancelled";
   if (input.isVisible && !input.isVisible()) return "hidden";
-  input.expandPaths(paths);
+  return null;
+}
+
+async function expandRevealDirectory(
+  input: RevealFileInput,
+  target: ExplorerEntry,
+  paths: string[],
+): Promise<"cancelled" | "missing" | null> {
+  if (!input.expandDirectory || target.kind !== "directory") return null;
+  const directory = await requestRevealDirectory(input, target.path);
+  if (directory === CANCELLED_REVEAL) return "cancelled";
+  if (!directory) return "missing";
+  paths.push(target.path);
+  return null;
+}
+
+/**
+ * Load and expand an entry's ancestor directories without changing the tree's current directory.
+ * A directory target can also be listed and expanded in the same walk. Answers `missing` when the
+ * parent listing still does not contain the path after one re-list.
+ */
+export async function revealExplorerFile(
+  input: RevealFileInput,
+): Promise<"revealed" | "missing" | "hidden" | "cancelled"> {
+  const request = resolveRevealPath(input.filePath);
+  if (!request) return "missing";
+  const lastDirectory = await loadRevealDirectories(input, request.paths);
+  if (lastDirectory === "cancelled" || lastDirectory === "missing") return lastDirectory;
+  const target = await findRevealTarget(input, lastDirectory, request.parent, request.fileName);
+  if (target === CANCELLED_REVEAL) return "cancelled";
+  if (!target) return "missing";
+  const blocked = revealBlockedStatus(input);
+  if (blocked) return blocked;
+  const expansion = await expandRevealDirectory(input, target, request.paths);
+  if (expansion) return expansion;
+  const finalBlocked = revealBlockedStatus(input);
+  if (finalBlocked) return finalBlocked;
+  input.expandPaths(request.paths);
   return "revealed";
 }

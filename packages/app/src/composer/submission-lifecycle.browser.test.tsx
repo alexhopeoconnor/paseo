@@ -317,6 +317,11 @@ function createAttachmentStoreForPaste(): {
         if (!data) throw new Error("Missing pasted attachment bytes");
         return data;
       },
+      readBytes: async ({ attachment }) => {
+        const data = dataById.get(attachment.storageKey);
+        if (!data) throw new Error("Missing pasted attachment bytes");
+        return Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+      },
       resolvePreviewUrl: async () => "blob:test",
       delete: async () => undefined,
       garbageCollect: async () => undefined,

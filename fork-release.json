@@ -1,9 +1,9 @@
 {
   "recipeVersion": 1,
   "distribution": "alexhopeoconnor/paseo",
-  "upstreamVersion": "0.17.6",
-  "upstreamCommit": "afb8634dc3157e443e608382a7ef10ddf13db2a9",
-  "runtimeVersion": "0.17.6-workstation.2",
+  "upstreamVersion": "0.18.2",
+  "upstreamCommit": "7762ce06398a365a31befd507da9319d0175b6b6",
+  "runtimeVersion": "0.18.2-workstation.1",
   "builderImage": "sha256:4af0a666444ca69a855eb0c7ff5ade27adb3dc6529644bc3a48ec588d153277c",
-  "checkBuilderImage": "sha256:f2901f9e05c30325a881a23785f44161002dc69ceaf04b0f171718871de3b875"
+  "checkBuilderImage": "sha256:882ce2cba35e1838ba0ac72db91bc546d5722bb946336bbe5db5fb17549d2469"
 }

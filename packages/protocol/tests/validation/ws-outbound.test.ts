@@ -226,6 +226,7 @@ const SourceSchema = z.object({
     expect(validateWSOutboundMessage(envelope)).toEqual({
       success: true,
       data: envelope,
+      skipped: [],
     });
   });
 
@@ -285,6 +286,7 @@ const SourceSchema = z.object({
     expect(validateWSOutboundMessage(envelope)).toEqual({
       success: true,
       data: envelope,
+      skipped: [],
     });
   });
 
@@ -340,8 +342,16 @@ const SourceSchema = z.object({
       },
     };
 
-    expect(validateWSOutboundMessage(completed)).toEqual({ success: true, data: completed });
-    expect(validateWSOutboundMessage(timeline)).toEqual({ success: true, data: timeline });
+    expect(validateWSOutboundMessage(completed)).toEqual({
+      success: true,
+      data: completed,
+      skipped: [],
+    });
+    expect(validateWSOutboundMessage(timeline)).toEqual({
+      success: true,
+      data: timeline,
+      skipped: [],
+    });
   });
 
   it("emits runtime imports with .js extensions", async () => {
@@ -479,7 +489,7 @@ const SourceSchema = z.object({
     const expected = WSOutboundMessageSchema.safeParse(envelope);
 
     expect(expected.success).toBe(true);
-    expect(result).toEqual(expected);
+    expect(result).toEqual({ ...expected, skipped: [] });
     expect(result.success && result.data).toMatchObject({
       message: { payload: { agent: { capabilities: { supportsRewindConversation: false } } } },
     });
@@ -530,6 +540,10 @@ it("preserves passive roster cursors and history replay markers in generated val
     },
   ]) {
     const envelope = { type: "session", message };
-    expect(validateWSOutboundMessage(envelope)).toEqual({ success: true, data: envelope });
+    expect(validateWSOutboundMessage(envelope)).toEqual({
+      success: true,
+      data: envelope,
+      skipped: [],
+    });
   }
 });

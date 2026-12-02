@@ -1,8 +1,12 @@
 import type { SelectedFile } from "@/attachments/selected-file";
 import { retainAttachmentForGarbageCollection } from "@/attachments/gc-retention";
+import { prepareImageAttachmentsForSend } from "@/attachments/service";
 import { FILE_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
-import type { ForgeSearchItem } from "@getpaseo/protocol/messages";
-import type { ActiveTurnBehavior } from "@getpaseo/protocol/messages";
+import type {
+  ActiveTurnBehavior,
+  ForgeSearchItem,
+  UploadedFileAttachment,
+} from "@getpaseo/protocol/messages";
 import type {
   AttachmentMetadata,
   ComposerAttachment,
@@ -79,22 +83,16 @@ export interface ComposerSendClient {
     options: {
       messageId: string;
       activeTurnBehavior?: ActiveTurnBehavior;
-      images: Array<{ data: string; mimeType: string }>;
+      images?: Array<{ data: string; mimeType: string }>;
       attachments: PreparedComposerSendPayload["attachments"];
     },
   ) => Promise<unknown>;
   uploadFile: (input: { fileName: string; mimeType: string; bytes: Uint8Array }) => Promise<{
     requestId: string;
-    file: {
-      type: "uploaded_file";
-      id: string;
-      fileName: string;
-      mimeType: string;
-      size: number;
-      path: string;
-    } | null;
+    file: UploadedFileAttachment | null;
     error: string | null;
   }>;
+  getLastServerInfoMessage: () => { features?: { uploadedImageAttachments?: boolean } } | null;
 }
 
 export interface ComposerCancelClient {
@@ -169,7 +167,7 @@ export async function pickAndPersistImages(input: {
 }
 
 export async function uploadFileAttachments(input: {
-  client: ComposerSendClient;
+  client: Pick<ComposerSendClient, "uploadFile">;
   files: SelectedFile[];
 }): Promise<Extract<ComposerAttachment, { kind: "file" }>[]> {
   const result = await uploadFileAttachmentBatch(input);
@@ -195,7 +193,7 @@ export interface FileUploadBatchResult {
  * returned failures without duplicating successful remote files.
  */
 export async function uploadFileAttachmentBatch(input: {
-  client: ComposerSendClient;
+  client: Pick<ComposerSendClient, "uploadFile">;
   files: SelectedFile[];
 }): Promise<FileUploadBatchResult> {
   const result: Extract<ComposerAttachment, { kind: "file" }>[] = [];
@@ -305,15 +303,17 @@ export interface DispatchComposerAgentMessageInput {
   text: string;
   attachments: ComposerAttachment[];
   attachmentSubmitFormat?: ComposerAttachmentSubmitFormat;
-  encodeImages: (
-    images: AttachmentMetadata[],
-  ) => Promise<Array<{ data: string; mimeType: string }> | undefined>;
+  uploadImages?: (images: AttachmentMetadata[]) => Promise<UploadedFileAttachment[] | undefined>;
   submission: MessageSubmissionWriter;
   activeTurnBehavior?: ActiveTurnBehavior;
   activeTurnId?: string;
   /** Reused only for an explicitly persisted retry/queue item. */
   clientMessageId?: string;
-  /** Caller-prepared bytes are reused for timeline presentation and transport. */
+  /**
+   * Caller-prepared payload is reused for timeline presentation. Its image
+   * bytes are reused for the older-host inline fallback; capable hosts upload
+   * the persisted image bytes instead.
+   */
   preparedPayload?: PreparedComposerSendPayload;
   /** An immediate local row was already installed before durable preflight. */
   presentation?: MessageSubmissionPresentation;
@@ -329,7 +329,8 @@ export async function dispatchComposerAgentMessage(
     (await prepareComposerSendPayload({
       attachments: input.attachments,
       format: input.attachmentSubmitFormat,
-      encodeImages: input.encodeImages,
+      // Image transport is prepared below: modern hosts receive uploads, while
+      // older hosts receive inline bytes. The local timeline only needs metadata.
     }));
   const clientMessageId = input.clientMessageId ?? generateMessageId();
   const userMessage = createUserMessage({
@@ -359,11 +360,18 @@ export async function dispatchComposerAgentMessage(
     input.submission.begin(input.agentId, userMessage, input.presentation);
   }
   try {
+    const imagePayload = input.uploadImages
+      ? { attachments: await input.uploadImages(wirePayload.images) }
+      : await prepareImageAttachmentsForSend({
+          client: input.client,
+          images: wirePayload.images,
+          ...(wirePayload.imageData.length > 0 ? { inlineImages: wirePayload.imageData } : {}),
+        });
     await input.client.sendAgentMessage(input.agentId, input.text, {
       messageId: clientMessageId,
       ...(input.activeTurnBehavior ? { activeTurnBehavior: input.activeTurnBehavior } : {}),
-      images: wirePayload.imageData,
-      attachments: wirePayload.attachments,
+      ...(imagePayload.images ? { images: imagePayload.images } : {}),
+      attachments: [...wirePayload.attachments, ...(imagePayload.attachments ?? [])],
     });
     input.submission.accept(input.agentId, clientMessageId, input.presentation?.presentationToken);
   } catch (error) {

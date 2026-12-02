@@ -169,17 +169,21 @@ export async function prepareComposerAttachmentsForSubmit(
   return { images, attachments: agentAttachments };
 }
 
-/** Prepare image bytes and all structured attachments exactly once for one send attempt. */
+/**
+ * Prepare structured attachments and, only for hosts that need legacy inline images, the image
+ * bytes. Capable hosts upload persisted images at dispatch time instead of materializing a
+ * base64 batch during pre-reservation.
+ */
 export async function prepareComposerSendPayload(input: {
   attachments: ComposerAttachment[];
   format?: ComposerAttachmentSubmitFormat;
-  encodeImages: (
+  encodeImages?: (
     images: ImageAttachment[],
   ) => Promise<Array<{ data: string; mimeType: string }> | undefined>;
 }): Promise<PreparedComposerSendPayload> {
   const prepared = await prepareComposerAttachmentsForSubmit(input.attachments, {
     format: input.format,
   });
-  const imageData = (await input.encodeImages(prepared.images)) ?? [];
+  const imageData = input.encodeImages ? ((await input.encodeImages(prepared.images)) ?? []) : [];
   return { ...prepared, imageData };
 }

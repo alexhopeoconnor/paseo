@@ -21,25 +21,35 @@ export function useExplorerRevealScroll<T>(input: {
 }) {
   const latest = useRef(input);
   latest.current = input;
-  const visiblePaths = useRef({ scope: input.scope, paths: new Set<string>() });
+  // A viewability report belongs to one mounted list instance. The same path is not visible
+  // merely because a different list (or a filter result list) reported it earlier.
+  const visiblePaths = useRef({
+    scope: input.scope,
+    list: null as ScrollList | null,
+    paths: new Set<string>(),
+  });
   const completed = useRef<string | null>(null);
   const retry = useCallback(() => {
     const { target, list, onVisible } = latest.current;
     if (!target || completed.current === target.id) return;
+    const currentList = list.current;
+    if (!currentList) return;
     if (
       visiblePaths.current.scope === latest.current.scope &&
+      visiblePaths.current.list === currentList &&
       visiblePaths.current.paths.has(target.path)
     ) {
       completed.current = target.id;
       onVisible(target.id);
       return;
     }
-    list.current?.scrollToIndex({ index: target.index, viewPosition: 0.5, animated: false });
+    currentList.scrollToIndex({ index: target.index, viewPosition: 0.5, animated: false });
   }, []);
   const onViewableItemsChanged = useCallback(
     ({ viewableItems }: { viewableItems: { item: T; isViewable: boolean }[] }) => {
       visiblePaths.current = {
         scope: latest.current.scope,
+        list: latest.current.list.current,
         paths: new Set(
           viewableItems.flatMap(({ item, isViewable }) => {
             const path = isViewable ? latest.current.pathOf(item) : null;

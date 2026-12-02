@@ -43,6 +43,8 @@ export interface AgentProfilePickerRow {
 export interface AgentProfilePicker {
   rows: AgentProfilePickerRow[];
   applyProfile: (profileId: string) => void;
+  /** What a picked profile configures: a running agent, or the draft of a new one. */
+  target: AgentProfileApplyTarget["kind"];
 }
 
 export interface UseAgentProfilePickerInput {
@@ -92,6 +94,8 @@ export function useAgentProfilePicker(
     [t],
   );
 
+  const systemPromptLabel = t("settings.host.agentProfiles.systemPromptLabel");
+
   const rows = useMemo<AgentProfilePickerRow[]>(
     () =>
       applicableProfiles.map((profile) => ({
@@ -101,11 +105,16 @@ export function useAgentProfilePicker(
         icon: profile.icon ?? "",
         color: profile.color ?? "",
         name: profile.name,
-        summary: buildAgentProfileTags({ profile, entries, formatFeatureCount })
+        summary: buildAgentProfileTags({
+          profile,
+          entries,
+          formatFeatureCount,
+          systemPromptLabel,
+        })
           .map((tag) => tag.label)
           .join(" · "),
       })),
-    [applicableProfiles, entries, formatFeatureCount],
+    [applicableProfiles, entries, formatFeatureCount, systemPromptLabel],
   );
 
   const persistSelection = useCallback(
@@ -159,7 +168,7 @@ export function useAgentProfilePicker(
   );
 
   return useMemo(
-    () => (isSupported && profiles !== null ? { rows, applyProfile } : null),
-    [applyProfile, isSupported, profiles, rows],
+    () => (isSupported && profiles !== null ? { rows, applyProfile, target: target.kind } : null),
+    [applyProfile, isSupported, profiles, rows, target.kind],
   );
 }

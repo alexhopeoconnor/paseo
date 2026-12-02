@@ -25,6 +25,25 @@ export default function contribute(client) {
   return () => {};
 }`;
 
+// This fixture observes the plugin API rather than inferring visibility from the DOM.
+const VISIBILITY_SOURCE = `import React, { useEffect } from "react";
+import { Pressable, Text, View } from "react-native";
+const observations = globalThis.__filePanelVisibility = {};
+export default function contribute(client) {
+  function RichMarkdown({ file, tab, workspaceId }) {
+    useEffect(() => { tab.setRetained?.(true); return () => tab.setRetained?.(false); }, [tab.setRetained]);
+    useEffect(() => { (observations[file.name] ??= []).push(tab.visible); }, [file.name, tab.visible]);
+    return <View><Text>Visibility fixture: {file.name}</Text>
+      <Pressable accessibilityRole="button" onPress={() => client.openPanel("visibility-cover", { workspaceId })}><Text>Open visibility cover</Text></Pressable>
+    </View>;
+  }
+  client.addWorkspacePanel({ id: "visibility-cover", title: "Visibility cover", icon: "FileText",
+    Component() { return <Text>Visibility cover panel</Text>; } });
+  client.addFilePanel({ id: "rich-markdown", title: "Rich Markdown", icon: "FileType",
+    files: { extensions: ["md"] }, Component: RichMarkdown });
+  return () => {};
+}`;
+
 const DIRECT_SOURCE = `import React, { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 const observations = globalThis.__filePanelObservations = { mounts: 0, editorMounts: 0, editorUnmounts: 0, opens: [] };
@@ -90,6 +109,7 @@ export async function installMarkdownPanelPlugin(
     closeProtection?: boolean;
     requestBound?: boolean;
     asyncRender?: boolean;
+    observeVisibility?: boolean;
   } = {},
 ): Promise<{ uninstall(): Promise<void> }> {
   const directory = await mkdtemp(path.join(tmpdir(), "paseo-markdown-file-panel-"));
@@ -108,7 +128,9 @@ export async function installMarkdownPanelPlugin(
       path.join(directory, "paseo-plugin.json"),
       JSON.stringify({ id: MARKDOWN_PANEL_PLUGIN_ID, requirements: pluginRequirements }),
     );
-    let source = options.directOpen ? DIRECT_SOURCE : SOURCE;
+    let source = SOURCE;
+    if (options.observeVisibility) source = VISIBILITY_SOURCE;
+    else if (options.directOpen) source = DIRECT_SOURCE;
     if (options.closeProtection) {
       source = DIRECT_SOURCE.replace(
         "const enableCloseProtection = false;",

@@ -53,6 +53,21 @@ describe("scoped Explorer reveal", () => {
     await expect(second.result).resolves.toBe("cancelled");
   });
 
+  it("keeps a directory-expansion request for the owning tree", async () => {
+    const pending = requestExplorerReveal({
+      workspaceKey: "server:workspace-h",
+      path: "src/data",
+      intent: "explicit",
+      expandTargetDirectory: true,
+    });
+    expect(peekExplorerReveal("server:workspace-h")).toMatchObject({
+      path: "src/data",
+      expandTargetDirectory: true,
+    });
+    pending.cancel();
+    await expect(pending.result).resolves.toBe("cancelled");
+  });
+
   it("drops an unconsumed reveal at the bounded TTL", async () => {
     vi.useFakeTimers({ now: 0 });
     const listener = vi.fn();

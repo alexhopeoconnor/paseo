@@ -4,20 +4,27 @@
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useCreateFlowStore } from "@/stores/create-flow-store";
-import type { UserMessageImageAttachment } from "@/types/stream";
+import { useSessionStore } from "@/stores/session-store";
+import type { AttachmentMetadata } from "@/attachments/types";
 import type { AgentAttachment } from "@getpaseo/protocol/messages";
 import type { PreparedComposerSendPayload } from "@/composer/attachments/submit";
 import { useDraftAgentCreateFlow, type DraftCreateAttempt } from "./create-flow";
 
-const { encodeImagesMock } = vi.hoisted(() => ({ encodeImagesMock: vi.fn() }));
+const { encodeAttachmentsForSendMock } = vi.hoisted(() => ({
+  encodeAttachmentsForSendMock: vi.fn(),
+}));
 
-vi.mock("@/utils/encode-images", () => ({ encodeImages: encodeImagesMock }));
+vi.mock("@/attachments/service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/attachments/service")>()),
+  encodeAttachmentsForSend: encodeAttachmentsForSendMock,
+}));
 
 describe("useDraftAgentCreateFlow", () => {
   beforeEach(() => {
     useCreateFlowStore.setState({ pendingByDraftId: {} });
-    encodeImagesMock.mockReset();
-    encodeImagesMock.mockResolvedValue([]);
+    useSessionStore.setState({ sessions: {} } as never);
+    encodeAttachmentsForSendMock.mockReset();
+    encodeAttachmentsForSendMock.mockResolvedValue([]);
   });
 
   it("reserves a direct create before asynchronous payload preparation completes", async () => {
@@ -25,8 +32,8 @@ describe("useDraftAgentCreateFlow", () => {
     const preparation = new Promise<Array<{ data: string; mimeType: string }>>((resolve) => {
       releasePreparation = resolve;
     });
-    encodeImagesMock.mockReturnValueOnce(preparation);
-    const image: UserMessageImageAttachment = {
+    encodeAttachmentsForSendMock.mockReturnValueOnce(preparation);
+    const image: AttachmentMetadata = {
       id: "single-flight-image",
       mimeType: "image/png",
       storageType: "web-indexeddb",
@@ -64,7 +71,7 @@ describe("useDraftAgentCreateFlow", () => {
     await act(async () => {
       await first;
     });
-    expect(encodeImagesMock).toHaveBeenCalledTimes(1);
+    expect(encodeAttachmentsForSendMock).toHaveBeenCalledTimes(1);
     expect(createRequest).toHaveBeenCalledTimes(1);
     expect(createRequest).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -75,7 +82,7 @@ describe("useDraftAgentCreateFlow", () => {
   });
 
   it("renders a prepared new-workspace submission before continuing it", async () => {
-    const image: UserMessageImageAttachment = {
+    const image: AttachmentMetadata = {
       id: "image-1",
       mimeType: "image/png",
       storageType: "web-indexeddb",
@@ -98,7 +105,7 @@ describe("useDraftAgentCreateFlow", () => {
       async (ctx: {
         attempt: DraftCreateAttempt;
         text: string;
-        images?: UserMessageImageAttachment[];
+        images?: AttachmentMetadata[];
         attachments?: AgentAttachment[];
         cwd: string;
       }) => ({
@@ -139,7 +146,7 @@ describe("useDraftAgentCreateFlow", () => {
   });
 
   it("reuses the caller-prepared wire payload and stable identity without re-encoding", async () => {
-    const image: UserMessageImageAttachment = {
+    const image: AttachmentMetadata = {
       id: "prepared-image",
       mimeType: "image/png",
       storageType: "web-indexeddb",
@@ -162,7 +169,7 @@ describe("useDraftAgentCreateFlow", () => {
       async (ctx: {
         attempt: DraftCreateAttempt;
         text: string;
-        images?: UserMessageImageAttachment[];
+        images?: AttachmentMetadata[];
         imageData?: Array<{ data: string; mimeType: string }>;
         attachments?: AgentAttachment[];
         cwd: string;
@@ -468,5 +475,49 @@ describe("useDraftAgentCreateFlow", () => {
       cwd: "/repo",
     });
     expect(onCreateSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not pre-encode images when the host uploads image attachments", async () => {
+    useSessionStore.setState({
+      sessions: {
+        "server-1": {
+          serverInfo: { features: { uploadedImageAttachments: true } },
+          agentStreamTail: new Map(),
+          agentStreamHead: new Map(),
+        },
+      },
+    } as never);
+    const image: AttachmentMetadata = {
+      id: "modern-image",
+      mimeType: "image/png",
+      storageType: "web-indexeddb",
+      storageKey: "modern-image",
+      createdAt: 1,
+    };
+    const createRequest = vi.fn(async (ctx: unknown) => ({
+      agentId: "agent-1",
+      result: ctx,
+    }));
+    const { result } = renderHook(() =>
+      useDraftAgentCreateFlow({
+        draftId: "draft-modern-image",
+        getPendingServerId: () => "server-1",
+        buildDraftAgent: (attempt) => ({ attempt }),
+        createRequest,
+        onCreateSuccess: () => undefined,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.handleCreateFromInput({
+        text: "create with an upload",
+        attachments: [{ kind: "image", metadata: image }],
+        cwd: "/repo",
+      });
+    });
+
+    expect(encodeAttachmentsForSendMock).not.toHaveBeenCalled();
+    expect(createRequest).toHaveBeenCalledWith(expect.objectContaining({ images: [image] }));
+    expect(createRequest.mock.calls[0]?.[0]).not.toHaveProperty("imageData");
   });
 });

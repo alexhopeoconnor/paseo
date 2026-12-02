@@ -9,6 +9,8 @@ export interface ExplorerRevealRequest {
   readonly path: string;
   readonly intent: "auto" | "explicit";
   readonly requestId?: string;
+  /** A directory target is expanded too, so its children are visible in the same walk. */
+  readonly expandTargetDirectory?: boolean;
   readonly signal?: AbortSignal;
   readonly expiresAt: number;
 }
@@ -59,6 +61,7 @@ export interface RequestExplorerRevealInput {
   path: string;
   intent: "auto" | "explicit";
   requestId?: string;
+  expandTargetDirectory?: boolean;
   signal?: AbortSignal;
   ttlMs?: number;
 }
@@ -87,6 +90,7 @@ export function requestExplorerReveal(input: RequestExplorerRevealInput): Pendin
     path: input.path,
     intent: input.intent,
     ...(input.requestId ? { requestId: input.requestId } : {}),
+    ...(input.expandTargetDirectory ? { expandTargetDirectory: true } : {}),
     signal: controller.signal,
     expiresAt: Date.now() + ttlMs,
   };

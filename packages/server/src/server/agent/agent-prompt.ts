@@ -5,8 +5,9 @@ import {
 } from "./agent-messages/index.js";
 import type { Logger } from "pino";
 
+import type { UploadedImage } from "@getpaseo/protocol/agent-types";
 import type { AgentPromptInput, AgentRunOptions } from "./agent-sdk-types.js";
-import type { AgentManager, ManagedAgent } from "./agent-manager.js";
+import type { AgentManager, AgentPromptSubmissionOptions, ManagedAgent } from "./agent-manager.js";
 import { ForegroundPromptStart, assertPromptIsValid } from "./agent-run-state.js";
 import type { AgentStorage } from "./agent-storage.js";
 import { ensureAgentLoaded } from "./agent-loading.js";
@@ -42,8 +43,20 @@ export interface StartAgentRunOptions {
   replaceRunning?: boolean;
   activeTurnBehavior?: ActiveTurnBehavior;
   runOptions?: AgentRunOptions;
+  /** Daemon timeline metadata for uploaded image attachments; never forwarded to providers. */
+  uploadedImages?: readonly UploadedImage[];
   /** Ask the provider to deny permissions blocking this steer. */
   clearPendingPermissions?: boolean;
+}
+
+function toSubmissionOptions(
+  runOptions: AgentRunOptions | undefined,
+  uploadedImages: readonly UploadedImage[] | undefined,
+): AgentPromptSubmissionOptions | undefined {
+  if (!uploadedImages || uploadedImages.length === 0) {
+    return runOptions;
+  }
+  return { ...runOptions, uploadedImages };
 }
 
 export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_started";
@@ -70,9 +83,10 @@ async function steerOrReplaceActiveRun(
   if (options?.activeTurnBehavior !== "steer") {
     return null;
   }
+  const submissionOptions = toSubmissionOptions(options.runOptions, options.uploadedImages);
   const steerOptions = options.clearPendingPermissions
-    ? { ...options.runOptions, clearPendingPermissions: true }
-    : options.runOptions;
+    ? { ...submissionOptions, clearPendingPermissions: true }
+    : submissionOptions;
   const result = await agentManager.steerOrReplaceActiveTurn(
     agentId,
     prompt,
@@ -98,10 +112,11 @@ async function startOrReplaceRun(
   iterator: AsyncGenerator<import("./agent-sdk-types.js").AgentStreamEvent>;
   replaced: boolean;
 }> {
+  const submissionOptions = toSubmissionOptions(options?.runOptions, options?.uploadedImages);
   const replaced = Boolean(options?.replaceRunning && agentManager.hasInFlightRun(agentId));
   const iterator = replaced
-    ? await agentManager.replaceAgentRun(agentId, prompt, options?.runOptions, promptStart)
-    : agentManager.streamAgent(agentId, prompt, options?.runOptions, promptStart);
+    ? await agentManager.replaceAgentRun(agentId, prompt, submissionOptions, promptStart)
+    : agentManager.streamAgent(agentId, prompt, submissionOptions, promptStart);
   return { iterator, replaced };
 }
 
@@ -147,12 +162,12 @@ export async function startAgentRun(
     await agentManager.tryRunOutOfBand(
       agentId,
       prompt,
-      options.runOptions,
+      toSubmissionOptions(options?.runOptions, options?.uploadedImages),
       admitCommand,
-      options.isValid,
+      options?.isValid,
     )
   ) {
-    options.onDispatch?.("out_of_band");
+    options?.onDispatch?.("out_of_band");
     return { disposition: "out_of_band" };
   }
   const promptStart = new ForegroundPromptStart(agentId, admit);
@@ -285,6 +300,8 @@ export interface SendPromptToAgentParams {
   agentId: string;
   /** Prompt to dispatch to the provider (may include image blocks or wrapped text). */
   prompt: AgentPromptInput;
+  /** Daemon timeline metadata for uploaded image attachments; never forwarded to providers. */
+  uploadedImages?: readonly UploadedImage[];
   source?: AgentPromptSource;
   messageId?: string;
   activeTurnBehavior?: ActiveTurnBehavior;
@@ -313,6 +330,7 @@ export interface StartCreatedAgentInitialPromptParams {
   agentId: string;
   snapshot?: ManagedAgent;
   prompt: AgentPromptInput | null;
+  uploadedImages?: readonly UploadedImage[];
   source?: AgentPromptSource;
   runOptions?: AgentRunOptions;
   logger: Logger;
@@ -406,6 +424,7 @@ export async function sendPromptToAgent(
     {
       recipientId: params.agentId,
       prompt: params.prompt,
+      uploadedImages: params.uploadedImages,
       source: await resolvePromptSource(source, params.agentManager, params.agentStorage),
       messageId,
       sessionMode: params.sessionMode,
@@ -417,6 +436,7 @@ export async function sendPromptToAgent(
         prompt: joined.prompt,
         isValid: () => joined.isValid() && send.isValid?.() !== false,
         admit: () => joined.isValid() && send.admit?.() !== false,
+        uploadedImages: joined.uploadedImages,
         sessionMode: joined.sessionMode,
         unarchive: joined.unarchive,
         runOptions: joined.messageId
@@ -485,6 +505,7 @@ export async function sendPreparedPromptToAgent(
     activeTurnBehavior: params.activeTurnBehavior,
     clearPendingPermissions: params.clearPendingPermissions,
     runOptions: params.runOptions,
+    uploadedImages: params.uploadedImages,
   });
 }
 
@@ -510,7 +531,10 @@ export async function startCreatedAgentInitialPrompt(
     params.agentId,
     delivery.prompt,
     params.logger,
-    { runOptions: { ...params.runOptions, clientMessageId: delivery.messageId } },
+    {
+      runOptions: { ...params.runOptions, clientMessageId: delivery.messageId },
+      uploadedImages: params.uploadedImages,
+    },
   );
 
   if (dispatchResult.disposition === "turn_started") {

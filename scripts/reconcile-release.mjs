@@ -159,8 +159,11 @@ function lockfileMatchesVersion(cwd, rootPackage, version) {
     return false;
   }
   const workspaces = Array.isArray(rootPackage.workspaces) ? rootPackage.workspaces : [];
+  // Packages with independent semver lifecycles are not part of the release train.
+  const independentWorkspaces = new Set(["@getpaseo/workflows"]);
   for (const workspace of workspaces) {
-    if (lockfile.packages?.[workspace] && lockfile.packages[workspace].version !== version) {
+    const entry = lockfile.packages?.[workspace];
+    if (entry && entry.version !== version && !independentWorkspaces.has(entry.name)) {
       return false;
     }
   }

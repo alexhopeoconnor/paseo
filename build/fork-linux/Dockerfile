@@ -54,7 +54,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libwoff1 libx264-163 libxml2 libxslt1.1 gstreamer1.0-libav \
     gstreamer1.0-plugins-bad gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
     xfonts-cyrillic xfonts-scalable libcurl4-openssl-dev libexpat1-dev gettext \
-    libssl-dev zlib1g-dev \
+    libssl-dev zlib1g-dev ruby ruby-minitest ruby-psych \
     && curl --fail --show-error --location \
       https://www.kernel.org/pub/software/scm/git/git-2.43.0.tar.xz \
       --output /tmp/git.tar.xz \

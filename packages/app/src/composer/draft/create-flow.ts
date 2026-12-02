@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useReducer, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import type { ComposerAttachment } from "@/attachments/types";
+import type { AttachmentMetadata, ComposerAttachment } from "@/attachments/types";
 import {
   prepareComposerSendPayload,
   resolveComposerAttachmentSubmitFormat,
@@ -13,15 +13,15 @@ import {
 } from "@/stores/create-flow-store";
 import { handoffCreatedAgentMessageSubmission } from "@/composer/submission/writer";
 import { useSessionStore } from "@/stores/session-store";
-import { createUserMessage, type UserMessageImageAttachment } from "@/types/stream";
+import { createUserMessage } from "@/types/stream";
 import type { AgentAttachment } from "@getpaseo/protocol/messages";
-import { encodeImages } from "@/utils/encode-images";
+import { encodeAttachmentsForSend } from "@/attachments/service";
 
 interface CreateAttempt {
   clientMessageId: string;
   text: string;
   timestamp: Date;
-  images?: UserMessageImageAttachment[];
+  images?: AttachmentMetadata[];
   imageData?: Array<{ data: string; mimeType: string }>;
   attachments?: AgentAttachment[];
   presentation?: CreateFlowPresentation;
@@ -111,9 +111,9 @@ async function prepareDraftCreateAttempt(input: {
   if (!pendingServerId) {
     return throwCreateInputError(input.noHostSelectedMessage, input.setFormError);
   }
-  const supportsForgeSearch =
-    useSessionStore.getState().sessions[pendingServerId]?.serverInfo?.features?.forgeSearch ===
-    true;
+  const serverInfo = useSessionStore.getState().sessions[pendingServerId]?.serverInfo;
+  const supportsForgeSearch = serverInfo?.features?.forgeSearch === true;
+  const supportsUploadedImageAttachments = serverInfo?.features?.uploadedImageAttachments === true;
   const wirePayload =
     preparedPayload ??
     (await prepareComposerSendPayload({
@@ -121,7 +121,9 @@ async function prepareDraftCreateAttempt(input: {
       format: resolveComposerAttachmentSubmitFormat({
         supportsForgeAttachments: supportsForgeSearch,
       }),
-      encodeImages,
+      // Unknown feature means an older or not-yet-hydrated host: keep prepared
+      // inline bytes. A capable host uploads the persisted images at create time.
+      ...(supportsUploadedImageAttachments ? {} : { encodeImages: encodeAttachmentsForSend }),
     }));
   if (
     !trimmedPrompt &&
@@ -151,7 +153,7 @@ async function prepareDraftCreateAttempt(input: {
 interface CreateRequestContext {
   attempt: CreateAttempt;
   text: string;
-  images?: UserMessageImageAttachment[];
+  images?: AttachmentMetadata[];
   imageData?: Array<{ data: string; mimeType: string }>;
   attachments?: AgentAttachment[];
   cwd: string;
@@ -453,7 +455,7 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
     (input: {
       clientMessageId: string;
       text: string;
-      images?: UserMessageImageAttachment[];
+      images?: AttachmentMetadata[];
       attachments?: AgentAttachment[];
       presentation: CreateFlowPresentation;
     }) => {

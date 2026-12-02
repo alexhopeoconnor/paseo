@@ -252,6 +252,9 @@ function createAgedAttachmentStore(
     async encodeBase64() {
       return "";
     },
+    async readBytes() {
+      return new Uint8Array([1, 2, 3]);
+    },
     async resolvePreviewUrl() {
       return "blob:aged-future-draft-paste";
     },

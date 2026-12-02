@@ -14,6 +14,9 @@ const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
 const writeJson = (file, value) => writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 const release = readJson("fork-release.json");
 const mode = process.argv[2];
+// Packages with independent semver lifecycles stay on their own version until
+// folded into the main Paseo release train (see sync-workspace-versions.mjs).
+const independentVersions = new Set(["@getpaseo/workflows"]);
 const output = process.env.PASEO_BUILD_OUTPUT || "/out";
 const imageRole = process.env.PASEO_BUILD_IMAGE_ROLE;
 let expectedImage;
@@ -24,7 +27,7 @@ if (!expectedImage || expectedImage !== process.env.PASEO_BUILD_IMAGE) {
 }
 
 function stampManifest(manifest, names, version) {
-  manifest.version = version;
+  if (!independentVersions.has(manifest.name)) manifest.version = version;
   for (const section of [
     "dependencies",
     "devDependencies",
@@ -32,7 +35,8 @@ function stampManifest(manifest, names, version) {
     "optionalDependencies",
   ]) {
     for (const name of Object.keys(manifest[section] ?? {})) {
-      if (names.has(name)) manifest[section][name] = manifest.private ? "*" : version;
+      if (names.has(name) && !independentVersions.has(name))
+        manifest[section][name] = manifest.private ? "*" : version;
     }
   }
 }

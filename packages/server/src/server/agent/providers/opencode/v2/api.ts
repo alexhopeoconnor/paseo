@@ -19,6 +19,7 @@ export interface V2Api {
     | "compact"
     | "interrupt"
     | "revert"
+    // Fork native-stop evidence: retained execution records bound settlement.
     | "log"
   > & {
     inbox: Pick<OpenCodeClient["session"]["inbox"], "list" | "cancel">;

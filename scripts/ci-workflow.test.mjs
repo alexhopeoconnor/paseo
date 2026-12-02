@@ -32,6 +32,7 @@ const repoRoot = new URL("../", import.meta.url);
 const ciWorkflowPath = new URL(".github/workflows/ci.yml", repoRoot);
 const dockerWorkflowPath = new URL(".github/workflows/docker.yml", repoRoot);
 const nixWorkflowPath = new URL(".github/workflows/nix.yml", repoRoot);
+const desktopPackagesWorkflowPath = new URL(".github/workflows/desktop-packages.yml", repoRoot);
 const filtersPath = new URL(".github/ci-paths.yml", repoRoot);
 const serverTsconfigPath = new URL("packages/server/tsconfig.server.json", repoRoot);
 const desktopPackagePath = new URL("packages/desktop/package.json", repoRoot);
@@ -275,6 +276,14 @@ test("manual scopes are isolated without retaining automatic trigger semantics",
 test("published npm packages declare and ship the repository license", () => {
   const rootManifest = JSON.parse(readFileSync(new URL("package.json", repoRoot), "utf8"));
   assert.match(rootManifest.scripts["release:publish"], /scripts\/publish-release-packages\.mjs/);
+  assert.match(
+    rootManifest.scripts["release:ship"],
+    /^npm run release:push && npm run release:publish$/,
+  );
+  assert.match(
+    rootManifest.scripts["release:ship:beta"],
+    /^npm run release:push && npm run release:publish:beta$/,
+  );
   const workspaceArgs = PUBLISH_WORKSPACES.map((workspace) => `--workspace=${workspace}`);
   const packed = JSON.parse(
     execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json", ...workspaceArgs], {
@@ -317,6 +326,11 @@ test("focused contracts stay inside existing required checks", () => {
   const cli = jobs.get("cli-tests-1")?.join("\n") ?? "";
 
   assert.match(changes, /scripts\/daemon-launch-contract\.test\.mjs/);
+  assert.match(
+    jobs.get("typecheck")?.join("\n") ?? "",
+    /node --test scripts\/trace-daemon\.test\.mjs/,
+    "the boolean typecheck gate runs the daemon trace contract",
+  );
   for (const releaseContract of [
     "release-version-utils.test.mjs",
     "publish-release-packages.test.mjs",
@@ -480,6 +494,9 @@ test("PR routing declares stable behavior ownership", () => {
   assert.ok(filters.desktop.includes("packages/desktop/**"));
   assert.ok(filters.sdk.includes("skills/paseo-plugin/**"));
   assert.ok(filters.cli.includes("packages/cli/**"));
+  assert.ok(filters.cli.includes("packages/server/**"));
+  assert.ok(filters.cli.includes("plugins/**"));
+  assert.ok(filters.sdk.includes("packages/workflows/**"));
   assert.ok(filters.website.includes("packages/website/**"));
 
   const ids = (files) =>
@@ -491,6 +508,8 @@ test("PR routing declares stable behavior ownership", () => {
   assert.ok(ids(["skills/paseo-plugin/SKILL.md"]).includes("plugin-tests"));
   assert.ok(ids(["packages/react-native-enriched-markdown/src/index.tsx"]).includes("app-tests"));
   assert.ok(ids(["packages/website/src/home.tsx"]).includes("website-browser"));
+  assert.ok(ids(["packages/workflows/src/index.ts"]).includes("workflows-tests"));
+  assert.ok(ids(["scripts/trace-daemon.mjs"]).includes("trace-daemon-contract"));
   assert.deepEqual(ids(["docs/release.md"]), ["format"]);
 });
 
@@ -580,6 +599,7 @@ test("packaging workflows are manual-only without pull-request runners", () => {
     assert.doesNotMatch(source, /dorny\/paths-filter/);
   }
   const docker = readFileSync(dockerWorkflowPath, "utf8");
+  assert.doesNotMatch(docker, /dorny\/paths-filter/);
   assert.match(
     docker,
     /group: docker-\$\{\{ github\.workflow \}\}-\$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.publish == 'true' && format\('publish-\{0\}', inputs\.paseo_version \|\| github\.run_id\) \|\| github\.ref \}\}/,
@@ -587,20 +607,46 @@ test("packaging workflows are manual-only without pull-request runners", () => {
   );
   assert.match(
     docker,
-    /cancel-in-progress: \$\{\{ !startsWith\(github\.ref, 'refs\/tags\/'\) && !\(github\.event_name == 'workflow_dispatch' && inputs\.publish == 'true'\) \}\}/,
-    "Docker preserves manual publish runs",
+    /cancel-in-progress: \$\{\{ github\.ref != 'refs\/heads\/main' && !startsWith\(github\.ref, 'refs\/tags\/'\) && !\(github\.event_name == 'workflow_dispatch' && inputs\.publish == 'true'\) \}\}/,
+    "Docker preserves main, tag and manual publish runs",
   );
+  assert.equal(
+    runInNewContext(/cancel-in-progress: \$\{\{ (.+) \}\}/.exec(docker)[1], {
+      github: { ref: "refs/heads/main", event_name: "workflow_dispatch" },
+      inputs: { publish: "false" },
+      startsWith: (value, prefix) => value.startsWith(prefix),
+    }),
+    false,
+    "main checks finish",
+  );
+  assert.equal(
+    runInNewContext(/cancel-in-progress: \$\{\{ (.+) \}\}/.exec(docker)[1], {
+      github: { ref: "refs/tags/v1.0.0", event_name: "push" },
+      inputs: { publish: "true" },
+      startsWith: (value, prefix) => value.startsWith(prefix),
+    }),
+    false,
+    "tag publishes finish",
+  );
+  const dispatch = (publish) =>
+    runInNewContext(/cancel-in-progress: \$\{\{ (.+) \}\}/.exec(docker)[1], {
+      github: { ref: "refs/heads/release/1.0", event_name: "workflow_dispatch" },
+      inputs: { publish },
+      startsWith: (value, prefix) => value.startsWith(prefix),
+    });
+  assert.equal(dispatch("true"), false, "manual publishes finish");
+  assert.equal(dispatch("false"), true, "a newer manual check supersedes the running one");
 });
 
 test("desktop packaging retains its upstream job changes without automatic triggers", () => {
   const ciTrigger = readFileSync(ciWorkflowPath, "utf8").split("jobs:", 1)[0];
   assert.doesNotMatch(ciTrigger, /^  (?:push|pull_request|merge_group):/m);
 
-  const source = readFileSync(new URL(".github/workflows/desktop-packages.yml", repoRoot), "utf8");
+  const source = readFileSync(desktopPackagesWorkflowPath, "utf8");
   const trigger = source.split("jobs:", 1)[0];
   assert.deepEqual(triggerKeys(source), ["workflow_dispatch"]);
   assert.doesNotMatch(trigger, /push:|pull_request:/);
-  assert.match(trigger, /^\s+cancel-in-progress: true$/m);
+  assert.match(trigger, /^\s+cancel-in-progress: \$\{\{ github\.ref != 'refs\/heads\/main' \}\}$/m);
   assert.doesNotMatch(source, /dorny\/paths-filter/);
   for (const action of ["actions/checkout", "actions/setup-node", "actions/upload-artifact"]) {
     assert.match(source, new RegExp(`${action}@[0-9a-f]{40} # v\\d+\\.\\d+\\.\\d+`));
@@ -632,7 +678,68 @@ test("stable iOS releases upload once and distribute to external testers before 
     review,
     /APP_BUILD_VERSION="\$\{\{ needs\.build_ios\.outputs\.app_build_version \}\}"/,
   );
+  assert.match(review, /REPLACE_IN_REVIEW="false"/);
   assert.match(review, /bundle exec fastlane ios submit_review/);
+});
+
+test("iOS App Store review queue EAS workflows and Fastlane lanes stay wired and tested", () => {
+  const resubmit = readFileSync(
+    new URL("packages/app/.eas/workflows/resubmit-ios-review.yml", repoRoot),
+    "utf8",
+  );
+  assert.match(
+    resubmit,
+    /replace_in_review:\s*\n\s+type: boolean\s*\n\s+required: false\s*\n\s+default: false/,
+  );
+  assert.match(resubmit, /export REPLACE_IN_REVIEW="\$\{\{ inputs\.replace_in_review \}\}"/);
+  assert.match(resubmit, /bundle exec fastlane ios submit_review/);
+
+  const status = readFileSync(
+    new URL("packages/app/.eas/workflows/ios-review-status.yml", repoRoot),
+    "utf8",
+  );
+  assert.match(status, /^  workflow_dispatch: \{\}$/m);
+  assert.match(status, /bundle exec fastlane ios review_status/);
+
+  const cancel = readFileSync(
+    new URL("packages/app/.eas/workflows/cancel-ios-review.yml", repoRoot),
+    "utf8",
+  );
+  assert.match(cancel, /expected_version:\s*\n\s+type: string\s*\n\s+required: false/);
+  assert.match(cancel, /export EXPECTED_VERSION="\$\{\{ inputs\.expected_version \}\}"/);
+  assert.match(cancel, /bundle exec fastlane ios cancel_review/);
+
+  // Validate all EAS workflow YAML files with Ruby's built-in Psych YAML parser,
+  // check Ruby syntax on Fastlane files, and run the Ruby unit test suite.
+  const yamlCheck = spawnSync(
+    "ruby",
+    [
+      "-ryaml",
+      "-e",
+      'ARGV.each { |p| data = YAML.safe_load_file(p); raise "Invalid YAML: #{p}" unless data.is_a?(Hash) && data["jobs"].is_a?(Hash) }',
+      "packages/app/.eas/workflows/release-mobile.yml",
+      "packages/app/.eas/workflows/resubmit-ios-review.yml",
+      "packages/app/.eas/workflows/ios-review-status.yml",
+      "packages/app/.eas/workflows/cancel-ios-review.yml",
+    ],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  assert.equal(yamlCheck.status, 0, yamlCheck.stderr || yamlCheck.stdout);
+
+  for (const rubyFile of [
+    "packages/app/fastlane/Fastfile",
+    "packages/app/fastlane/ios_review.rb",
+    "packages/app/fastlane/ios_review_test.rb",
+  ]) {
+    const syntax = spawnSync("ruby", ["-c", rubyFile], { cwd: repoRoot, encoding: "utf8" });
+    assert.equal(syntax.status, 0, syntax.stderr || syntax.stdout);
+  }
+
+  const unitTests = spawnSync("ruby", ["packages/app/fastlane/ios_review_test.rb"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.equal(unitTests.status, 0, `${unitTests.stdout}\n${unitTests.stderr}`);
 });
 
 test("eight Playwright shards share one worker per private runner", () => {
@@ -679,6 +786,8 @@ test("quality preserves commands and routes each domain independently after fail
       "npm run test --workspace=@getpaseo/protocol",
       "npm run test --workspace=@getpaseo/client",
       "npm run test --workspace=@getpaseo/highlight",
+      "npm run build:workflows",
+      "npm run test --workspace=@getpaseo/workflows",
       "npm run typecheck:examples --workspace=@getpaseo/client",
     ],
   };
@@ -1547,6 +1656,7 @@ test("local full-Linux checks use the separately pinned check image", () => {
     "libsoup-3.0-0",
     "libgtk-4-1",
     "libevent-2.1-7",
+    "ruby ruby-minitest ruby-psych",
   ])
     assert.ok(dockerfile.includes(input), input);
   assert.match(

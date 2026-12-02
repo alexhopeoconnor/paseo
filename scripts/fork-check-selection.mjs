@@ -279,6 +279,9 @@ export function selectChecks(options, changed) {
   if (full || docsOnly || ciOnly || affected("format"))
     add("format", ["npm", "run", "format:check"]);
   if (!full && (docsOnly || ciOnly || policyOnly)) return { checks, skipped };
+  if (full || changed.some((file) => file.startsWith("scripts/trace-daemon"))) {
+    add("trace-daemon-contract", ["node", "--test", "scripts/trace-daemon.test.mjs"]);
+  }
 
   // A changed test file selects its own project and real prerequisites. Any
   // shared helper, configuration, product source or lockfile change broadens
@@ -342,6 +345,8 @@ export function selectChecks(options, changed) {
     for (const name of ["plugin", "protocol", "client", "highlight"])
       workspace(`${name}-tests`, "test", name);
     workspace("typecheck-client-examples", "typecheck:examples", "client");
+    workspace("build-workflows", "build", "workflows");
+    workspace("workflows-tests", "test", "workflows");
   }
   if (has("relay")) workspace("relay-tests", "test", "relay");
   if (has("server") || has("hub")) {
@@ -437,15 +442,21 @@ const preparationOutputs = {
     "packages/highlight/dist",
     "packages/plugin/dist",
     "packages/protocol/dist",
+    "packages/protocol/src/generated/validation",
     "packages/relay/dist",
   ],
   "build-plugin": ["packages/plugin/dist"],
+  "build-workflows": ["packages/workflows/dist"],
   "build-server": [
     "packages/cli/dist",
+    "packages/cli/dist/index.js",
+    "packages/cli/dist/run.js",
+    "packages/cli/dist/chunks",
     "packages/client/dist",
     "packages/highlight/dist",
     "packages/plugin/dist",
     "packages/protocol/dist",
+    "packages/protocol/src/generated/validation",
     "packages/relay/dist",
     "packages/server/dist",
   ],
@@ -486,6 +497,7 @@ const preparationRequirements = {
   "package-protocol": ["build-app-dependencies"],
   "package-server": ["build-server"],
   "server-tests": ["build-server"],
+  "workflows-tests": ["build-workflows"],
   "typecheck-app": ["build-app-dependencies", "generate-app-route-types"],
   "typecheck-desktop": ["build-server"],
   "typecheck-server": ["build-server"],
@@ -495,6 +507,7 @@ const preparationChecks = new Set([
   "build-app-dependencies",
   "build-plugin",
   "build-server",
+  "build-workflows",
   "generate-app-route-types",
   "install-browser-binaries",
 ]);
@@ -506,6 +519,7 @@ const sourceOnlyChecks = new Set([
   "format",
   "lint",
   "lint-rule-tests",
+  "trace-daemon-contract",
   "typecheck-highlight",
   "workflow-contracts",
 ]);
@@ -547,6 +561,7 @@ const reportFormats = new Map([
   ["relay-tests", "vitest"],
   ["website-browser", "playwright"],
   ["website-unit", "vitest"],
+  ["workflows-tests", "vitest"],
 ]);
 
 function withTestReport(check, format, reportDirectory) {

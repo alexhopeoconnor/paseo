@@ -33,6 +33,11 @@ function createStore(): AttachmentStore {
       if (!value) throw new Error("Missing bytes");
       return value;
     },
+    async readBytes({ attachment }) {
+      const value = values.get(attachment.storageKey);
+      if (!value) throw new Error("Missing bytes");
+      return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+    },
     async resolvePreviewUrl() {
       throw new Error("not used");
     },

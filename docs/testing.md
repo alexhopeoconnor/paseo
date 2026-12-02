@@ -339,7 +339,7 @@ bash scripts/fork-build.sh check --all-linux
 
 ## CI test routing
 
-This fork runs CI by manual dispatch with `affected`, `full-linux`, or `compatibility` scope. The affected scope routes checks by the behavior each suite proves, using `.github/ci-paths.yml`. A package does not inherit every test suite of its runtime consumers: app changes do not run CLI or Electron-wrapper tests, and protocol changes do not run every package that imports the protocol. Cross-package static compatibility belongs to `typecheck`; choose explicit full Linux or cross-platform coverage through the [fork CI scopes](release.md#workstation-fork).
+This fork runs CI by manual dispatch with `affected`, `full-linux`, or `compatibility` scope. The affected scope routes checks by the behavior each suite proves, using `.github/ci-paths.yml`. A package does not inherit every test suite of its runtime consumers: app changes do not run CLI or Electron-wrapper tests, and protocol changes do not run every package that imports the protocol. Cross-package static compatibility belongs to `typecheck`; choose explicit full Linux or cross-platform coverage through the [fork CI scopes](release.md#workstation-fork). CLI end-to-end tests exercise the real daemon and also run for server and builtin plugin changes. Changes to the workflows workspace select its SDK checks.
 
 Required matrix legs are declared as statically named jobs. Their shared steps use YAML anchors, while job-level `if` conditions let GitHub report an unaffected leg as genuinely skipped without allocating a runner or losing the exact required-check name.
 
