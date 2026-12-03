@@ -186,6 +186,113 @@ describe("draft-store migration", () => {
     });
   });
 
+  it("preserves v8 occurrence and checkpoint identity when migrating to v9", async () => {
+    const persisted = {
+      drafts: {
+        "agent:server:agent": {
+          ...activeDraft("v8 bound draft", 100, [githubIssueAttachment(8)]),
+          draftOccurrenceKey: "occurrence-v8",
+          submissionCheckpointId: "checkpoint-v8",
+        },
+      },
+      createModalDraft: null,
+    };
+
+    await expect(
+      migratePersistedState(
+        persisted,
+        { migrateLegacyImages: passThroughMigrateLegacyImages, nowMs: 101 },
+        8,
+      ),
+    ).resolves.toMatchObject({
+      drafts: {
+        "agent:server:agent": {
+          input: { text: "v8 bound draft", attachments: [githubIssueAttachment(8)] },
+          draftOccurrenceKey: "occurrence-v8",
+          submissionCheckpointId: "checkpoint-v8",
+        },
+      },
+    });
+  });
+
+  it("migrates v9 agent_attachment entries without changing their identity", async () => {
+    const restored: UserComposerAttachment = {
+      kind: "agent_attachment",
+      attachment: {
+        type: "uploaded_file",
+        id: "upload-9",
+        fileName: "photo.png",
+        mimeType: "image/png",
+        size: 42,
+        path: "/tmp/photo.png",
+        role: "image",
+      },
+    };
+    const persisted = {
+      drafts: {
+        "agent:server:agent": {
+          ...activeDraft("v9 restored queue attachment", 100, [restored]),
+          draftOccurrenceKey: "occurrence-v9",
+          submissionCheckpointId: "checkpoint-v9",
+        },
+      },
+      createModalDraft: null,
+    };
+
+    await expect(
+      migratePersistedState(
+        persisted,
+        { migrateLegacyImages: passThroughMigrateLegacyImages, nowMs: 101 },
+        9,
+      ),
+    ).resolves.toMatchObject({
+      drafts: {
+        "agent:server:agent": {
+          input: { text: "v9 restored queue attachment", attachments: [restored] },
+          draftOccurrenceKey: "occurrence-v9",
+          submissionCheckpointId: "checkpoint-v9",
+        },
+      },
+    });
+  });
+
+  it("leaves a v9 agent_attachment envelope unchanged for an older v8 reader", async () => {
+    const restored: UserComposerAttachment = {
+      kind: "agent_attachment",
+      attachment: {
+        type: "uploaded_file",
+        id: "upload-old-reader",
+        fileName: "photo.png",
+        mimeType: "image/png",
+        size: 42,
+        path: "/tmp/photo.png",
+        role: "image",
+      },
+    };
+    const raw = JSON.stringify({
+      state: {
+        drafts: {
+          "agent:server:agent": {
+            ...activeDraft("v9 old reader", 100, [restored]),
+            draftOccurrenceKey: "occurrence-old-reader",
+          },
+        },
+        createModalDraft: null,
+      },
+      version: 9,
+    });
+    const backing = createMemoryStorage();
+    backing.values.set("paseo-drafts", raw);
+    const storage = createPreservingDraftPersistStorage({
+      backingStorage: backing,
+      stateSchema: PersistedDraftStoreSchema,
+      maxVersion: 8,
+    });
+
+    await expect(storage.getItem("paseo-drafts")).resolves.toBeNull();
+    expect(backing.values.get("paseo-drafts")).toBe(raw);
+  });
+
   it("keeps a supported legacy draft for migration", async () => {
     const backing = createMemoryStorage();
     const legacyState = {
@@ -246,12 +353,25 @@ describe("draft-store migration", () => {
 
   it("drops unowned checkout PR context when promoting a scoped New Workspace draft", async () => {
     const issue = githubIssueAttachment(101);
+    const restoredHostAttachment = {
+      kind: "agent_attachment" as const,
+      attachment: {
+        type: "uploaded_file" as const,
+        id: "restored-host-file",
+        fileName: "host.png",
+        mimeType: "image/png",
+        size: 42,
+        path: "/tmp/host.png",
+        role: "image" as const,
+      },
+    };
     const migrated = await migratePersistedState(
       {
         drafts: {
           "new-workspace:server-a:/project/a": activeDraft("keep the prompt", 2, [
             issue,
             githubPrAttachment(202),
+            restoredHostAttachment,
           ]),
         },
         createModalDraft: null,

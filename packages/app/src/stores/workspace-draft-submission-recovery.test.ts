@@ -590,6 +590,52 @@ describe("submission recovery store", () => {
     });
   });
 
+  it("round-trips the exact staged provider switch on a v3 recovery record", async () => {
+    const store = createIndexedDbSubmissionRecoveryStore({
+      databaseName: `provider-${sequence++}`,
+    });
+    const providerSwitch = {
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      thinkingOptionId: null,
+      modeId: null,
+      providerOptions: { reasoning: "high" },
+    };
+    const base = createRecord();
+    const record = createSubmissionRecoveryRecord({
+      id: base.id,
+      clientMessageId: base.clientMessageId,
+      now: 100,
+      submission: base.submission,
+      originalDraft: base.originalDraft,
+      providerSwitch,
+    });
+    await store.putIfAbsent(record);
+
+    await expect(store.get(record.id)).resolves.toMatchObject({
+      schemaVersion: 3,
+      submission: { providerSwitch },
+    });
+  });
+
+  it("reads a v2 record without inventing a provider switch", async () => {
+    const store = createIndexedDbSubmissionRecoveryStore({ databaseName: `v2-${sequence++}` });
+    const base = createRecord();
+    const record = {
+      ...base,
+      schemaVersion: 2 as const,
+      draftOccurrenceKey: "legacy-v2-occurrence",
+    };
+    await store.putIfAbsent(record);
+
+    const stored = await store.get(record.id);
+    expect(stored).toMatchObject({
+      schemaVersion: 2,
+      draftOccurrenceKey: "legacy-v2-occurrence",
+    });
+    expect(stored?.submission.providerSwitch).toBeUndefined();
+  });
+
   it("retains image and pasted-text bytes for queued or reviewable recovery records", () => {
     const metadata = {
       id: "text-bytes",

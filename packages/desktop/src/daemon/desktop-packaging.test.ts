@@ -77,13 +77,14 @@ describe("desktop packaging", () => {
           "-B",
           "-c",
           String.raw`
-import importlib.util, pathlib, subprocess, sys, tempfile
+import importlib.util, os, pathlib, subprocess, sys, tempfile
 from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("publication", sys.argv[1])
 publication = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publication)
 
 with tempfile.TemporaryDirectory() as directory:
+    os.environ.pop("PASEO_PUBLICATION_CPUS", None)
     for capacity, expected in [(1, 1), (2, 2), (4, 4), (64, 4)]:
         commands = []
         def run(command, **options):
@@ -136,6 +137,82 @@ print("scanner capacity, two-CPU compatibility and fail-closed diagnostics verif
       expect(result.status, result.stderr).toBe(0);
       expect(result.stdout).toContain(
         "scanner capacity, two-CPU compatibility and fail-closed diagnostics verified",
+      );
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "honors a strictly validated publication scanner CPU cap",
+    () => {
+      const inspectorPath = join(packageRoot, "..", "..", "scripts", "check-publication.py");
+      const result = spawnSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          String.raw`
+import importlib.util, os, pathlib, subprocess, sys, tempfile
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location("publication", sys.argv[1])
+publication = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(publication)
+
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    def inspector_for(name):
+        inspector = publication.Inspector(root / name)
+        inspector.bytes(b"const value = 1;", "example.js")
+        return inspector
+    def scan(capacity, requested):
+        commands = []
+        def run(command, **options):
+            commands.append(command)
+            assert options["stdout"] == subprocess.PIPE
+            assert options["stderr"] == subprocess.PIPE
+            if command[:2] == ["docker", "info"]:
+                assert command == ["docker", "info", "--format", "{{.NCPU}}"]
+                assert options["timeout"] > 0
+                return subprocess.CompletedProcess(command, 0, f"{capacity}\n".encode(), b"")
+            assert command[:2] == ["docker", "run"]
+            assert command[command.index("--cpus") + 1] == str(requested)
+            assert f"GOMAXPROCS={requested}" in command
+            return subprocess.CompletedProcess(command, 0, b"[]", b"")
+        with patch.dict(os.environ, {"PASEO_PUBLICATION_CPUS": str(requested)}):
+            with patch.object(publication.subprocess, "run", side_effect=run):
+                inspector_for(f"cap-{capacity}-{requested}").scan()
+        assert len(commands) == 2
+    for capacity, requested in [(1, 1), (2, 2), (4, 2), (4, 4), (8, 2), (8, 4)]:
+        scan(capacity, requested)
+    def expect_error(capacity, requested, message):
+        commands = []
+        def run(command, **options):
+            commands.append(command)
+            if command[:2] == ["docker", "info"]:
+                return subprocess.CompletedProcess(command, 0, f"{capacity}\n".encode(), b"")
+            raise AssertionError("scanner must not run with an invalid CPU cap")
+        with patch.dict(os.environ, {"PASEO_PUBLICATION_CPUS": requested}):
+            with patch.object(publication.subprocess, "run", side_effect=run):
+                try:
+                    inspector_for(f"reject-{capacity}-{requested or 'empty'}").scan()
+                except publication.InspectionError as error:
+                    assert str(error) == message
+                else:
+                    raise AssertionError("Invalid scanner CPU cap did not block scanning")
+        assert len(commands) == 1
+    for requested in ["0", "-1", "", "two", "2.5", " 2", "02", "+2"]:
+        expect_error(8, requested, "PASEO_PUBLICATION_CPUS must be a positive integer")
+    expect_error(2, "3", "PASEO_PUBLICATION_CPUS exceeds the scanner CPU cap")
+    expect_error(8, "5", "PASEO_PUBLICATION_CPUS exceeds the scanner CPU cap")
+    expect_error(64, "8", "PASEO_PUBLICATION_CPUS exceeds the scanner CPU cap")
+print("publication scanner CPU cap validation and forwarding verified")
+`,
+          inspectorPath,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(
+        "publication scanner CPU cap validation and forwarding verified",
       );
     },
   );

@@ -2528,6 +2528,167 @@ test("Docker memory parsing matches bytes and binary unit suffixes before sizing
     assert.notEqual(spawnSync("python3", ["-c", script, value]).status, 0);
 });
 
+test("package and baseline resource options are validated and forwarded to Docker", (t) => {
+  if (process.platform === "win32") {
+    t.skip("fork-build.sh requires a POSIX shell");
+    return;
+  }
+  if (process.getuid?.() === 0) {
+    t.skip("fork-build.sh refuses to run as root");
+    return;
+  }
+
+  const directory = mkdtempSync(join(tmpdir(), "fork-build-resources-"));
+  try {
+    const repo = join(directory, "repo");
+    mkdirSync(join(repo, "scripts"), { recursive: true });
+    writeFileSync(
+      join(repo, "scripts/fork-build.sh"),
+      readFileSync(new URL("scripts/fork-build.sh", repoRoot)),
+    );
+    const builderImage = `sha256:${"a".repeat(64)}`;
+    const policy = JSON.stringify({
+      builderImage,
+      checkBuilderImage: `sha256:${"b".repeat(64)}`,
+      runtimeVersion: "0.0.0-test",
+    });
+    const policyPath = join(directory, "policy.json");
+    writeFileSync(policyPath, policy);
+    writeFileSync(join(repo, "fork-release.json"), policy);
+    writeFileSync(join(repo, "scripts/fork-build.mjs"), "");
+    for (const relative of [
+      ".gitleaks.toml",
+      "scripts/check-publication.sh",
+      "scripts/check-publication.py",
+      "scripts/publication-scanner.json",
+      "scripts/publication-exceptions.json",
+      "scripts/publication-pruned-files.json",
+    ])
+      writeFileSync(join(repo, relative), "");
+
+    const bin = join(directory, "bin");
+    mkdirSync(bin);
+    const docker = `#!/usr/bin/env bash
+set -e
+if [[ \${1:-} == image && \${2:-} == inspect ]]; then
+  printf '%s\\n' "\${FAKE_IMAGE}"
+  exit 0
+fi
+if [[ \${1:-} == run ]]; then
+  printf '%s\\0' "$@" > "\${FAKE_DOCKER_ARGS}"
+  exit 17
+fi
+exit 0
+`;
+    const git = `#!/usr/bin/env bash
+set -e
+if [[ \${1:-} == -C ]]; then shift 2; fi
+case "\${1:-}" in
+  rev-parse) printf '%s\\n' "\${FAKE_COMMIT}" ;;
+  status) exit 0 ;;
+  show) cat "\${FAKE_POLICY}" ;;
+  verify-commit) exit 0 ;;
+  clone) stage="\${@: -1}"; mkdir -p "$stage/scripts" ;;
+  *) exit 0 ;;
+esac
+`;
+    const jq = `#!/usr/bin/env bash
+if [[ " $* " == *" .runtimeVersion "* ]]; then
+  printf '%s\\n' "0.0.0-test"
+else
+  printf '%s\\n' "\${FAKE_IMAGE}"
+fi
+`;
+    for (const [name, body] of [
+      ["docker", docker],
+      ["git", git],
+      ["jq", jq],
+    ]) {
+      const command = join(bin, name);
+      writeFileSync(command, body);
+      chmodSync(command, 0o755);
+    }
+
+    let sequence = 0;
+    const run = (args, commit = "a".repeat(40)) => {
+      const argsPath = join(directory, `docker-${sequence++}.args`);
+      const result = spawnSync("bash", [join(repo, "scripts/fork-build.sh"), ...args], {
+        cwd: repo,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH ?? ""}`,
+          HOME: directory,
+          XDG_CACHE_HOME: join(directory, "cache"),
+          XDG_STATE_HOME: join(directory, "state"),
+          FAKE_COMMIT: commit,
+          FAKE_POLICY: policyPath,
+          FAKE_IMAGE: builderImage,
+          FAKE_DOCKER_ARGS: argsPath,
+        },
+      });
+      const argv = existsSync(argsPath)
+        ? readFileSync(argsPath).toString().split("\0").filter(Boolean)
+        : null;
+      return { result, argv };
+    };
+    const assertResources = (argv, cpus, memoryMib, workers) => {
+      assert.ok(argv);
+      assert.equal(argv[argv.indexOf("--cpus") + 1], String(cpus));
+      assert.equal(argv[argv.indexOf("--memory") + 1], `${memoryMib}m`);
+      assert.ok(argv.includes(`PASEO_CHECK_CPUS=${cpus}`));
+      assert.ok(argv.includes(`PASEO_CHECK_MEMORY_MIB=${memoryMib}`));
+      assert.ok(argv.includes(`PASEO_CHECK_WORKERS=${workers}`));
+      assert.ok(
+        argv.includes(`NODE_OPTIONS=--max-old-space-size=${Math.floor((memoryMib * 3) / 4)}`),
+      );
+    };
+
+    const commit = "a".repeat(40);
+    const defaults = run(["package", "--ref", commit]);
+    assert.equal(defaults.result.status, 17, defaults.result.stderr);
+    assertResources(defaults.argv, 8, 32768, 4);
+
+    const packageOverride = run([
+      "package",
+      "--ref",
+      commit,
+      "--cpus",
+      "2",
+      "--memory",
+      "6g",
+      "--workers",
+      "2",
+    ]);
+    assert.equal(packageOverride.result.status, 17, packageOverride.result.stderr);
+    assertResources(packageOverride.argv, 2, 6144, 2);
+
+    const baseline = "8938fde3c713143f12eacbdd60c11fdfc0be0fb1";
+    const baselineOverride = run(
+      ["baseline", "--ref", baseline, "--cpus", "2", "--memory", "6g", "--workers", "2"],
+      baseline,
+    );
+    assert.equal(baselineOverride.result.status, 17, baselineOverride.result.stderr);
+    assertResources(baselineOverride.argv, 2, 6144, 2);
+
+    for (const args of [
+      ["package", "--ref", commit, "--cpus", "0"],
+      ["package", "--ref", commit, "--workers", "0"],
+      ["package", "--ref", commit, "--memory", "nope"],
+      ["package", "--ref", commit, "--bogus"],
+      ["package", "--cpus", "2"],
+      ["package", "--ref", commit, "--ref", commit],
+      ["baseline", "--ref", baseline, "--cpus", "0"],
+    ]) {
+      const rejected = run(args, args.includes(baseline) ? baseline : commit);
+      assert.equal(rejected.result.status, 2, rejected.result.stderr);
+      assert.equal(rejected.argv, null);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("the lightweight publication hook installer preserves existing hooks", () => {
   const directory = mkdtempSync(join(tmpdir(), "publication-hook-"));
   try {

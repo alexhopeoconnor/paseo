@@ -6,7 +6,50 @@ Keep upstream backports separate from fork features. Remove a patch only after i
 replacement passes the listed behavioral checks. The release process is in
 [release.md](release.md#workstation-fork).
 
-## v0.18.2 integration
+## v0.19.0 integration
+
+The selected release is `v0.19.0`, commit `8c2c5d510379de557721022f5af3c38e27960498`
+(annotated tag object `88f1582dc0d430d5a36ff443fa55f7b178ba617e`). The starting fork is
+signed `c877846b81c9361c21f53664d04053923ec36553`, the retained v0.18.2 candidate;
+that candidate was not deployed. The installed rollback baseline remains
+`0.17.6-workstation.2`.
+
+Compare release endpoint trees against v0.18.2 (`7762ce06398a365a31befd507da9319d0175b6b6`),
+not only the merge base: upstream release cherry-picks make the Git merge base
+`eadd7c21bb69196c94e5e907699901193540f501`. With renames expanded to their old and
+new paths, the fork changed 406 paths, upstream changed 1,269, and 177 intersect.
+There were 78 initial textual conflicts. A clean
+merge alone does not establish behavioral preservation.
+
+The integration must retain these boundaries:
+
+- Durable host queues, provider switching and SQLite-owned history coexist with
+  exact archive ownership and the fork's no-uncertain-replay policy. Queue admission
+  and provider dispatch are separate receipts. History and queued work require a
+  new downgrade review; the earlier v0.18.2 binary rollback receipt is insufficient.
+- Composer occurrence reservations and v6/v7/v8 readers survive the upstream queue
+  UI and draft fixes. New v9 drafts and v3 recovery checkpoints preserve agent attachments
+  and the exact staged provider switch; older readers must retain unsupported records.
+  Attachment cleanup stays fail-closed and old-host transport fallback remains available.
+- Streaming Markdown parts and upstream performance changes preserve browser selection,
+  Find, configurable preview limits and stable reading positions.
+- New client-plugin consent, split app/daemon requirements and workspace layout APIs
+  retain confirmed file dispatch, panel retention, fresh close protection and reveal.
+- Desktop sandbox, managed updates, instance-specific status probes, manual build routing,
+  generated inputs and signed package provenance remain mandatory. New SQLite dependencies
+  require fresh dependency and installed-package checks.
+
+The selected release includes three changes deferred during v0.18.2 preparation:
+#11430 (`c9ec9863b`, dirty-worktree retention), #11452 (`0b5b9b511`, daemon-key
+confirmation and state-directory access guards), and #10590 (`535f3d36d`, concurrent
+archive idempotency). Their commits are ancestors of the selected tag. They are
+upstream release changes now, with fork archive receipts and exact-owner recovery
+preserved around them. The historical deferral below does not apply to this target.
+
+This section records the integration scope. Acceptance and exact artifact identities
+belong to the release packet; no v0.18.2 receipt is a v0.19.0 runtime pass.
+
+## Historical v0.18.2 integration
 
 Target `7762ce06398a365a31befd507da9319d0175b6b6` incorporates the stock v0.18.2 implementation. The previously published workstation tip is `8db250bcc418e566d2cd76537a50387bdfc59e41`. Compare endpoint trees against v0.17.6 (`afb8634dc3157e443e608382a7ef10ddf13db2a9`) because upstream ships release cherry-picks. The fork changed 397 paths, upstream changed 1,086 and 129 intersect. The seven historic backports and released #10928 and #8794 are already accounted for.
 
@@ -21,7 +64,10 @@ Target `7762ce06398a365a31befd507da9319d0175b6b6` incorporates the stock v0.18.2
 
 **Bounded backport decisions.** Defer #11430: its post-teardown worktree retention changes CLI, protocol and archive outcomes and needs a dedicated dirty/unknown and rollback review. Defer #11452: its peer identity confirmation and filesystem guard span both app trust state and daemon authorization. Track it explicitly as an outstanding security change for separate evaluation. Defer #10590: sharing archive results against its main lifecycle implementation does not establish the required parent/child retry and receipt semantics. Exclude open #11690: after two stalled reads, both underlying filesystem slots can still be occupied; the healthy full path remains the workaround. None of these changes is included as a discretionary backport.
 
-The candidate retains the released history/queue architecture, panel APIs and service proxy. Future adoption of durable queues requires proving that unreadable history or repeated text cannot trigger replay or clear an uncertain submission. Evaluate migration and rollback against preserved fork records before a later base change.
+The v0.18.2 preparation did not establish compatibility with v0.19's durable
+SQLite histories and queues. That boundary belongs to the v0.19 integration above:
+unreadable history or repeated text must not trigger replay or clear an uncertain
+submission, and migration and rollback must account for the preserved fork records.
 
 ## Historical v0.17.6 preservation ledger
 

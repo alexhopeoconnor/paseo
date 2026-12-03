@@ -19,6 +19,7 @@ import {
   expectComposerVisible,
   cancelAgent,
   composerLocator,
+  configureComposerInterruptSend,
   expectQueuedMessageButton,
   fillComposerDraft,
   holdSendButton,
@@ -576,29 +577,21 @@ async function queueMessage(page: Page, prompt: string): Promise<void> {
   await sendDraftToQueue(page);
 }
 
-async function expectQueuedSendFailuresRetained(page: Page, prompts: string[]): Promise<void> {
-  await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(0);
+async function expectUncertainQueuedSubmissionRetained(page: Page, prompt: string): Promise<void> {
   const reviewPills = page.getByTestId("composer-submission-needs-review");
-  await expect(reviewPills).toHaveCount(prompts.length);
-  const retainedPrompts: string[] = [];
-  for (let index = 0; index < prompts.length; index += 1) {
-    await expect(reviewPills.nth(index)).toBeVisible();
-    await reviewPills.nth(index).click();
-    const sheet = page.getByTestId("composer-submission-recovery-sheet");
-    await expect(sheet).toBeVisible();
-    await expect(sheet.getByTestId("composer-submission-recovery-error")).toContainText(
-      "dispatch provenance",
-    );
-    retainedPrompts.push(
-      await sheet.getByTestId("composer-submission-recovery-preview").innerText(),
-    );
-    await sheet.getByRole("button", { name: "Close" }).click();
-    await expect(sheet).toHaveCount(0);
-  }
-  expect(retainedPrompts.sort()).toEqual([...prompts].sort());
-  for (const prompt of prompts) {
-    await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toHaveCount(0);
-  }
+  await expect(reviewPills).toHaveCount(1);
+  await expect(reviewPills.first()).toBeVisible();
+  await reviewPills.first().click();
+  const sheet = page.getByTestId("composer-submission-recovery-sheet");
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByTestId("composer-submission-recovery-preview")).toHaveText(prompt);
+  await sheet.getByRole("button", { name: "Close" }).click();
+  await expect(sheet).toHaveCount(0);
+  // An unknown enqueue outcome may already be held by the host. Keep the
+  // composer cleared and the exact checkpoint inspectable rather than
+  // replaying the text into a possible duplicate send.
+  await expectComposerDraft(page, "");
+  await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toHaveCount(0);
 }
 
 async function expectFailedSubmissionRestored(page: Page, prompt: string): Promise<void> {
@@ -619,14 +612,14 @@ async function expectInterruptedTurnOrderAfterReconnect(
   });
   const prompt = "Keep this prompt before its response.";
   try {
+    await configureComposerInterruptSend(page);
     await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
     await expectComposerVisible(page);
     await agent.client.sendAgentMessage(agent.agentId, "Start the turn that will be interrupted.");
     await expect(page.getByRole("button", { name: /stop|cancel/i }).first()).toBeVisible();
     await expect(page.getByText("Cycle 1", { exact: true })).toBeVisible();
-    await queueMessage(page, prompt);
     gate.setAgentStreamSuppressed(true);
-    await page.getByRole("button", { name: "Send queued message now" }).click();
+    await submitMessage(page, prompt);
     const promptRow = page.getByTestId("user-message").filter({ hasText: prompt });
     await expect(promptRow).toBeVisible();
     await gate.waitForServerMessage("send_agent_message_response");
@@ -854,14 +847,14 @@ async function expectLegacyAssistantStartsAfterInterruptedPrompt(
   });
   const prompt = "Start the replacement answer after this prompt.";
   try {
+    await configureComposerInterruptSend(page);
     await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
     await expectComposerVisible(page);
     await agent.client.sendAgentMessage(agent.agentId, "Start the interrupted answer.");
     await expect(page.getByText("Cycle 1", { exact: true })).toBeVisible();
-    await queueMessage(page, prompt);
     gate.setAssistantMessageIdsStripped(true);
     gate.setAgentStreamEventSuppressed("turn_canceled", true);
-    await page.getByRole("button", { name: "Send queued message now" }).click();
+    await submitMessage(page, prompt);
     const promptRow = page.getByTestId("user-message").filter({ hasText: prompt });
     const replacementAnswer = page.getByText("(end of synthetic stream)", { exact: true }).last();
     await expect(promptRow).toBeVisible();
@@ -1322,6 +1315,7 @@ test.describe("Agent message submission", () => {
       gate.holdNextServerMessage("cancel_agent_response");
       await page.getByRole("button", { name: "Stop agent", exact: true }).click();
       await gate.waitForHeldServerMessage();
+      await page.getByRole("button", { name: "Send queued message now" }).click();
 
       await expect(page.getByTestId("user-message").filter({ hasText: secondPrompt })).toHaveCount(
         1,
@@ -1619,6 +1613,30 @@ test.describe("Agent message submission", () => {
     await expect(retainedSheet).toHaveCount(0);
   });
 
+  test("keeps a follow-up draft after the earlier send is rejected", async ({ page }, testInfo) => {
+    const gate = await gateNextAgentMessage(page);
+    const agent = await seedMockAgentWorkspace({
+      repoPrefix: `pending-rejection-${testInfo.workerIndex}-`,
+      title: "Pending rejection",
+      model: "ten-second-stream",
+      featureValues: { mockPromptRejections: 1 },
+    });
+    try {
+      await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
+      await expectAgentIdle(page);
+      await submitMessage(page, "Send this first.");
+      await gate.waitForRequest();
+      await fillComposerDraft(page, "Keep this follow-up.");
+      gate.accept();
+      await expect(
+        page.getByRole("alert").filter({ hasText: "Requested mock prompt rejection" }),
+      ).toBeVisible();
+      await expectComposerDraft(page, "Keep this follow-up.");
+    } finally {
+      await agent.cleanup();
+    }
+  });
+
   test("restores an ambiguous Steer failure without retrying or interrupting", async ({
     page,
   }, testInfo) => {
@@ -1736,6 +1754,8 @@ test.describe("Agent message submission", () => {
       await test.step("holding Send queues the draft", async () => {
         await fillComposerDraft(page, queuedPrompt);
         await holdSendButton(page, "Send and steer");
+        expect((await gate.waitForRequest()).activeTurnBehavior).toBe("queue");
+        gate.accept();
         await expectQueuedMessageButton(page);
         await expectComposerDraft(page, "");
         await expectAgentReadyToInterrupt(page);
@@ -1744,19 +1764,22 @@ test.describe("Agent message submission", () => {
         ).toHaveCount(0);
       });
 
-      await test.step("tapping Send still steers", async () => {
+      await test.step("tapping Send still steers and takes the queued row along", async () => {
         const steeredPrompt = "Steer this turn with a tap.";
         await fillComposerDraft(page, steeredPrompt);
         await page.getByRole("button", { name: "Send and steer", exact: true }).click();
 
-        const request = await gate.waitForRequest();
+        const request = await gate.waitForRequest(2);
         expect(request.text).toBe(steeredPrompt);
         expect(request.activeTurnBehavior).toBe("steer");
-        gate.accept();
+        gate.accept(1);
         await expect(
           page.getByTestId("user-message").filter({ hasText: steeredPrompt }),
         ).toHaveCount(1);
-        await expectQueuedMessageButton(page);
+        await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(0);
+        await expect(
+          page.getByTestId("user-message").filter({ hasText: queuedPrompt }),
+        ).toHaveCount(1);
       });
     } finally {
       await agent.cleanup();
@@ -1773,34 +1796,27 @@ test.describe("Agent message submission", () => {
     await replaySteeredSleepTurnInBrowser(page, testInfo, "codex");
   });
 
-  test("retains overlapping queued sends for review when their connection fails", async ({
+  test("retains an uncertain queued send for review without replaying it", async ({
     page,
   }, testInfo) => {
     test.setTimeout(120_000);
     const gate = await gateNextAgentMessage(page);
     const agent = await startRunningMockAgent(page, {
-      prefix: `overlapping-queued-send-${testInfo.workerIndex}-`,
+      prefix: `queue-connection-lost-${testInfo.workerIndex}-`,
       model: "one-minute-stream",
-      prompt: "Keep the agent running while messages queue.",
+      prompt: "Keep the agent running while a message queues.",
     });
-    const prompts = ["Restore the first queued send.", "Restore the second queued send."];
+    const prompt = "Retain this queued message for review.";
     try {
-      await queueMessage(page, prompts[0]);
-      await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(1);
-      await expectComposerDraft(page, "");
-      await queueMessage(page, prompts[1]);
-      await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(2);
-      await expectComposerDraft(page, "");
-      await page.getByRole("button", { name: "Send queued message now" }).first().click();
-      expect((await gate.waitForRequest(1)).text).toBe(prompts[0]);
-      await page.getByRole("button", { name: "Send queued message now" }).first().click();
-      expect((await gate.waitForRequest(2)).text).toBe(prompts[1]);
+      await fillComposerDraft(page, prompt);
+      await sendDraftToQueue(page);
+      await gate.waitForRequest();
       await gate.disconnect();
-      await expectQueuedSendFailuresRetained(page, prompts);
-      expect(gate.requestCount()).toBe(2);
+      await expectUncertainQueuedSubmissionRetained(page, prompt);
+      expect(gate.requestCount()).toBe(1);
       await page.reload();
-      await expectQueuedSendFailuresRetained(page, prompts);
-      expect(gate.requestCount()).toBe(2);
+      await expectUncertainQueuedSubmissionRetained(page, prompt);
+      expect(gate.requestCount()).toBe(1);
     } finally {
       await agent.cleanup();
     }

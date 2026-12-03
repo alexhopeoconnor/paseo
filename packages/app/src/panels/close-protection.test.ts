@@ -51,7 +51,7 @@ describe("panel close protection", () => {
     state.resolve(false);
     await expect(result).resolves.toBe(true);
     expect(resolver).toHaveBeenCalledOnce();
-    expect(close.confirm).toHaveBeenCalledExactlyOnceWith(0);
+    expect(close.confirm).toHaveBeenCalledExactlyOnceWith(0, []);
     expect(close.apply).toHaveBeenCalledOnce();
     expect(close.pending.mock.calls).toEqual([[true], [false]]);
   });
@@ -72,7 +72,7 @@ describe("panel close protection", () => {
       const result = close.run();
       await vi.advanceTimersByTimeAsync(6_000);
       await expect(result).resolves.toBe(false);
-      expect(close.confirm).toHaveBeenCalledExactlyOnceWith(1);
+      expect(close.confirm).toHaveBeenCalledExactlyOnceWith(1, [first]);
       expect(close.apply).not.toHaveBeenCalled();
     },
   );
@@ -84,7 +84,7 @@ describe("panel close protection", () => {
     const close = closeRequest([first, second]);
     close.confirm.mockResolvedValue(false);
     await expect(close.run()).resolves.toBe(false);
-    expect(close.confirm).toHaveBeenCalledExactlyOnceWith(2);
+    expect(close.confirm).toHaveBeenCalledExactlyOnceWith(2, [first, second]);
     expect(resume).toHaveBeenCalledOnce();
     expect(close.apply).not.toHaveBeenCalled();
   });

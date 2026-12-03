@@ -12,7 +12,10 @@ const pendingPanels = new Set<string>();
 interface PanelCloseRequest<Result> {
   identities: readonly PanelInstanceIdentity[];
   cancelled: Result;
-  confirm(protectedCount: number): Promise<boolean>;
+  confirm(
+    protectedCount: number,
+    protectedIdentities: readonly PanelInstanceIdentity[],
+  ): Promise<boolean>;
   apply(
     isCurrent: (identity: PanelInstanceIdentity) => boolean,
     markClosed: (identity: PanelInstanceIdentity) => void,
@@ -93,7 +96,11 @@ export async function requestPanelClose<Result>(input: PanelCloseRequest<Result>
       const resume = snapshot.attributes.suspendPendingSave?.();
       if (resume) resumeWrites.set(key, resume);
     }
-    if (!(await input.confirm(protectedCount)) || !allCurrent()) return input.cancelled;
+    const protectedIdentities = input.identities.filter((identity) =>
+      protectionByPanel.get(buildPanelInstanceKey(identity)),
+    );
+    if (!(await input.confirm(protectedCount, protectedIdentities)) || !allCurrent())
+      return input.cancelled;
     const result = await input.apply(isCurrent, (identity) =>
       closedPanels.add(buildPanelInstanceKey(identity)),
     );

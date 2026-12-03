@@ -2,6 +2,8 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { userEvent } from "@vitest/browser/context";
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 
 const { flushDraftPersistStorageOrThrowMock } = vi.hoisted(() => ({
   flushDraftPersistStorageOrThrowMock: vi.fn(),
@@ -21,6 +23,7 @@ vi.mock("@/contexts/toast-context", () => ({
   useToast: () => ({ show: vi.fn(), copied: vi.fn(), error: vi.fn() }),
 }));
 vi.mock("@/hooks/use-archive-agent", () => ({
+  archiveAgent: vi.fn(async () => undefined),
   clearArchiveAgentPending: vi.fn(),
 }));
 // Fork navigation is outside this mounted submission/stream boundary.
@@ -82,7 +85,14 @@ vi.mock("@/runtime/host-runtime", () => {
     getHostRuntimeStore: () => ({
       beginAgentCancellation: () => "test-cancellation",
       settleAgentCancellation: () => undefined,
-      getClient: () => hostRuntimeTestState.client,
+      getClient: () => {
+        const client = hostRuntimeTestState.client as Record<string, unknown> | null;
+        if (!client) return null;
+        // The host sync/queue store asks the runtime client for server info.
+        // Fixture clients only implement the send/upload surface they need.
+        return { getLastServerInfoMessage: () => null, ...client };
+      },
+      subscribe: (_serverId: string, _listener: () => void) => () => undefined,
       fetchAgentTimeline: async () => {
         throw new Error("Unexpected timeline fetch in submission fixture");
       },
@@ -146,6 +156,7 @@ import {
 import { resolveComposerSubmissionIdentity } from "@/composer/submission/recovery";
 import { Composer } from "./index";
 import { ComposerEditingSession } from "./editing-session";
+import { useStagedProviderSwitchStore } from "./provider-switch/store";
 import { persistPastedTextAttachment } from "./pasted-text-attachment";
 import { useAgentInputDraft } from "./draft/input-draft";
 import { useDraftStore } from "@/stores/draft-store";
@@ -266,6 +277,12 @@ function makeAgentRunning(agentId: string): void {
   const store = useSessionStore.getState();
   store.initializeSession("server", null as never);
   store.setAgents("server", new Map([[agentId, createRunningAgent(agentId)]]));
+}
+
+function enableAgentMessageQueue(): void {
+  useSessionStore.getState().updateSessionServerInfo("server", {
+    features: { agentMessageQueue: true, providerSwitching: true },
+  } as never);
 }
 
 function createDeferred<T>() {
@@ -522,6 +539,7 @@ function PersistedDraftComposer({
       textReplacement={draft.textReplacement}
       attachments={draft.attachments}
       onChangeAttachments={draft.setAttachments}
+      getDraftRevision={draft.getRevision}
       clearDraft={draft.clear}
       submissionBinding={draft.submissionBinding}
       submissionSnapshot={draft.submissionSnapshot}
@@ -610,6 +628,7 @@ function ControlledComposer({
       textReplacement={textReplacement}
       attachments={attachments}
       onChangeAttachments={handleChangeAttachments}
+      getDraftRevision={TEST_DRAFT_REVISION}
       clearDraft={handleClearDraft}
       {...(runtimeSubmit ? {} : { onSubmitMessage: handleSubmitMessage })}
       allowEmptySubmit={allowEmptySubmit}
@@ -622,6 +641,7 @@ function ControlledComposer({
 }
 
 const EMPTY_TEST_STREAM: StreamItem[] = [];
+const TEST_DRAFT_REVISION = () => 0;
 const TEST_PANE_FOCUS = createPaneFocusContextValue({
   isWorkspaceFocused: true,
   isPaneFocused: true,
@@ -796,6 +816,13 @@ async function waitForReact(predicate: () => boolean): Promise<void> {
   });
 }
 
+async function queueWithKeyboard(textarea: HTMLTextAreaElement): Promise<void> {
+  act(() => textarea.focus());
+  await act(async () => {
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+  });
+}
+
 function submitButton(container: HTMLElement): HTMLElement {
   const button = container.querySelector('[data-testid="submit"]');
   if (!(button instanceof HTMLElement)) throw new Error("submit button not found");
@@ -860,6 +887,7 @@ beforeEach(() => {
   dictationTestState.onTranscript = null;
   hostRuntimeTestState.client = null;
   hostRuntimeTestState.isConnected = false;
+  useSessionStore.getState().clearSession("server");
   useWorkspaceAttachmentsStore.setState({ attachmentsByScope: {} });
 });
 
@@ -876,13 +904,24 @@ describe("Composer submission lifecycle", () => {
   it("keeps a Ctrl+Enter queue draft until its durable reservation is accepted", async () => {
     const reservation = createDeferred<void>();
     const records: SubmissionRecoveryRecord[] = [];
-    __setSubmissionRecoveryStoreForTests(
-      createRecoveryStore({
-        putGate: reservation.promise,
-        onPut: (record) => records.push(record),
-      }),
-    );
+    const recoveryStore = createRecoveryStore({
+      putGate: reservation.promise,
+      onPut: (record) => records.push(record),
+    });
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
     makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const stagedProviderSwitch = {
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      thinkingOptionId: null,
+      modeId: null,
+      providerOptions: { reasoning: "high" },
+    };
+    useStagedProviderSwitchStore.getState().stage("server", "agent-a", stagedProviderSwitch);
+    const sendAgentMessage = vi.fn(async () => undefined);
+    hostRuntimeTestState.client = { sendAgentMessage };
+    hostRuntimeTestState.isConnected = true;
     const source = createTextSource("queue after durable reservation");
     const onSubmit = vi.fn(async () => undefined);
     const composer = mountComposer();
@@ -896,37 +935,30 @@ describe("Composer submission lifecycle", () => {
 
       // This is the keyboard route used by Ctrl/Cmd+Enter while a turn runs.
       // The durable put is intentionally held so a premature input clear would
-      // invalidate the snapshot before queue insertion.
-      act(() => {
-        textarea.dispatchEvent(
-          new KeyboardEvent("keydown", {
-            key: "Enter",
-            ctrlKey: true,
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
-      });
+      // invalidate the snapshot before the host queue handoff.
+      await queueWithKeyboard(textarea);
       await waitForReact(() => records.length === 1);
+      expect(records[0]?.submission.providerSwitch).toEqual(stagedProviderSwitch);
       expect(source.textSource.getSnapshot()).toBe("queue after durable reservation");
       expect(textarea.value).toBe("queue after durable reservation");
-      const queuedBeforeReservation =
-        useSessionStore.getState().sessions.server?.queuedMessages.get("agent-a") ?? [];
-      expect(queuedBeforeReservation).toEqual([]);
+      expect(sendAgentMessage).not.toHaveBeenCalled();
 
       await act(async () => reservation.resolve());
-      await waitForReact(() => {
-        const queued =
-          useSessionStore.getState().sessions.server?.queuedMessages.get("agent-a") ?? [];
-        return queued.length === 1;
+      await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
+      expect(sendAgentMessage).toHaveBeenCalledWith("agent-a", "queue after durable reservation", {
+        messageId: records[0]?.clientMessageId,
+        activeTurnBehavior: "queue",
+        attachments: [],
       });
       expect(source.textSource.getSnapshot()).toBe("");
       expect(textarea.value).toBe("");
-      expect(useSessionStore.getState().sessions.server?.queuedMessages.get("agent-a")).toEqual([
-        expect.objectContaining({ text: "queue after durable reservation" }),
-      ]);
+      await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({
+        state: "settled",
+        acceptedAt: expect.any(Number),
+      });
       expect(onSubmit).not.toHaveBeenCalled();
     } finally {
+      useStagedProviderSwitchStore.getState().clear("server", "agent-a");
       useSessionStore.getState().clearSession("server");
     }
   });
@@ -934,12 +966,11 @@ describe("Composer submission lifecycle", () => {
   it("keeps an Insert-and-send dictation transcript until its queued checkpoint is durable", async () => {
     const reservation = createDeferred<void>();
     const records: SubmissionRecoveryRecord[] = [];
-    __setSubmissionRecoveryStoreForTests(
-      createRecoveryStore({
-        putGate: reservation.promise,
-        onPut: (record) => records.push(record),
-      }),
-    );
+    const recoveryStore = createRecoveryStore({
+      putGate: reservation.promise,
+      onPut: (record) => records.push(record),
+    });
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
     const draftKey = "test:dictation-queue-durable";
     const initialText = "typed context";
     const transcript = "spoken queue follow-up";
@@ -947,6 +978,10 @@ describe("Composer submission lifecycle", () => {
       .getState()
       .saveDraftInput({ draftKey, draft: { text: initialText, attachments: [] } });
     makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const sendAgentMessage = vi.fn(async () => undefined);
+    hostRuntimeTestState.client = { sendAgentMessage };
+    hostRuntimeTestState.isConnected = true;
     dictationTestState.isRecording = true;
     dictationTestState.transcript = transcript;
     const onSubmit = vi.fn(async () => undefined);
@@ -973,29 +1008,25 @@ describe("Composer submission lifecycle", () => {
         throw new Error("composer textarea not found");
       expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(queuedText);
       expect(textarea.value).toBe(queuedText);
-      expect(
-        useSessionStore.getState().sessions.server?.queuedMessages.get("agent-a") ?? [],
-      ).toEqual([]);
+      expect(sendAgentMessage).not.toHaveBeenCalled();
 
       await act(async () => reservation.resolve());
-      await waitForReact(
-        () =>
-          (useSessionStore.getState().sessions.server?.queuedMessages.get("agent-a") ?? [])
-            .length === 1,
-      );
+      await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
 
+      expect(sendAgentMessage).toHaveBeenCalledWith("agent-a", queuedText, {
+        messageId: records[0]?.clientMessageId,
+        activeTurnBehavior: "queue",
+        attachments: [],
+      });
       expect(useDraftStore.getState().drafts[draftKey]).toEqual(
         expect.objectContaining({ lifecycle: "sent", input: { text: "", attachments: [] } }),
       );
       expect(useDraftStore.getState().getDraftInput(draftKey)).toBeUndefined();
       expect(textarea.value).toBe("");
-      expect(useSessionStore.getState().sessions.server?.queuedMessages.get("agent-a")).toEqual([
-        expect.objectContaining({
-          text: queuedText,
-          clientMessageId: records[0]?.clientMessageId,
-          submissionRecoveryId: records[0]?.id,
-        }),
-      ]);
+      await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({
+        state: "settled",
+        acceptedAt: expect.any(Number),
+      });
       expect(onSubmit).not.toHaveBeenCalled();
     } finally {
       useSessionStore.getState().clearSession("server");
@@ -1019,6 +1050,10 @@ describe("Composer submission lifecycle", () => {
       .getState()
       .saveDraftInput({ draftKey, draft: { text: initialText, attachments: [] } });
     makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const sendAgentMessage = vi.fn(async () => undefined);
+    hostRuntimeTestState.client = { sendAgentMessage };
+    hostRuntimeTestState.isConnected = true;
     dictationTestState.isRecording = true;
     dictationTestState.transcript = transcript;
     const onSubmit = vi.fn(async () => undefined);
@@ -1045,9 +1080,7 @@ describe("Composer submission lifecycle", () => {
       }
       expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(queuedText);
       expect(heldTextarea.value).toBe(queuedText);
-      expect(
-        useSessionStore.getState().sessions.server?.queuedMessages.get("agent-a") ?? [],
-      ).toEqual([]);
+      expect(sendAgentMessage).not.toHaveBeenCalled();
 
       await act(async () =>
         reservation.reject(new Error("dictation queue reservation unavailable")),
@@ -1064,13 +1097,281 @@ describe("Composer submission lifecycle", () => {
         throw new Error("composer textarea not found");
       expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(queuedText);
       expect(textarea.value).toBe(queuedText);
-      expect(
-        useSessionStore.getState().sessions.server?.queuedMessages.get("agent-a") ?? [],
-      ).toEqual([]);
+      expect(sendAgentMessage).not.toHaveBeenCalled();
       expect(onSubmit).not.toHaveBeenCalled();
     } finally {
       useSessionStore.getState().clearSession("server");
     }
+  });
+
+  it("keeps accepted queue provenance when local draft clearing fails", async () => {
+    const records: SubmissionRecoveryRecord[] = [];
+    const recoveryStore = createRecoveryStore({
+      putGate: Promise.resolve(),
+      onPut: (record) => records.push(record),
+    });
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
+    makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const sendAgentMessage = vi.fn(async () => undefined);
+    hostRuntimeTestState.client = { sendAgentMessage };
+    hostRuntimeTestState.isConnected = true;
+    flushDraftPersistStorageOrThrowMock.mockRejectedValue(
+      new Error("draft clear storage unavailable"),
+    );
+    const source = createTextSource("accepted despite a clear failure");
+    const onSubmit = vi.fn(async () => undefined);
+    const composer = mountComposer();
+
+    try {
+      composer.render({ agentId: "agent-a", source, onSubmit });
+      await settleReact();
+      const textarea = composer.container.querySelector("textarea");
+      if (!(textarea instanceof HTMLTextAreaElement))
+        throw new Error("composer textarea not found");
+      await queueWithKeyboard(textarea);
+
+      await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
+      await waitForReact(() => source.textSource.getSnapshot() === "");
+      await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({
+        state: "settled",
+        acceptedAt: expect.any(Number),
+      });
+      expect(flushDraftPersistStorageOrThrowMock).toHaveBeenCalled();
+      expect(sendAgentMessage).toHaveBeenCalledTimes(1);
+      expect(onSubmit).not.toHaveBeenCalled();
+    } finally {
+      useSessionStore.getState().clearSession("server");
+    }
+  });
+
+  it("blocks a second window's same occurrence before it can reach the host queue", async () => {
+    const draftKey = "test:cross-window-queue-occurrence";
+    useDraftStore
+      .getState()
+      .saveDraftInput({ draftKey, draft: { text: "one occurrence only", attachments: [] } });
+    const snapshot = useDraftStore.getState().getDraftSubmissionSnapshot(draftKey);
+    if (!snapshot?.draftOccurrenceKey) throw new Error("draft occurrence missing");
+    const lease = {
+      ownerId: "other-window",
+      fence: "other-window-fence",
+      expiresAt: Date.now() + 60_000,
+    };
+    const base = createSubmissionRecoveryRecord({
+      id: "cross-window-queue-record",
+      clientMessageId: "cross-window-queue-record",
+      draftOccurrenceKey: snapshot.draftOccurrenceKey,
+      now: 100,
+      submission: {
+        kind: "agent_message",
+        serverId: "server",
+        agentId: "agent-a",
+        workspaceId: "workspace",
+        draftId: null,
+        cwd: "/repo",
+        text: "one occurrence only",
+        attachments: [],
+      },
+      originalDraft: {
+        ownerKey: "cross-window",
+        text: "one occurrence only",
+        attachments: [],
+        selection: { start: 0, end: 0 },
+      },
+    });
+    __setSubmissionRecoveryStoreForTests(
+      createRecoveryStore({
+        putGate: Promise.resolve(),
+        onPut: () => {},
+        initialRecords: [
+          { ...base, state: "dispatching", lease, dispatchLease: lease, revision: 2 },
+        ],
+      }),
+    );
+    makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const sendAgentMessage = vi.fn(async () => undefined);
+    hostRuntimeTestState.client = { sendAgentMessage };
+    hostRuntimeTestState.isConnected = true;
+    const composer = mountComposer();
+
+    try {
+      composer.render({
+        agentId: "agent-a",
+        source: createTextSource(""),
+        persistedDraftKey: draftKey,
+        onSubmit: async () => undefined,
+      });
+      await waitForReact(
+        () => useDraftStore.getState().getDraftInput(draftKey)?.text === "one occurrence only",
+      );
+      act(() => submitButton(composer.container).click());
+
+      await waitForReact(
+        () =>
+          composer.container
+            .querySelector('[role="alert"]')
+            ?.textContent?.includes("recovery checkpoint") ?? false,
+      );
+      expect(sendAgentMessage).not.toHaveBeenCalled();
+      await expect(
+        useSessionStore.getState().sessions.server?.agentStreamTail.get("agent-a"),
+      ).toBeUndefined();
+    } finally {
+      useSessionStore.getState().clearSession("server");
+      useDraftStore.getState().clearDraftInput({ draftKey });
+    }
+  });
+
+  it.each([
+    { turn: "open" as const, label: "an active turn and captured force-send" },
+    { turn: "idle" as const, label: "a host running with idle turn presentation" },
+  ])("queues a staged switch with $label", async ({ turn }) => {
+    const records: SubmissionRecoveryRecord[] = [];
+    const recoveryStore = createRecoveryStore({
+      putGate: Promise.resolve(),
+      onPut: (record) => records.push(record),
+    });
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
+    const sessionStore = useSessionStore.getState();
+    sessionStore.initializeSession("server", null as never);
+    const runningAgent = createRunningAgent("agent-a");
+    sessionStore.setAgents(
+      "server",
+      new Map([
+        [
+          "agent-a",
+          {
+            ...runningAgent,
+            turn:
+              turn === "open"
+                ? runningAgent.turn
+                : { phase: "idle" as const, cancellationRequestId: null },
+          },
+        ],
+      ]),
+    );
+    enableAgentMessageQueue();
+    const stagedProviderSwitch = {
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      thinkingOptionId: null,
+      modeId: null,
+      providerOptions: {},
+    };
+    useStagedProviderSwitchStore.getState().stage("server", "agent-a", stagedProviderSwitch);
+    const sendAgentMessage = vi.fn(async () => undefined);
+    const switchAgentProvider = vi.fn(async () => ({}));
+    hostRuntimeTestState.client = { sendAgentMessage, switchAgentProvider };
+    hostRuntimeTestState.isConnected = true;
+    const source = createTextSource("queue the staged switch");
+    const onSubmit = vi.fn(async () => undefined);
+    const composer = mountComposer();
+
+    try {
+      composer.render({ agentId: "agent-a", source, onSubmit });
+      await settleReact();
+      const textarea = composer.container.querySelector("textarea");
+      if (!(textarea instanceof HTMLTextAreaElement))
+        throw new Error("composer textarea not found");
+      act(() => {
+        textarea.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+
+      await waitForReact(() => switchAgentProvider.mock.calls.length === 1);
+      expect(switchAgentProvider).toHaveBeenCalledWith("agent-a", {
+        provider: stagedProviderSwitch.provider,
+        model: stagedProviderSwitch.model,
+        modeId: stagedProviderSwitch.modeId,
+        thinkingOptionId: stagedProviderSwitch.thinkingOptionId,
+        providerOptions: stagedProviderSwitch.providerOptions,
+        text: "queue the staged switch",
+        messageId: expect.any(String),
+        activeTurnBehavior: "queue",
+        attachments: [],
+      });
+      expect(sendAgentMessage).not.toHaveBeenCalled();
+      await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({
+        state: "settled",
+        submission: { providerSwitch: stagedProviderSwitch },
+      });
+      await waitForReact(() => source.textSource.getSnapshot() === "");
+      expect(onSubmit).not.toHaveBeenCalled();
+    } finally {
+      useStagedProviderSwitchStore.getState().clear("server", "agent-a");
+      useSessionStore.getState().clearSession("server");
+    }
+  });
+
+  it("keeps overlapping host-queue outcomes independent across composer instances", async () => {
+    const firstReply = createDeferred<void>();
+    const secondReply = createDeferred<void>();
+    const records: SubmissionRecoveryRecord[] = [];
+    const recoveryStore = createRecoveryStore({
+      putGate: Promise.resolve(),
+      onPut: (record) => records.push(record),
+    });
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
+    makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const sendAgentMessage = vi
+      .fn()
+      .mockImplementationOnce(() => firstReply.promise)
+      .mockImplementationOnce(() => secondReply.promise);
+    hostRuntimeTestState.client = { sendAgentMessage };
+    hostRuntimeTestState.isConnected = true;
+    const firstSource = createTextSource("first queued occurrence");
+    const secondSource = createTextSource("second queued occurrence");
+    const first = mountComposer();
+    const second = mountComposer();
+    const submit = async (container: HTMLElement) => {
+      const textarea = container.querySelector("textarea");
+      if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("composer textarea missing");
+      await queueWithKeyboard(textarea);
+    };
+    first.render({ agentId: "agent-a", source: firstSource, onSubmit: async () => undefined });
+    second.render({ agentId: "agent-a", source: secondSource, onSubmit: async () => undefined });
+    await settleReact();
+    await submit(first.container);
+    await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
+    await submit(second.container);
+    await waitForReact(() => sendAgentMessage.mock.calls.length === 2);
+    expect(records).toHaveLength(2);
+    expect(records[0]!.clientMessageId).not.toBe(records[1]!.clientMessageId);
+    expect(sendAgentMessage.mock.calls.map((call) => call[1])).toEqual([
+      "first queued occurrence",
+      "second queued occurrence",
+    ]);
+
+    // A later queue admission may finish before an earlier connection failure.
+    await act(async () => secondReply.resolve());
+    await settleReact();
+    await expect(recoveryStore.get(records[1]!.id)).resolves.toMatchObject({ state: "settled" });
+    await act(async () =>
+      firstReply.reject(
+        new DaemonConnectionError("lost after enqueue", "DAEMON_CONNECTION_LOST", {
+          outcome: "unknown",
+        }),
+      ),
+    );
+    await settleReact();
+    await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({
+      state: "needs_review",
+      submission: { text: "first queued occurrence" },
+    });
+    await expect(recoveryStore.get(records[1]!.id)).resolves.toMatchObject({
+      state: "settled",
+      submission: { text: "second queued occurrence" },
+    });
+    expect(firstSource.textSource.getSnapshot()).toBe("");
+    expect(secondSource.textSource.getSnapshot()).toBe("");
+    expect(sendAgentMessage).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the full upload error readable beside the retry action", async () => {
@@ -1797,9 +2098,6 @@ describe("Composer submission lifecycle", () => {
 
       expect(sendAgentMessage).not.toHaveBeenCalled();
       expect(parentSubmit).not.toHaveBeenCalled();
-      expect(
-        useSessionStore.getState().sessions.server?.queuedMessages?.get("agent-a") ?? [],
-      ).toEqual([]);
       expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(
         "B source remains reviewable",
       );
@@ -1917,9 +2215,6 @@ describe("Composer submission lifecycle", () => {
       expect(unmaskedTextarea.selectionEnd).toBe("B survives failed review write".length);
       expect(sendAgentMessage).not.toHaveBeenCalled();
       expect(parentSubmit).not.toHaveBeenCalled();
-      expect(
-        useSessionStore.getState().sessions.server?.queuedMessages?.get("agent-a") ?? [],
-      ).toEqual([]);
 
       await act(async () => reviewWrite.reject(new Error("review storage unavailable")));
       await waitForReact(
@@ -1956,9 +2251,6 @@ describe("Composer submission lifecycle", () => {
       expect(remountedTextarea.selectionEnd).toBe("B survives failed review write".length);
       expect(sendAgentMessage).not.toHaveBeenCalled();
       expect(parentSubmit).not.toHaveBeenCalled();
-      expect(
-        useSessionStore.getState().sessions.server?.queuedMessages?.get("agent-a") ?? [],
-      ).toEqual([]);
       expect(
         useSessionStore.getState().sessions.server?.agentStreamTail.get("agent-a"),
       ).toMatchObject([{ id: "canonical-a-write-failure", text: "A canonical message" }]);
@@ -2268,9 +2560,6 @@ describe("Composer submission lifecycle", () => {
       expect(onPut).not.toHaveBeenCalled();
       expect(sendAgentMessage).not.toHaveBeenCalled();
       expect(parentSubmit).not.toHaveBeenCalled();
-      expect(
-        useSessionStore.getState().sessions.server?.queuedMessages?.get("agent-a") ?? [],
-      ).toEqual([]);
       expect(useDraftStore.getState().getDraftInput(draftKey)).toMatchObject({
         text: "",
         attachments: [pasted],
@@ -2999,6 +3288,13 @@ describe("Composer submission lifecycle", () => {
 
   it("restores and binds a queued checkpoint without claiming or dispatching it", async () => {
     const checkpointId = "restore-without-dispatch";
+    const providerSwitch = {
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      thinkingOptionId: null,
+      modeId: null,
+      providerOptions: { reasoning: "high" },
+    };
     const record = createSubmissionRecoveryRecord({
       id: checkpointId,
       clientMessageId: checkpointId,
@@ -3019,6 +3315,7 @@ describe("Composer submission lifecycle", () => {
         attachments: [],
         selection: { start: 12, end: 12 },
       },
+      providerSwitch,
     });
     const onClaim = vi.fn();
     const recoveryStore = createRecoveryStore({
@@ -3061,6 +3358,9 @@ describe("Composer submission lifecycle", () => {
       text: "queued draft",
       attachments: [],
     });
+    expect(useStagedProviderSwitchStore.getState().stagedByKey.get("server:agent-a")).toEqual(
+      providerSwitch,
+    );
     expect(onClaim).not.toHaveBeenCalled();
     expect(onSubmit).not.toHaveBeenCalled();
 
@@ -3081,6 +3381,8 @@ describe("Composer submission lifecycle", () => {
           .length === 0,
     );
     await expect(recoveryStore.get(checkpointId)).resolves.toBeNull();
+    useStagedProviderSwitchStore.getState().clear("server", "agent-a");
+    useDraftStore.getState().clearDraftInput({ draftKey });
   });
 
   it("keeps a restored draft bound when a stale inspector loses to a late accepted outcome", async () => {

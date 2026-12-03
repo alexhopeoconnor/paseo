@@ -169,6 +169,13 @@ const focusedSpecialBrowserChecks = new Map([
       ["npm", "run", "test:e2e:relay-deployment", "--workspace=@getpaseo/app"],
     ],
   ],
+  [
+    "e2e/browser/agent-update-cost.spec.ts",
+    [
+      "app-browser-agent-update-cost",
+      ["npm", "run", "test:e2e:agent-update-cost", "--workspace=@getpaseo/app"],
+    ],
+  ],
 ]);
 
 // oxlint-disable-next-line complexity -- the local selector mirrors each CI routing contract in one auditable table.
@@ -263,6 +270,7 @@ export function selectChecks(options, changed) {
       "scripts/sync-fdroid-changelogs.test.mjs",
       "scripts/sync-release-notes-from-changelog.test.mjs",
       "scripts/upload-release-assets.test.mjs",
+      "scripts/precompress-assets.test.mjs",
     ]);
   }
   if (full || policyChanged) {
@@ -469,6 +477,11 @@ const preparationRequirements = {
   "app-browser": ["build-app-dependencies", "build-server", "install-browser-binaries"],
   "app-browser-focused": ["build-app-dependencies", "build-server", "install-browser-binaries"],
   "app-browser-real": ["build-app-dependencies", "build-server", "install-browser-binaries"],
+  "app-browser-agent-update-cost": [
+    "build-app-dependencies",
+    "build-server",
+    "install-browser-binaries",
+  ],
   "app-browser-diff-performance": [
     "build-app-dependencies",
     "build-server",

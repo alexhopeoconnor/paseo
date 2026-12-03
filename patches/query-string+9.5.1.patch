@@ -1,0 +1,36 @@
+# query-string 9.5.1 exposes only a default namespace from index.js. Expo Router's compiled
+# getPathFromState (and @react-navigation/core's namespace import) expect the historical named
+# exports (parse, stringify, ...), so navigation crashes before rendering. Re-export base.js
+# named values/types alongside the unchanged default namespace.
+#
+# Remove when the installed query-string restores named top-level exports or both consumers stop
+# importing the package namespace.
+diff --git a/node_modules/query-string/index.js b/node_modules/query-string/index.js
+--- a/node_modules/query-string/index.js
++++ b/node_modules/query-string/index.js
+@@ -1,3 +1,5 @@
+ import * as queryString from './base.js';
+ 
++export * from './base.js';
++
+ export default queryString;
+diff --git a/node_modules/query-string/index.d.ts b/node_modules/query-string/index.d.ts
+--- a/node_modules/query-string/index.d.ts
++++ b/node_modules/query-string/index.d.ts
+@@ -3,14 +3,6 @@
+ // Workaround for TS missing feature.
+ import * as queryString from './base.js';
+ 
+-export default queryString;
++export * from './base.js';
+ 
+-export {
+-	type ParseOptions,
+-	type ParsedQuery,
+-	type ParsedUrl,
+-	type StringifyOptions,
+-	type Stringifiable,
+-	type StringifiableRecord,
+-	type UrlObject,
+-} from './base.js';
++export default queryString;

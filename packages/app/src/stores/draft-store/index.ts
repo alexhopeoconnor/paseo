@@ -11,6 +11,7 @@ import {
   type AttachmentReferenceSnapshot,
 } from "@/attachments/service";
 import { collectRetainedAttachmentIds } from "@/attachments/gc-retention";
+import { isWorkspaceTabDraftKey } from "@/stores/draft-keys";
 import { useCreateFlowStore } from "@/stores/create-flow-store";
 import { useSessionStore, type SessionState } from "@/stores/session-store";
 import { useWorkspaceAttachmentsStore } from "@/attachments/workspace-attachments-store";
@@ -47,6 +48,7 @@ import {
 } from "./migration";
 import { createDraftPersistStorage, createPreservingDraftPersistStorage } from "./persistence";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { AfterPaintPublication } from "@/composer/after-paint-publication";
 import { applyMetadataPatch } from "@/composer/draft/metadata";
 import { hasDraftContent } from "@/composer/draft/input-draft-core";
 import {
@@ -72,6 +74,7 @@ export interface DraftSubmissionRestoreSnapshot {
 }
 
 interface DraftStoreActions {
+  getDraftRevision: (draftKey: string) => number;
   getDraftInput: (draftKey: string) => DraftInput | undefined;
   getDraftSubmissionSnapshot: (draftKey: string) => DraftSubmissionSnapshot | null;
   getDraftSubmissionRestoreSnapshot: (draftKey: string) => DraftSubmissionRestoreSnapshot;
@@ -85,6 +88,8 @@ interface DraftStoreActions {
     draftKey: string;
     update: (current: DraftInput) => DraftInput;
   }) => void;
+  stageDraftText: (input: { draftKey: string; text: string }) => void;
+  flushDraftText: (draftKey: string) => void;
   editDraftText: (input: { draftKey: string; text: string }) => void;
   /**
    * Sets the text on behalf of something other than the input, which then shows it. Use
@@ -120,6 +125,7 @@ interface DraftStoreActions {
     draftKey: string;
     lifecycle?: Exclude<DraftLifecycleState, "active">;
   }) => void;
+  discardOrphanedWorkspaceDrafts: (openDraftKeys: ReadonlySet<string>) => boolean;
   /** Plugin metadata the draft will create its agent with; see `composer/draft/metadata`. */
   patchDraftMetadata: (input: { draftKey: string; patch: Record<string, JsonValue> }) => void;
   clearDraftMetadata: (input: { draftKey: string }) => void;
@@ -225,6 +231,22 @@ function finishDraftHydration(): void {
 
 function releaseFailedDraftHydration(): void {
   draftHydrationMutations.activeReads = Math.max(0, draftHydrationMutations.activeReads - 1);
+  if (draftHydrationMutations.activeReads > 0) return;
+  draftHydrationMutations.active = false;
+  draftHydrationMutations.drafts.clear();
+  draftHydrationMutations.createModalDraft = null;
+}
+
+export function hasUnsavedDraft(state: DraftStoreState, draftKey: string): boolean {
+  const record = state.drafts[draftKey];
+  return record?.lifecycle === "active" && hasDraftContent(record.input);
+}
+
+const stagedDraftText = new Map<string, AfterPaintPublication<string>>();
+
+function cancelStagedDraftText(draftKey: string): void {
+  stagedDraftText.get(draftKey)?.cancel();
+  stagedDraftText.delete(draftKey);
 }
 
 let gcScheduled = false;
@@ -433,7 +455,6 @@ async function collectLifecycleAttachmentReferences(): Promise<AttachmentReferen
 
   const sessions = useSessionStore.getState().sessions;
   for (const session of Object.values(sessions)) {
-    collectQueuedMessageAttachmentIds(session, referencedIds);
     collectStreamUserImageIds(session.agentStreamTail, referencedIds);
     collectStreamUserImageIds(session.agentStreamHead, referencedIds);
   }
@@ -459,27 +480,6 @@ async function collectLifecycleAttachmentReferences(): Promise<AttachmentReferen
   // authorize deletion until its original generation still proves current.
   authority.assertCurrent();
   return { referencedIds, assertCurrent: authority.assertCurrent };
-}
-
-function collectQueuedMessageAttachmentIds(
-  session: SessionState,
-  referencedIds: Set<string>,
-): void {
-  for (const queue of session.queuedMessages.values()) {
-    for (const queuedMessage of queue) {
-      for (const attachment of queuedMessage.attachments) {
-        if (attachment.kind === "image" || attachment.kind === "pasted_text") {
-          referencedIds.add(attachment.metadata.id);
-        } else if (attachment.kind === "browser_element" && attachment.attachment.screenshot) {
-          // Legacy queue rows predate durable checkpoint/client identities,
-          // but browser-element screenshots are still byte-store owned by the
-          // queued attachment. Keep that explicit reference until the row is
-          // consumed or deliberately removed.
-          referencedIds.add(attachment.attachment.screenshot.id);
-        }
-      }
-    }
-  }
 }
 
 function collectStreamUserImageIds(
@@ -549,7 +549,7 @@ async function migrateAllLegacyDrafts(): Promise<void> {
     }
   }
 
-  // `persist.migrate` does not run when a v8 envelope contains the still
+  // `persist.migrate` does not run when a current-version envelope contains the still
   // accepted legacy `input.images` shape. The create modal is not keyed in
   // `drafts`, so give it the same asynchronous canonicalization before
   // opening attachment-reference safety. Capture the exact record object and
@@ -662,6 +662,11 @@ export const useDraftStore = create<DraftStore>()(
       textReplacementRequestByDraftKey: {},
       metadataByDraftKey: {},
 
+      getDraftRevision: (draftKey) => {
+        get().flushDraftText(draftKey);
+        return get().drafts[draftKey]?.version ?? 0;
+      },
+
       getDraftInput: (draftKey) => {
         const record = get().drafts[draftKey];
         return toDraftInputIfReady(record);
@@ -767,12 +772,28 @@ export const useDraftStore = create<DraftStore>()(
       },
 
       updateDraftInput: ({ draftKey, update }) => {
+        get().flushDraftText(draftKey);
         const next = update(get().getDraftInput(draftKey) ?? { text: "", attachments: [] });
         if (hasDraftContent(next)) get().saveDraftInput({ draftKey, draft: next });
         else get().clearDraftInput({ draftKey, lifecycle: "abandoned" });
       },
 
+      stageDraftText: ({ draftKey, text }) => {
+        let publication = stagedDraftText.get(draftKey);
+        if (!publication) {
+          publication = new AfterPaintPublication((stagedText) => {
+            stagedDraftText.delete(draftKey);
+            get().editDraftText({ draftKey, text: stagedText });
+          });
+          stagedDraftText.set(draftKey, publication);
+        }
+        publication.stage(text);
+      },
+
+      flushDraftText: (draftKey) => stagedDraftText.get(draftKey)?.flush(),
+
       editDraftText: ({ draftKey, text }) => {
+        cancelStagedDraftText(draftKey);
         let changed = false;
         set((state) => {
           const previous = state.drafts[draftKey];
@@ -976,6 +997,7 @@ export const useDraftStore = create<DraftStore>()(
 
       clearDraftInput: ({ draftKey, lifecycle }) => {
         recordDraftHydrationMutation(draftKey, "cleared");
+        cancelStagedDraftText(draftKey);
         set((state) => {
           const existing = state.drafts[draftKey];
           if (!existing) {
@@ -1000,6 +1022,22 @@ export const useDraftStore = create<DraftStore>()(
         });
 
         scheduleAttachmentGc();
+      },
+
+      discardOrphanedWorkspaceDrafts: (openDraftKeys) => {
+        const { drafts } = get();
+        const retained = Object.entries(drafts).filter(
+          ([key, record]) =>
+            record.lifecycle !== "active" || !isWorkspaceTabDraftKey(key) || openDraftKeys.has(key),
+        );
+        if (retained.length === Object.keys(drafts).length) return false;
+        const retainedKeys = new Set(retained.map(([key]) => key));
+        for (const draftKey of Object.keys(drafts)) {
+          if (!retainedKeys.has(draftKey)) cancelStagedDraftText(draftKey);
+        }
+        set({ drafts: Object.fromEntries(retained) });
+        scheduleAttachmentGc();
+        return true;
       },
 
       patchDraftMetadata: ({ draftKey, patch }) => {

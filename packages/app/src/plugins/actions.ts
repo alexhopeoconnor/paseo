@@ -14,6 +14,7 @@ import type { WorkspaceTabPlacement } from "@/stores/workspace-layout-store";
 import { resolvePluginPanelOpenLocation } from "./workspace-panels/locations";
 import { parsePluginOpenScreenInput } from "./surface-contribution";
 import type { InstalledPlugin } from "./types";
+import { pluginWorkspaceLayoutSource } from "./workspace-layout";
 
 export interface PluginNavigation {
   openSettings(pluginId: string, screenId: string): void;
@@ -87,6 +88,7 @@ export function createPluginAgentActionContext(input: {
     ...createPluginCapabilities(plugin, navigation),
     workspace,
     agent,
+    workspaceLayout: pluginWorkspaceLayoutSource(plugin).layout(workspace.id),
     openPanel(panelId, options, placement) {
       const panel = plugin.workspacePanels.find((candidate) => candidate.id === panelId);
       if (!panel) throw new Error(`Workspace panel is unavailable: ${panelId}`);
@@ -113,6 +115,7 @@ export function createPluginWorkspaceActionContext(input: {
     context: "workspace",
     ...createPluginCapabilities(plugin, navigation),
     workspace,
+    workspaceLayout: pluginWorkspaceLayoutSource(plugin).layout(workspace.id),
     openPanel(panelId, options, placement) {
       const panel = plugin.workspacePanels.find(
         (candidate) => candidate.id === panelId && candidate.context === "workspace",

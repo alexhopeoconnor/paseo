@@ -11,19 +11,81 @@ export interface AgentInputSubmitActionInput<TAttachment> {
   forceSend?: boolean;
   isAgentRunning: boolean;
   canSubmit: boolean;
-  queueMessage: (input: { message: string; attachments: TAttachment[] }) => void;
+  /** Resolves once the host has the message in its queue. */
+  queueMessage: (input: { message: string; attachments: TAttachment[] }) => Promise<void>;
   submitMessage: (input: { message: string; attachments: TAttachment[] }) => Promise<void>;
   clearDraft: (lifecycle: "sent" | "abandoned") => Promise<void> | void;
   setUserInput: (text: string, selection?: { start: number; end: number }) => void;
   setAttachments: (attachments: TAttachment[]) => void;
+  getDraftRevision: () => number;
   /** Snapshot captured before asynchronous preparation; don't overwrite newer typing on failure. */
   canRestoreSnapshot?: () => boolean;
+  /**
+   * A queue/enqueue failure whose delivery outcome is unknown must keep the
+   * cleared composer and its durable recovery record instead of replaying the
+   * text. Known pre-acceptance failures may restore the snapshot.
+   */
+  shouldRestoreOnError?: (error: unknown) => boolean;
   restoreMessage?: string;
   restoreSelection?: { start: number; end: number };
   setSendError: (message: string | null) => void;
   setIsProcessing: (isProcessing: boolean) => void;
   onSubmitError?: (error: unknown) => void;
   failedToSendMessage?: string;
+}
+
+function hasSubmittableContent<TAttachment>(
+  input: AgentInputSubmitActionInput<TAttachment>,
+  trimmedMessage: string,
+): boolean {
+  return (
+    Boolean(trimmedMessage) ||
+    input.attachments.length > 0 ||
+    Boolean(input.hasExternalContent) ||
+    Boolean(input.allowEmptySubmit)
+  );
+}
+
+function shouldRestoreRejectedSnapshot<TAttachment>(
+  input: AgentInputSubmitActionInput<TAttachment>,
+  error: unknown,
+  shouldClearOnSubmit: boolean,
+  submittedRevision: number | null,
+): boolean {
+  if (!shouldClearOnSubmit) return false;
+  if (!(input.shouldRestoreOnError?.(error) ?? true)) return false;
+  if (!(input.canRestoreSnapshot?.() ?? true)) return false;
+  return input.getDraftRevision() === submittedRevision;
+}
+
+function restoreRejectedSnapshot<TAttachment>(
+  input: AgentInputSubmitActionInput<TAttachment>,
+  trimmedMessage: string,
+  attachments: TAttachment[],
+): void {
+  input.setUserInput(input.restoreMessage ?? trimmedMessage, input.restoreSelection);
+  input.setAttachments(attachments);
+}
+
+function rejectedSubmitMessage<TAttachment>(
+  input: AgentInputSubmitActionInput<TAttachment>,
+  error: unknown,
+): string {
+  if (error instanceof Error) return error.message;
+  return input.failedToSendMessage ?? i18n.t("composer.errors.failedToSend");
+}
+
+async function clearAcceptedDraft<TAttachment>(
+  input: AgentInputSubmitActionInput<TAttachment>,
+  shouldClearOnSubmit: boolean,
+  submittedRevision: number | null,
+): Promise<void> {
+  if (shouldClearOnSubmit && input.getDraftRevision() !== submittedRevision) return;
+  try {
+    await input.clearDraft("sent");
+  } catch (error) {
+    console.warn("[Composer] Accepted submission could not clear its local draft", error);
+  }
 }
 
 export async function submitAgentInput<TAttachment>(
@@ -33,56 +95,38 @@ export async function submitAgentInput<TAttachment>(
   const attachments = input.attachments;
   const shouldClearOnSubmit = input.submitBehavior !== "preserve-and-lock";
 
-  if (
-    !trimmedMessage &&
-    attachments.length === 0 &&
-    !input.hasExternalContent &&
-    !input.allowEmptySubmit
-  ) {
+  if (!hasSubmittableContent(input, trimmedMessage) || !input.canSubmit) {
     return "noop";
   }
 
-  if (!input.canSubmit) {
-    return "noop";
-  }
-
-  if (input.isAgentRunning && !input.forceSend) {
-    input.queueMessage({ message: trimmedMessage, attachments });
-    if (shouldClearOnSubmit) {
-      input.setUserInput("");
-      input.setAttachments([]);
-      // Queued sends also clear a visible draft, so persist that transition
-      // after the caller has durably checkpointed the queue/recovery record.
-      await input.clearDraft("sent");
-    }
-    return "queued";
-  }
+  const shouldQueue = input.isAgentRunning && !input.forceSend;
 
   // Clear immediately so the submitted timeline row and composer state stay in sync.
   if (shouldClearOnSubmit) {
     input.setUserInput("");
     input.setAttachments([]);
   }
+  const submittedRevision = shouldClearOnSubmit ? input.getDraftRevision() : null;
   input.setSendError(null);
   input.setIsProcessing(true);
 
   try {
-    await input.submitMessage({ message: trimmedMessage, attachments });
-    await input.clearDraft("sent");
-    input.setIsProcessing(false);
-    return "submitted";
+    const deliver = shouldQueue ? input.queueMessage : input.submitMessage;
+    await deliver({ message: trimmedMessage, attachments });
   } catch (error) {
     input.onSubmitError?.(error);
-    if (shouldClearOnSubmit && (input.canRestoreSnapshot?.() ?? true)) {
-      input.setUserInput(input.restoreMessage ?? trimmedMessage, input.restoreSelection);
-      input.setAttachments(attachments);
+    if (shouldRestoreRejectedSnapshot(input, error, shouldClearOnSubmit, submittedRevision)) {
+      restoreRejectedSnapshot(input, trimmedMessage, attachments);
     }
-    input.setSendError(
-      error instanceof Error
-        ? error.message
-        : (input.failedToSendMessage ?? i18n.t("composer.errors.failedToSend")),
-    );
+    input.setSendError(rejectedSubmitMessage(input, error));
     input.setIsProcessing(false);
     return "failed";
   }
+
+  // Delivery has been accepted (including durable host-queue acceptance).
+  // A later local draft-clear/storage failure must not restore the source or
+  // report a failed send: either could replay an accepted message.
+  await clearAcceptedDraft(input, shouldClearOnSubmit, submittedRevision);
+  input.setIsProcessing(false);
+  return shouldQueue ? "queued" : "submitted";
 }

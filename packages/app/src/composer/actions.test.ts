@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import type {
   AgentAttachment,
   ForgeSearchItem,
@@ -12,7 +13,6 @@ import type {
   WorkspaceComposerAttachment,
 } from "@/attachments/types";
 import { __setAttachmentStoreForTests } from "@/attachments/store";
-import { collectRetainedAttachmentIds } from "@/attachments/gc-retention";
 import {
   appendSubmittedUserMessage,
   removeSubmittedUserMessage,
@@ -30,33 +30,22 @@ import {
   uploadFileAttachmentBatch,
   cancelComposerAgent,
   dispatchComposerAgentMessage,
-  editQueuedComposerMessage,
+  enqueueComposerAgentMessage,
   findForgeItemByOption,
   isAttachmentSelectedForForgeItem,
+  isUnknownComposerQueueOutcome,
   openComposerAttachment,
   pickAndPersistImages,
-  queueComposerMessage,
-  removeQueuedComposerMessage,
   removeComposerAttachmentAtIndex,
-  sendQueuedComposerMessageNow,
   toggleForgeAttachment,
   toggleForgeAttachmentFromPicker,
   type MessageSubmissionWriter,
   type AttachmentPersister,
   type ComposerCancelClient,
   type ComposerSendClient,
-  type QueueWriter,
-  type QueuedComposerMessage,
 } from "./actions";
-import {
-  __setSubmissionRecoveryStoreForTests,
-  createSubmissionRecoveryRecord,
-  type SubmissionRecoveryLease,
-  type SubmissionRecoveryStore,
-} from "@/stores/workspace-draft-submission-recovery";
 
 afterEach(() => {
-  __setSubmissionRecoveryStoreForTests(null);
   __setAttachmentStoreForTests(null);
 });
 
@@ -141,9 +130,10 @@ function reviewWorkspaceAttachment(
   };
 }
 
-function browserElementWorkspaceAttachment(
-  screenshot?: AttachmentMetadata,
-): Extract<WorkspaceComposerAttachment, { kind: "browser_element" }> {
+function browserElementWorkspaceAttachment(): Extract<
+  WorkspaceComposerAttachment,
+  { kind: "browser_element" }
+> {
   return {
     kind: "browser_element",
     attachment: {
@@ -158,7 +148,6 @@ function browserElementWorkspaceAttachment(
       parentChain: ["form.settings"],
       children: [],
       formatted: '<browser-element url="https://example.com/page">button.primary</browser-element>',
-      ...(screenshot ? { screenshot } : {}),
     },
   };
 }
@@ -201,7 +190,7 @@ interface FakeSendCall {
   text: string;
   options: {
     messageId: string;
-    activeTurnBehavior?: "interrupt" | "steer";
+    activeTurnBehavior?: "interrupt" | "steer" | "queue";
     images?: Array<{ data: string; mimeType: string }>;
     attachments: AgentAttachment[];
   };
@@ -321,29 +310,6 @@ function writeSubmission(fake: FakeStream, agentId: string, state: FakeSubmissio
   const submissions = submissionsByFakeStream.get(fake) ?? new Map();
   submissions.set(agentId, state.submissions);
   submissionsByFakeStream.set(fake, submissions);
-}
-
-function createFakeQueue(
-  initial: Map<string, QueuedComposerMessage[]> = new Map(),
-): QueueWriter & { state: Map<string, QueuedComposerMessage[]> } {
-  const fake: QueueWriter & { state: Map<string, QueuedComposerMessage[]> } = {
-    state: new Map(initial),
-    read: (agentId) => fake.state.get(agentId) ?? [],
-    write: (updater) => {
-      fake.state = updater(fake.state);
-    },
-  };
-  return fake;
-}
-
-function createDeferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((nextResolve, nextReject) => {
-    resolve = nextResolve;
-    reject = nextReject;
-  });
-  return { promise, resolve, reject };
 }
 
 const passthroughUploadImages = async (
@@ -577,7 +543,9 @@ describe("dispatchComposerAgentMessage", () => {
         },
         alreadyPresented: true,
       }),
-    ).rejects.toThrow("canonical message was observed");
+    ).rejects.toThrow(
+      "A canonical message was observed before this submission could be dispatched.",
+    );
 
     expect(begin).not.toHaveBeenCalled();
     expect(client.calls).toEqual([]);
@@ -946,791 +914,356 @@ describe("dispatchComposerAgentMessage", () => {
   });
 });
 
-describe("queueComposerMessage", () => {
-  it("queues a trimmed message under the agent id and returns the new entry", () => {
-    const queue = createFakeQueue();
-    const result = queueComposerMessage({
+describe("enqueueComposerAgentMessage", () => {
+  it("hands a trimmed message to the host queue without adding a timeline row", async () => {
+    const client = createFakeSendClient();
+    const review = reviewWorkspaceAttachment("Queued review.");
+
+    await enqueueComposerAgentMessage({
+      client,
       agentId: "agent",
-      text: "  draft  ",
-      attachments: [],
-      queue,
+      text: "  queue this  ",
+      attachments: [{ kind: "image", metadata: imageWithId("img-queue") }, review],
+      uploadImages: passthroughUploadImages,
     });
 
-    expect(result.queued?.text).toBe("draft");
-    expect(queue.state.get("agent")).toEqual([
+    expect(client.calls).toEqual([
       {
-        id: result.queued?.id,
-        clientMessageId: result.queued?.clientMessageId,
-        text: "draft",
-        attachments: [],
+        agentId: "agent",
+        text: "queue this",
+        options: {
+          messageId: expect.any(String),
+          activeTurnBehavior: "queue",
+          attachments: [
+            review.attachment,
+            expect.objectContaining({
+              type: "uploaded_file",
+              id: "upload_img-queue",
+              role: "image",
+            }),
+          ],
+        },
       },
     ]);
   });
 
-  it("does not queue an empty message with no attachments", () => {
-    const queue = createFakeQueue();
-    const result = queueComposerMessage({
-      agentId: "agent",
-      text: "   ",
-      attachments: [],
-      queue,
-    });
-    expect(result.queued).toBeNull();
-    expect(queue.state.get("agent")).toBeUndefined();
+  it("sends nothing for an empty message with no attachments", async () => {
+    const client = createFakeSendClient();
+
+    await enqueueComposerAgentMessage({ client, agentId: "agent", text: "  ", attachments: [] });
+
+    expect(client.calls).toEqual([]);
   });
 
-  it("retains a v8 recovery record ID separately from its stable wire identity", () => {
-    const queue = createFakeQueue();
-    queueComposerMessage({
-      agentId: "agent",
-      text: "queue durable occurrence",
-      attachments: [],
-      queue,
-      clientMessageId: "draft-message:queue-occurrence",
-      submissionRecoveryId: "draft-occurrence:queue-occurrence",
-    });
+  it("queues a staged provider switch with the message so the host runs it on that provider", async () => {
+    const client = createFakeSendClient();
+    const switches: unknown[] = [];
+    let queuedSwitches = 0;
 
-    expect(queue.state.get("agent")).toEqual([
+    const input: Parameters<typeof enqueueComposerAgentMessage>[0] = {
+      client: {
+        ...client,
+        switchAgentProvider: async (agentId, options) => {
+          switches.push({ agentId, options });
+          return {};
+        },
+      },
+      agentId: "agent",
+      text: "do Z",
+      attachments: [],
+      stagedProviderSwitch: {
+        provider: "codex",
+        model: "gpt-5.4",
+        modeId: "auto",
+        thinkingOptionId: null,
+        providerOptions: { fast_mode: true },
+      },
+      onProviderSwitchQueued: () => {
+        queuedSwitches += 1;
+      },
+    };
+    await enqueueComposerAgentMessage(input);
+    // Nothing to send leaves the switch with the composer.
+    await enqueueComposerAgentMessage({ ...input, text: " " });
+
+    expect(queuedSwitches).toBe(1);
+    expect(client.calls).toEqual([]);
+    expect(switches).toEqual([
       {
-        id: "draft-message:queue-occurrence",
-        clientMessageId: "draft-message:queue-occurrence",
-        submissionRecoveryId: "draft-occurrence:queue-occurrence",
-        text: "queue durable occurrence",
-        attachments: [],
-      },
-    ]);
-  });
-
-  it("captures workspace review attachments at queue time alongside user attachments", () => {
-    const queue = createFakeQueue();
-    const review = reviewWorkspaceAttachment("Initial queued review.");
-    const image = imageWithId("img-queue");
-    queueComposerMessage({
-      agentId: "agent",
-      text: "queue this",
-      attachments: [{ kind: "image", metadata: image }, review],
-      queue,
-    });
-
-    expect(queue.state.get("agent")?.[0]?.attachments).toEqual([
-      { kind: "image", metadata: image },
-      review,
-    ]);
-  });
-});
-
-describe("editQueuedComposerMessage", () => {
-  it("returns missing and leaves the queue untouched when the message id is missing", async () => {
-    const queue = createFakeQueue(
-      new Map([["agent", [{ id: "other", text: "other", attachments: [] }]]]),
-    );
-    const result = await editQueuedComposerMessage({
-      agentId: "agent",
-      messageId: "missing",
-      queue,
-    });
-    expect(result).toEqual({ status: "missing" });
-    expect(queue.state.get("agent")).toHaveLength(1);
-  });
-
-  it("returns the text and only user attachments, removing the queued entry", async () => {
-    const review = reviewWorkspaceAttachment("Queued snapshot.");
-    const image = imageWithId("img-queued-edit");
-    const queue = createFakeQueue(
-      new Map([
-        [
-          "agent",
-          [
-            {
-              id: "msg-1",
-              text: "queued draft",
-              attachments: [{ kind: "image", metadata: image }, review],
-            },
-          ],
-        ],
-      ]),
-    );
-
-    const result = await editQueuedComposerMessage({ agentId: "agent", messageId: "msg-1", queue });
-    expect(result).toEqual({
-      status: "edited",
-      text: "queued draft",
-      attachments: [{ kind: "image", metadata: image }],
-    });
-    expect(queue.state.get("agent")).toEqual([]);
-  });
-
-  it("removes a matching known-unsent checkpoint before editing its queue item", async () => {
-    const record = createSubmissionRecoveryRecord({
-      id: "draft-occurrence:queued-edit",
-      clientMessageId: "draft-message:queued-edit",
-      submission: {
-        kind: "agent_message",
-        serverId: "server",
         agentId: "agent",
-        workspaceId: null,
-        draftId: null,
-        cwd: "/repo",
-        text: "edit this",
-        attachments: [],
-      },
-      originalDraft: {
-        ownerKey: "server:agent",
-        text: "edit this",
-        attachments: [],
-        selection: { start: 0, end: 0 },
-      },
-    });
-    const discardQueued = vi.fn(async () => ({ status: "removed" as const }));
-    __setSubmissionRecoveryStoreForTests({
-      putIfAbsent: async (value) => value,
-      get: async () => record,
-      list: async () => [record],
-      discardQueued,
-      claimForDispatch: async () => ({ status: "needs_review", record }),
-      markNeedsReview: async () => null,
-      markSettled: async () => null,
-      discardInspected: async () => ({ status: "missing" }),
-    });
-    const queue = createFakeQueue(
-      new Map([
-        [
-          "agent",
-          [
-            {
-              id: "queue-row",
-              clientMessageId: "draft-message:queued-edit",
-              submissionRecoveryId: "draft-occurrence:queued-edit",
-              text: "edit this",
-              attachments: [],
-            },
-          ],
-        ],
-      ]),
-    );
-
-    await expect(
-      editQueuedComposerMessage({ agentId: "agent", messageId: "queue-row", queue }),
-    ).resolves.toMatchObject({ status: "edited", text: "edit this" });
-    expect(discardQueued).toHaveBeenCalledWith({
-      id: "draft-occurrence:queued-edit",
-      clientMessageId: "draft-message:queued-edit",
-      submission: { text: "edit this", attachments: [] },
-    });
-    expect(queue.state.get("agent")).toEqual([]);
-  });
-
-  it("discards a v8 queue item by occurrence record ID, not its wire ID", async () => {
-    const record = createSubmissionRecoveryRecord({
-      id: "draft-occurrence:queued-discard",
-      clientMessageId: "draft-message:queued-discard",
-      submission: {
-        kind: "agent_message",
-        serverId: "server",
-        agentId: "agent",
-        workspaceId: null,
-        draftId: null,
-        cwd: "/repo",
-        text: "discard this",
-        attachments: [],
-      },
-      originalDraft: {
-        ownerKey: "server:agent",
-        text: "discard this",
-        attachments: [],
-        selection: { start: 0, end: 0 },
-      },
-    });
-    const discardQueued = vi.fn(async () => ({ status: "removed" as const }));
-    __setSubmissionRecoveryStoreForTests({
-      putIfAbsent: async (value) => value,
-      get: async () => record,
-      list: async () => [record],
-      discardQueued,
-      claimForDispatch: async () => ({ status: "needs_review", record }),
-      markNeedsReview: async () => null,
-      markSettled: async () => null,
-      discardInspected: async () => ({ status: "missing" }),
-    });
-    const queue = createFakeQueue(
-      new Map([
-        [
-          "agent",
-          [
-            {
-              id: "queue-row",
-              clientMessageId: record.clientMessageId,
-              submissionRecoveryId: record.id,
-              text: record.submission.text,
-              attachments: [],
-            },
-          ],
-        ],
-      ]),
-    );
-
-    await expect(
-      removeQueuedComposerMessage({ agentId: "agent", messageId: "queue-row", queue }),
-    ).resolves.toEqual({ status: "removed" });
-    expect(discardQueued).toHaveBeenCalledWith({
-      id: record.id,
-      clientMessageId: record.clientMessageId,
-      submission: { text: record.submission.text, attachments: [] },
-    });
-    expect(queue.state.get("agent")).toEqual([]);
-  });
-
-  it("leaves a queue item intact when another window has begun its durable dispatch", async () => {
-    const record = createSubmissionRecoveryRecord({
-      id: "dispatching-edit-id",
-      clientMessageId: "dispatching-edit-id",
-      submission: {
-        kind: "agent_message",
-        serverId: "server",
-        agentId: "agent",
-        workspaceId: null,
-        draftId: null,
-        cwd: "/repo",
-        text: "do not erase",
-        attachments: [],
-      },
-      originalDraft: {
-        ownerKey: "server:agent",
-        text: "do not erase",
-        attachments: [],
-        selection: { start: 0, end: 0 },
-      },
-    });
-    const dispatching = { ...record, state: "dispatching" as const };
-    __setSubmissionRecoveryStoreForTests({
-      putIfAbsent: async (value) => value,
-      get: async () => dispatching,
-      list: async () => [dispatching],
-      discardQueued: async () => ({ status: "not_queued", record: dispatching }),
-      claimForDispatch: async () => ({ status: "busy", record: dispatching }),
-      markNeedsReview: async () => null,
-      markSettled: async () => null,
-      discardInspected: async () => ({ status: "missing" }),
-    });
-    const queue = createFakeQueue(
-      new Map([
-        [
-          "agent",
-          [
-            {
-              id: "queue-row",
-              clientMessageId: "dispatching-edit-id",
-              text: "do not erase",
-              attachments: [],
-            },
-          ],
-        ],
-      ]),
-    );
-
-    await expect(
-      removeQueuedComposerMessage({ agentId: "agent", messageId: "queue-row", queue }),
-    ).resolves.toMatchObject({
-      status: "needs_review",
-      errorMessage: expect.stringContaining("dispatching"),
-    });
-    expect(queue.state.get("agent")).toHaveLength(1);
-  });
-});
-
-describe("sendQueuedComposerMessageNow", () => {
-  it("returns missing without submitting when the message id is gone", async () => {
-    const queue = createFakeQueue();
-    const submitted: Array<{ text: string; attachments: ComposerAttachment[] }> = [];
-    const result = await sendQueuedComposerMessageNow({
-      agentId: "agent",
-      messageId: "msg-1",
-      queue,
-      submitMessage: async (input) => {
-        submitted.push(input);
-      },
-    });
-    expect(result).toEqual({ status: "missing" });
-    expect(submitted).toEqual([]);
-  });
-
-  it("removes the queued entry and submits its text + attachments", async () => {
-    const review = reviewWorkspaceAttachment("Queued for send.");
-    const queue = createFakeQueue(
-      new Map([["agent", [{ id: "msg-1", text: "send me", attachments: [review] }]]]),
-    );
-    const submitted: Array<{ text: string; attachments: ComposerAttachment[] }> = [];
-    const result = await sendQueuedComposerMessageNow({
-      agentId: "agent",
-      messageId: "msg-1",
-      queue,
-      submitMessage: async (input) => {
-        submitted.push(input);
-      },
-    });
-    expect(result).toEqual({ status: "submitted" });
-    expect(queue.state.get("agent")).toEqual([]);
-    expect(submitted).toEqual([
-      { text: "send me", attachments: [review], clientMessageId: "msg-1" },
-    ]);
-  });
-
-  it("retains every local attachment byte while a legacy queued row is dispatched", async () => {
-    const image = imageWithId("legacy-queued-image");
-    const pastedText = imageWithId("legacy-queued-pasted-text");
-    const screenshot = imageWithId("legacy-queued-browser-screenshot");
-    const attachments: ComposerAttachment[] = [
-      { kind: "image", metadata: image },
-      { kind: "pasted_text", metadata: pastedText, codePointCount: 20, logicalLineCount: 1 },
-      browserElementWorkspaceAttachment(screenshot),
-    ];
-    const item = {
-      id: "legacy-queued-row",
-      text: "send retained bytes",
-      // Deliberately no clientMessageId/submissionRecoveryId: this exact
-      // legacy shape has no durable owner until the callback reserves one.
-      attachments,
-    };
-    const queue = createFakeQueue(new Map([["agent", [item]]]));
-    const submitStarted = createDeferred<void>();
-    const submitGate = createDeferred<void>();
-
-    const sending = sendQueuedComposerMessageNow({
-      agentId: "agent",
-      messageId: item.id,
-      queue,
-      submitMessage: async () => {
-        submitStarted.resolve();
-        await submitGate.promise;
-      },
-    });
-
-    await submitStarted.promise;
-    expect(queue.state.get("agent")).toEqual([]);
-    expect(collectRetainedAttachmentIds()).toEqual(
-      new Set([image.id, pastedText.id, screenshot.id]),
-    );
-
-    // Removing the exact row is still the duplicate-send guard while its
-    // attachment ownership is temporarily held out of band.
-    await expect(
-      sendQueuedComposerMessageNow({
-        agentId: "agent",
-        messageId: item.id,
-        queue,
-        submitMessage: async () => {
-          throw new Error("must not dispatch twice");
+        options: {
+          provider: "codex",
+          model: "gpt-5.4",
+          modeId: "auto",
+          thinkingOptionId: null,
+          providerOptions: { fast_mode: true },
+          text: "do Z",
+          messageId: expect.any(String),
+          activeTurnBehavior: "queue",
+          attachments: [],
         },
-      }),
-    ).resolves.toEqual({ status: "missing" });
-
-    submitGate.resolve();
-    await expect(sending).resolves.toEqual({ status: "submitted" });
-    expect(queue.state.get("agent")).toEqual([]);
-    expect(collectRetainedAttachmentIds()).toEqual(new Set());
+      },
+    ]);
   });
 
-  it("keeps a shared attachment retained until overlapping legacy handoffs both finish", async () => {
-    const sharedImage = imageWithId("legacy-overlapping-image");
-    const first = {
-      id: "legacy-overlap-first",
-      text: "first",
-      attachments: [{ kind: "image" as const, metadata: sharedImage }],
-    };
-    const second = {
-      id: "legacy-overlap-second",
-      text: "second",
-      attachments: [{ kind: "image" as const, metadata: sharedImage }],
-    };
-    const queue = createFakeQueue(new Map([["agent", [first, second]]]));
-    const firstStarted = createDeferred<void>();
-    const secondStarted = createDeferred<void>();
-    const firstGate = createDeferred<void>();
-    const secondGate = createDeferred<void>();
+  it("rejects when the host refuses the message", async () => {
+    const rejection = new Error("Agent not found");
+    const client = createFakeSendClient({ rejection });
 
-    const sendFirst = sendQueuedComposerMessageNow({
-      agentId: "agent",
-      messageId: first.id,
-      queue,
-      submitMessage: async () => {
-        firstStarted.resolve();
-        await firstGate.promise;
-      },
-    });
-    await firstStarted.promise;
-    const sendSecond = sendQueuedComposerMessageNow({
-      agentId: "agent",
-      messageId: second.id,
-      queue,
-      submitMessage: async () => {
-        secondStarted.resolve();
-        await secondGate.promise;
-      },
-    });
-    await secondStarted.promise;
-
-    expect(collectRetainedAttachmentIds()).toEqual(new Set([sharedImage.id]));
-    firstGate.resolve();
-    await expect(sendFirst).resolves.toEqual({ status: "submitted" });
-    expect(collectRetainedAttachmentIds()).toEqual(new Set([sharedImage.id]));
-
-    secondGate.resolve();
-    await expect(sendSecond).resolves.toEqual({ status: "submitted" });
-    expect(collectRetainedAttachmentIds()).toEqual(new Set());
+    await expect(
+      enqueueComposerAgentMessage({ client, agentId: "agent", text: "hello", attachments: [] }),
+    ).rejects.toBe(rejection);
   });
 
-  it("restores a legacy queued row before releasing its temporary attachment ownership", async () => {
-    const image = imageWithId("legacy-failure-image");
-    const pastedText = imageWithId("legacy-failure-pasted-text");
-    const screenshot = imageWithId("legacy-failure-browser-screenshot");
-    const expectedIds = new Set([image.id, pastedText.id, screenshot.id]);
-    const item = {
-      id: "legacy-failure-row",
-      text: "restore before release",
-      attachments: [
-        { kind: "image" as const, metadata: image },
-        {
-          kind: "pasted_text" as const,
-          metadata: pastedText,
-          codePointCount: 24,
-          logicalLineCount: 1,
-        },
-        browserElementWorkspaceAttachment(screenshot),
-      ],
-    };
-    const queue = createFakeQueue(new Map([["agent", [item]]]));
-    const write = queue.write;
-    const ownershipAtEachQueueWrite: Array<{ ids: string[]; retained: ReadonlySet<string> }> = [];
-    queue.write = (updater) => {
-      write(updater);
-      ownershipAtEachQueueWrite.push({
-        ids: (queue.state.get("agent") ?? []).map((queued) => queued.id),
-        retained: collectRetainedAttachmentIds(),
+  it("shows an optimistic row immediately during upload and send, disables it while pending, and reconciles or rolls back cleanly", async () => {
+    const { createAgentQueueModel } = await import("@/agent-queue/model");
+    const { queuedItem, startAgentQueueDaemon } = await import("@/test/agent-queue-daemon");
+    const daemon = await startAgentQueueDaemon();
+    try {
+      await daemon.publish("agent", {
+        held: true,
+        items: [queuedItem("existing", { seq: 1, held: true })],
       });
-    };
-    const submitStarted = createDeferred<void>();
-    const submitGate = createDeferred<void>();
-    const sending = sendQueuedComposerMessageNow({
-      agentId: "agent",
-      messageId: item.id,
-      queue,
-      submitMessage: async () => {
-        submitStarted.resolve();
-        await submitGate.promise;
-      },
-    });
-
-    await submitStarted.promise;
-    expect(collectRetainedAttachmentIds()).toEqual(expectedIds);
-    submitGate.reject(new Error("durable reservation rejected"));
-
-    await expect(sending).resolves.toEqual({
-      status: "failed",
-      errorMessage: "durable reservation rejected",
-    });
-    expect(queue.state.get("agent")?.map((queued) => queued.id)).toEqual([item.id]);
-    expect(ownershipAtEachQueueWrite.find(({ ids }) => ids.includes(item.id))?.retained).toEqual(
-      expectedIds,
-    );
-    expect(collectRetainedAttachmentIds()).toEqual(new Set());
-  });
-
-  it("keeps a durable queue item blocked when its checkpoint is missing", async () => {
-    const queue = createFakeQueue(
-      new Map([
-        [
-          "agent",
-          [
-            {
-              id: "row-1",
-              clientMessageId: "stable-missing",
-              text: "do not dispatch",
-              attachments: [],
-            },
-          ],
-        ],
-      ]),
-    );
-    const submitted: unknown[] = [];
-    const recoveryStore: SubmissionRecoveryStore = {
-      putIfAbsent: async (record) => record,
-      get: async () => null,
-      list: async () => [],
-      discardQueued: async () => ({ status: "missing" }),
-      claimForDispatch: async () => ({ status: "missing" }),
-      markNeedsReview: async () => null,
-      markSettled: async () => null,
-      discardInspected: async () => ({ status: "missing" }),
-    };
-    __setSubmissionRecoveryStoreForTests(recoveryStore);
-
-    const result = await sendQueuedComposerMessageNow({
-      agentId: "agent",
-      messageId: "row-1",
-      queue,
-      submitMessage: async (input) => {
-        submitted.push(input);
-      },
-    });
-
-    expect(result).toMatchObject({
-      status: "failed",
-      errorMessage: expect.stringContaining("missing"),
-    });
-    expect(submitted).toEqual([]);
-    expect(queue.state.get("agent")).toHaveLength(1);
-  });
-
-  it("keeps a v8 queue item blocked when its durable checkpoint does not match", async () => {
-    const checkpoint = createSubmissionRecoveryRecord({
-      id: "draft-occurrence:queue-mismatch",
-      clientMessageId: "draft-message:other-attempt",
-      submission: {
-        kind: "agent_message",
-        serverId: "server",
+      const model = createAgentQueueModel({
+        serverId: "host",
         agentId: "agent",
-        workspaceId: null,
-        draftId: null,
-        cwd: "/repo",
-        text: "other snapshot",
-        attachments: [],
-      },
-      originalDraft: {
-        ownerKey: "server:agent",
-        text: "other snapshot",
-        attachments: [],
-        selection: { start: 0, end: 0 },
-      },
-    });
-    const claimForDispatch = vi.fn(async () => ({ status: "missing" as const }));
-    __setSubmissionRecoveryStoreForTests({
-      putIfAbsent: async (record) => record,
-      get: async () => checkpoint,
-      list: async () => [checkpoint],
-      discardQueued: async () => ({ status: "mismatch", record: checkpoint }),
-      claimForDispatch,
-      markNeedsReview: async () => null,
-      markSettled: async () => null,
-      discardInspected: async () => ({ status: "missing" }),
-    });
-    const queue = createFakeQueue(
-      new Map([
-        [
-          "agent",
-          [
-            {
-              id: "draft-message:expected-attempt",
-              clientMessageId: "draft-message:expected-attempt",
-              submissionRecoveryId: "draft-occurrence:queue-mismatch",
-              text: "expected snapshot",
-              attachments: [],
-            },
-          ],
-        ],
-      ]),
-    );
-    const submitted: unknown[] = [];
+        host: daemon.host,
+      });
+      model.subscribe(() => {});
+      await daemon.settle();
+      expect(model.getSnapshot().held).toBe(true);
 
-    await expect(
-      sendQueuedComposerMessageNow({
-        agentId: "agent",
-        messageId: "draft-message:expected-attempt",
-        queue,
-        submitMessage: async (input) => {
-          submitted.push(input);
+      let releaseUpload!: () => void;
+      const uploadGate = new Promise<void>((resolve) => {
+        releaseUpload = resolve;
+      });
+      let sentMessageId = "";
+      let sendFailure: Error | null = null;
+      const sendClient: Parameters<typeof enqueueComposerAgentMessage>[0]["client"] = {
+        ...createFakeSendClient(),
+        sync: daemon.client.sync,
+        sendAgentMessage: async (_agentId, text, options) => {
+          sentMessageId = options.messageId;
+          if (sendFailure) throw sendFailure;
+          await daemon.publish("agent", {
+            held: false,
+            items: [
+              queuedItem("existing", { seq: 1 }),
+              queuedItem(options.messageId, { seq: 2, text, attachments: options.attachments }),
+            ],
+          });
         },
-      }),
-    ).resolves.toMatchObject({
-      status: "needs_review",
-      errorMessage: expect.stringContaining("differs"),
-    });
+      };
 
-    expect(claimForDispatch).not.toHaveBeenCalled();
-    expect(submitted).toEqual([]);
-    expect(queue.state.get("agent")).toHaveLength(1);
-  });
-
-  it("claims and settles a v8 queue record by recovery ID while sending its wire identity", async () => {
-    const record = createSubmissionRecoveryRecord({
-      id: "draft-occurrence:queue-send",
-      clientMessageId: "draft-message:queue-send",
-      submission: {
-        kind: "agent_message",
-        serverId: "server",
+      // Row appears immediately while image upload is still in flight, clears held, and is busy.
+      const pending = enqueueComposerAgentMessage({
+        client: sendClient,
         agentId: "agent",
-        workspaceId: null,
-        draftId: null,
-        cwd: "/repo",
-        text: "v8 queued message",
-        attachments: [],
-      },
-      originalDraft: {
-        ownerKey: "server:agent",
-        text: "v8 queued message",
-        attachments: [],
-        selection: { start: 0, end: 0 },
-      },
-    });
-    const lease: SubmissionRecoveryLease = {
-      ownerId: "window",
-      fence: "v8-fence",
-      expiresAt: Date.now() + 30_000,
-    };
-    const get = vi.fn(async (id: string) => (id === record.id ? record : null));
-    const claimForDispatch = vi.fn(async () => ({
-      status: "acquired" as const,
-      record: { ...record, state: "dispatching" as const, lease, dispatchLease: lease },
-      lease,
-    }));
-    const markSettled = vi.fn(async () => null);
-    __setSubmissionRecoveryStoreForTests({
-      putIfAbsent: async (value) => value,
-      get,
-      list: async () => [record],
-      discardQueued: async () => ({ status: "not_queued", record }),
-      claimForDispatch,
-      markNeedsReview: async () => null,
-      markSettled,
-      discardInspected: async () => ({ status: "missing" }),
-    });
-    const queue = createFakeQueue(
-      new Map([
-        [
-          "agent",
-          [
-            {
-              id: record.clientMessageId,
-              clientMessageId: record.clientMessageId,
-              submissionRecoveryId: record.id,
-              text: record.submission.text,
-              attachments: [],
-            },
-          ],
-        ],
-      ]),
-    );
-    const submitted: Array<{ clientMessageId: string }> = [];
-
-    await expect(
-      sendQueuedComposerMessageNow({
-        agentId: "agent",
-        messageId: record.clientMessageId,
-        queue,
-        submitMessage: async (input) => {
-          submitted.push({ clientMessageId: input.clientMessageId });
+        text: "follow up",
+        attachments: [{ kind: "image", metadata: imageWithId("img-1") }],
+        uploadImages: async (images) => {
+          await uploadGate;
+          return passthroughUploadImages(images);
         },
-      }),
-    ).resolves.toEqual({ status: "submitted" });
+      });
 
-    expect(get).toHaveBeenCalledWith(record.id);
-    expect(claimForDispatch).toHaveBeenCalledWith(expect.objectContaining({ id: record.id }));
-    expect(markSettled).toHaveBeenCalledWith(expect.objectContaining({ id: record.id, lease }));
-    expect(submitted).toEqual([{ clientMessageId: record.clientMessageId }]);
-    expect(queue.state.get("agent")).toEqual([]);
+      const duringUpload = model.getSnapshot();
+      expect(duringUpload.held).toBe(false);
+      expect(duringUpload.items).toHaveLength(2);
+      expect(duringUpload.items[1]).toMatchObject({
+        text: "follow up",
+        state: "queued",
+        attachments: [expect.objectContaining({ id: "img-1", role: "image" })],
+      });
+      expect(duringUpload.busy.has(duringUpload.items[1]!.id)).toBe(true);
+
+      releaseUpload();
+      await pending;
+      await daemon.settle();
+
+      // Reconciled cleanly to authoritative server row with zero duplicates and busy cleared.
+      const firstMessageId = sentMessageId;
+      expect(model.getSnapshot().items.map((item) => item.id)).toEqual([
+        "existing",
+        firstMessageId,
+      ]);
+      expect(model.getSnapshot().busy).toEqual(new Set());
+
+      // A failed send rolls back its optimistic row immediately.
+      sendFailure = new Error("Send rejected");
+      await expect(
+        enqueueComposerAgentMessage({
+          client: sendClient,
+          agentId: "agent",
+          text: "will fail",
+          attachments: [],
+        }),
+      ).rejects.toThrow("Send rejected");
+      expect(model.getSnapshot().items.map((item) => item.id)).toEqual([
+        "existing",
+        firstMessageId,
+      ]);
+      expect(model.getSnapshot().busy).toEqual(new Set());
+    } finally {
+      await daemon.close();
+    }
   });
 
-  it("keeps legacy queue rows compatible when wire and recovery identities are the same", async () => {
-    const record = createSubmissionRecoveryRecord({
-      id: "stable-accepted",
-      clientMessageId: "stable-accepted",
-      submission: {
-        kind: "agent_message",
-        serverId: "server",
-        agentId: "agent",
-        workspaceId: null,
-        draftId: null,
-        cwd: "/repo",
-        text: "accepted message",
-        attachments: [],
-      },
-      originalDraft: {
-        ownerKey: "server:agent",
-        text: "accepted message",
-        attachments: [],
-        selection: { start: 0, end: 0 },
-      },
-    });
-    const lease: SubmissionRecoveryLease = {
-      ownerId: "window",
-      fence: "fence",
-      expiresAt: Date.now() + 30_000,
-    };
-    const markSettled = vi.fn(async () => {
-      throw new Error("cleanup storage failed");
-    });
-    const recoveryStore: SubmissionRecoveryStore = {
-      putIfAbsent: async (value) => value,
-      get: async () => record,
-      list: async () => [record],
-      discardQueued: async () => ({ status: "not_queued", record }),
-      claimForDispatch: async () => ({
-        status: "acquired",
-        record: { ...record, state: "dispatching", lease, dispatchLease: lease },
-        lease,
-      }),
-      markNeedsReview: async () => null,
-      markSettled,
-      discardInspected: async () => ({ status: "missing" }),
-    };
-    __setSubmissionRecoveryStoreForTests(recoveryStore);
-    const queue = createFakeQueue(
-      new Map([
-        [
-          "agent",
-          [
-            {
-              id: "row-accepted",
-              clientMessageId: "stable-accepted",
-              text: "accepted message",
-              attachments: [],
-            },
-          ],
-        ],
-      ]),
-    );
-    const submitted: Array<{ clientMessageId: string }> = [];
-
-    await expect(
-      sendQueuedComposerMessageNow({
-        agentId: "agent",
-        messageId: "row-accepted",
-        queue,
-        submitMessage: async (input) => {
-          submitted.push({ clientMessageId: input.clientMessageId });
-        },
-      }),
-    ).resolves.toEqual({ status: "submitted" });
-
-    expect(submitted).toEqual([{ clientMessageId: "stable-accepted" }]);
-    expect(markSettled).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "stable-accepted", lease }),
-    );
-    expect(queue.state.get("agent")).toEqual([]);
+  it("treats a lost response or timeout as an unknown queue outcome", () => {
+    expect(
+      isUnknownComposerQueueOutcome(
+        new DaemonConnectionError("lost after send", "DAEMON_CONNECTION_LOST", {
+          outcome: "unknown",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isUnknownComposerQueueOutcome(
+        new DaemonConnectionError("no response", "DAEMON_REQUEST_TIMEOUT"),
+      ),
+    ).toBe(true);
+    expect(isUnknownComposerQueueOutcome(new Error("Send rejected"))).toBe(false);
+    expect(isUnknownComposerQueueOutcome(new DaemonConnectionError("not connected"))).toBe(false);
   });
+});
 
-  it("restores the queued entry to the front and surfaces the error message on failure", async () => {
-    const queue = createFakeQueue(
-      new Map([
-        [
-          "agent",
-          [
-            { id: "msg-1", text: "first", attachments: [] },
-            { id: "msg-2", text: "second", attachments: [] },
-          ],
-        ],
-      ]),
-    );
-    const result = await sendQueuedComposerMessageNow({
+describe("attachments restored from a queued message", () => {
+  const uploadedImage: Extract<AgentAttachment, { type: "uploaded_file" }> = {
+    type: "uploaded_file",
+    id: "upload_restored",
+    fileName: "photo.png",
+    mimeType: "image/png",
+    size: 42,
+    path: "/home/user/.paseo/uploads/upload_restored/photo.png",
+    role: "image",
+  };
+  const restoredImage: UserComposerAttachment = {
+    kind: "agent_attachment",
+    attachment: uploadedImage,
+  };
+  const restoredIssue: UserComposerAttachment = {
+    kind: "agent_attachment",
+    attachment: {
+      type: "forge_issue",
+      mimeType: "application/paseo-forge-issue",
+      forge: "github",
+      number: issueItem.number,
+      title: issueItem.title,
+      url: issueItem.url,
+    },
+  };
+
+  it("queues the same uploaded image again without uploading it", async () => {
+    const client = createFakeSendClient();
+
+    await enqueueComposerAgentMessage({
+      client,
       agentId: "agent",
-      messageId: "msg-1",
-      queue,
-      submitMessage: async () => {
-        throw new Error("network down");
+      text: "again",
+      attachments: [restoredImage],
+    });
+
+    expect(client.uploadCalls).toEqual([]);
+    expect(client.calls[0]?.options.attachments).toEqual([uploadedImage]);
+  });
+
+  it("shows a sent uploaded image as an image on the optimistic message", async () => {
+    const client = createFakeSendClient();
+    const stream = createFakeStream();
+
+    await dispatchComposerAgentMessage({
+      client,
+      agentId: "agent",
+      text: "look",
+      attachments: [restoredImage],
+      submission: stream,
+    });
+
+    const { type: _type, role: _role, ...upload } = uploadedImage;
+    const shown = [...(stream.tail.get("agent") ?? []), ...(stream.head.get("agent") ?? [])];
+    expect(shown).toEqual([
+      expect.objectContaining({ images: [{ ...upload, storageType: "daemon-upload" }] }),
+    ]);
+    expect(client.uploadCalls).toEqual([]);
+    expect(client.calls[0]?.options.attachments).toEqual([uploadedImage]);
+  });
+
+  it("clears the optimistic timeline bubble when a direct send is queued behind a boundary", async () => {
+    const client = createFakeSendClient();
+    client.sendAgentMessage = async (agentId, text, options) => {
+      client.calls.push({ agentId, text, options });
+      return { deliveryStatus: "queued", messageId: options.messageId };
+    };
+    const stream = createFakeStream();
+
+    await dispatchComposerAgentMessage({
+      client,
+      agentId: "agent",
+      text: "follow up",
+      attachments: [],
+      submission: stream,
+      activeTurnBehavior: "interrupt",
+    });
+
+    expect(stream.tail.get("agent") ?? []).toEqual([]);
+    expect(stream.head.get("agent") ?? []).toEqual([]);
+  });
+
+  it("clears the optimistic timeline bubble and settles staged switch via queued callback when a direct provider switch is queued", async () => {
+    const client = createFakeSendClient();
+    client.switchAgentProvider = async () => ({
+      deliveryStatus: "queued",
+      agent: undefined,
+    });
+    const stream = createFakeStream();
+    let committed = 0;
+    let queued = 0;
+
+    await dispatchComposerAgentMessage({
+      client,
+      agentId: "agent",
+      text: "switch later",
+      attachments: [],
+      submission: stream,
+      currentProvider: "claude",
+      stagedProviderSwitch: {
+        provider: "codex",
+        model: null,
+        thinkingOptionId: null,
+        modeId: null,
+        providerOptions: {},
+      },
+      onProviderSwitchCommitted: () => {
+        committed += 1;
+      },
+      onProviderSwitchQueued: () => {
+        queued += 1;
       },
     });
-    expect(result).toEqual({ status: "failed", errorMessage: "network down" });
-    const state = queue.state.get("agent");
-    expect(state?.map((m) => m.id)).toEqual(["msg-1", "msg-2"]);
+
+    expect(committed).toBe(0);
+    expect(queued).toBe(1);
+    expect(stream.tail.get("agent") ?? []).toEqual([]);
+    expect(stream.head.get("agent") ?? []).toEqual([]);
+  });
+
+  it("counts a restored forge item as selected and toggles it off", () => {
+    expect(isAttachmentSelectedForForgeItem([restoredIssue], issueItem)).toBe(true);
+    expect(isAttachmentSelectedForForgeItem([restoredIssue], prItem)).toBe(false);
+    expect(toggleForgeAttachment([restoredIssue], issueItem)).toEqual([]);
+  });
+
+  it("opens the URL of a restored forge item", () => {
+    const urls: string[] = [];
+    openComposerAttachment({
+      attachment: restoredIssue,
+      setLightboxMetadata: () => {
+        throw new Error("unexpected lightbox call");
+      },
+      openWorkspaceAttachment: () => false,
+      openExternalUrl: (url) => urls.push(url),
+    });
+    expect(urls).toEqual([issueItem.url]);
   });
 });
 

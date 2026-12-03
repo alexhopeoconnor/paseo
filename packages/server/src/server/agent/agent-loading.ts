@@ -3,7 +3,11 @@ import type { Logger } from "pino";
 import { assertPromptIsValid } from "./agent-run-state.js";
 import type { AgentProvider } from "./agent-sdk-types.js";
 import type { AgentManager, ManagedAgent } from "./agent-manager.js";
-import { hasArchiveStopIntent, type AgentStorage } from "./agent-storage.js";
+import {
+  hasArchiveStopIntent,
+  type AgentStorage,
+  type StoredAgentRecord,
+} from "./agent-storage.js";
 import {
   buildConfigOverrides,
   extractAttention,
@@ -19,31 +23,77 @@ export class AgentNotFoundError extends Error {
   }
 }
 
-interface PendingAgentInitialization {
-  promise: Promise<ManagedAgent>;
-  options: { broadcastTimeline: boolean; callers: Array<(() => boolean) | undefined> };
-}
-
-const pendingAgentInitializations = new Map<string, PendingAgentInitialization>();
+const pendingAgentInitializations = new Map<string, Promise<ManagedAgent>>();
 
 export type AgentLoaderManager = Pick<
   AgentManager,
-  | "createAgentFromRecord"
-  | "getAgent"
-  | "getRegisteredProviderIds"
-  | "hydrateTimelineFromProvider"
-  | "resumeAgentFromPersistence"
+  "createAgentFromRecord" | "getAgent" | "getRegisteredProviderIds" | "resumeAgentFromPersistence"
 > &
-  Partial<Pick<AgentManager, "assertArchiveIntentAdmission" | "waitForAgentClose">>;
+  Partial<
+    Pick<
+      AgentManager,
+      "assertArchiveIntentAdmission" | "waitForAgentClose" | "reconcilePendingProviderSwitch"
+    >
+  >;
 
 export interface EnsureAgentLoadedDeps {
   agentManager: AgentLoaderManager;
   agentStorage: AgentStorage;
   validProviders?: Iterable<AgentProvider>;
-  broadcastTimeline?: boolean;
   purpose?: "history" | "interactive";
   isValid?: () => boolean;
   logger: Logger;
+}
+
+/** The agent's history to read: from its runtime, or stored, with no provider session opened. */
+export type AgentHistorySource =
+  | { kind: "live"; agent: ManagedAgent }
+  | { kind: "stored"; record: StoredAgentRecord };
+
+export interface LoadAgentHistoryDeps extends EnsureAgentLoadedDeps {
+  agentManager: AgentLoaderManager & Pick<AgentManager, "hasStoredHistory">;
+}
+
+/**
+ * Resolves an agent for reading its history. A loaded agent is read live. A stored agent whose
+ * history the timeline holds is read without resuming its provider, so it reads even when its
+ * provider is no longer available. Otherwise the provider is resumed, which imports its history
+ * and requires the provider.
+ */
+export async function loadAgentHistory(
+  agentId: string,
+  deps: LoadAgentHistoryDeps,
+): Promise<AgentHistorySource> {
+  const live = deps.agentManager.getAgent(agentId);
+  if (live) return { kind: "live", agent: live };
+  await deps.agentManager.reconcilePendingProviderSwitch?.(agentId);
+  const record = await deps.agentStorage.get(agentId);
+  if (!record) throw new AgentNotFoundError(agentId);
+  if (await deps.agentManager.hasStoredHistory(agentId)) {
+    return { kind: "stored", record };
+  }
+  return { kind: "live", agent: await ensureAgentLoaded(agentId, deps) };
+}
+
+async function requireLoadableRecord(
+  agentId: string,
+  deps: EnsureAgentLoadedDeps,
+): Promise<StoredAgentRecord> {
+  const record = await deps.agentStorage.get(agentId);
+  if (!record) {
+    throw new AgentNotFoundError(agentId);
+  }
+  if (hasArchiveStopIntent(record) && !(deps.purpose === "history" && record.persistence)) {
+    if (deps.agentManager.assertArchiveIntentAdmission) {
+      await deps.agentManager.assertArchiveIntentAdmission(agentId);
+    }
+    throw new Error(`Agent ${agentId} has unresolved archive intent`);
+  }
+  const validProviders = deps.validProviders ?? deps.agentManager.getRegisteredProviderIds();
+  if (!isStoredAgentProviderAvailable(record, validProviders)) {
+    throw new Error(`Agent ${agentId} references unavailable provider '${record.provider}'`);
+  }
+  return record;
 }
 
 export async function ensureUnarchivedAgentLoaded(
@@ -74,25 +124,12 @@ export async function ensureAgentLoaded(
   deps: EnsureAgentLoadedDeps,
 ): Promise<ManagedAgent> {
   assertPromptIsValid(deps.isValid);
-  // Join an initialization before awaiting the close barrier. In particular,
-  // a second caller may request timeline broadcast while the first is already
-  // streaming passive history; yielding here lets that stream finish before
-  // the shared broadcast preference is recorded.
-  const currentInflight = pendingAgentInitializations.get(agentId);
-  if (currentInflight) {
-    currentInflight.options.broadcastTimeline ||= deps.broadcastTimeline === true;
-    currentInflight.options.callers.push(deps.isValid);
-    return currentInflight.promise;
-  }
-
   await deps.agentManager.waitForAgentClose?.(agentId);
   assertPromptIsValid(deps.isValid);
 
   const inflight = pendingAgentInitializations.get(agentId);
   if (inflight) {
-    inflight.options.broadcastTimeline ||= deps.broadcastTimeline === true;
-    inflight.options.callers.push(deps.isValid);
-    return inflight.promise;
+    return inflight;
   }
 
   const existing = deps.agentManager.getAgent(agentId);
@@ -108,47 +145,38 @@ export async function ensureAgentLoaded(
 
   const laterInflight = pendingAgentInitializations.get(agentId);
   if (laterInflight) {
-    laterInflight.options.broadcastTimeline ||= deps.broadcastTimeline === true;
-    laterInflight.options.callers.push(deps.isValid);
-    return laterInflight.promise;
+    return laterInflight;
   }
 
-  const pendingOptions: PendingAgentInitialization["options"] = {
-    broadcastTimeline: deps.broadcastTimeline === true,
-    callers: [deps.isValid],
-  };
   const initPromise = (async () => {
-    const record = await deps.agentStorage.get(agentId);
-    if (!record) {
-      throw new AgentNotFoundError(agentId);
+    await deps.agentManager.reconcilePendingProviderSwitch?.(agentId);
+    assertPromptIsValid(deps.isValid);
+    const record = await requireLoadableRecord(agentId, deps);
+    // The record read can yield to a concurrent archive. Re-read before any
+    // provider resume so a stale unarchived snapshot cannot start a session the
+    // archive already withdrew. History loads remain allowed to read archived state.
+    const latest = await deps.agentStorage.get(agentId);
+    if (!record.archivedAt && latest?.archivedAt && deps.purpose !== "history") {
+      assertPromptIsValid(deps.isValid);
+      throw new Error(`Agent is archived: ${agentId}`);
     }
-
-    if (hasArchiveStopIntent(record) && !(deps.purpose === "history" && record.persistence)) {
-      if (deps.agentManager.assertArchiveIntentAdmission) {
-        await deps.agentManager.assertArchiveIntentAdmission(agentId);
-      }
-      throw new Error(`Agent ${agentId} has unresolved archive intent`);
-    }
-
     const validProviders = deps.validProviders ?? deps.agentManager.getRegisteredProviderIds();
-    if (!isStoredAgentProviderAvailable(record, validProviders)) {
-      throw new Error(`Agent ${agentId} references unavailable provider '${record.provider}'`);
-    }
-
     const handle = toAgentPersistenceHandle(validProviders, record.persistence);
     if (record.archivedAt && !handle) {
       throw new Error(`Archived agent has no persisted session for history: ${agentId}`);
     }
 
-    // One withdrawn caller must not cancel a shared load another caller still needs.
-    assertPromptIsValid(() => pendingOptions.callers.some((valid) => valid?.() !== false));
     let snapshot: ManagedAgent;
     if (handle) {
       snapshot = await deps.agentManager.resumeAgentFromPersistence(
         handle,
         buildConfigOverrides(record),
         agentId,
-        { ...extractTimestamps(record), attention: extractAttention(record) },
+        {
+          ...extractTimestamps(record),
+          attention: extractAttention(record),
+          approveProjectResources: !record.archivedAt,
+        },
         deps.purpose ? { purpose: deps.purpose } : undefined,
       );
       deps.logger.info({ agentId, provider: record.provider }, "Agent resumed from persistence");
@@ -161,25 +189,16 @@ export async function ensureAgentLoaded(
       deps.logger.info({ agentId, provider: record.provider }, "Agent created from stored config");
     }
 
-    await deps.agentManager.hydrateTimelineFromProvider(agentId, {
-      broadcast: () => pendingOptions.broadcastTimeline,
-      // This loader resumed before any archive fence. History hydration is a
-      // passive read/cache projection, so let it finish while archive drains
-      // and closes the same runtime; later interactive promotion remains
-      // protected by manager admission.
-      passiveHistoryRead: true,
-    });
     return deps.agentManager.getAgent(agentId) ?? snapshot;
   })();
 
-  const pending: PendingAgentInitialization = { promise: initPromise, options: pendingOptions };
-  pendingAgentInitializations.set(agentId, pending);
+  pendingAgentInitializations.set(agentId, initPromise);
 
   try {
     return await initPromise;
   } finally {
     const current = pendingAgentInitializations.get(agentId);
-    if (current === pending) {
+    if (current === initPromise) {
       pendingAgentInitializations.delete(agentId);
     }
   }

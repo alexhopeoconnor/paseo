@@ -167,6 +167,7 @@ export function PluginPanelMount({ children }: { children: (tab: PluginTab) => R
   );
   const tab = useMemo<PluginTab>(
     () => ({
+      id: tabId,
       state,
       setState: setCurrentTabState,
       setModified,
@@ -174,7 +175,15 @@ export function PluginPanelMount({ children }: { children: (tab: PluginTab) => R
       setCloseProtectionResolver,
       visible,
     }),
-    [state, setCurrentTabState, setModified, setRetained, setCloseProtectionResolver, visible],
+    [
+      tabId,
+      state,
+      setCurrentTabState,
+      setModified,
+      setRetained,
+      setCloseProtectionResolver,
+      visible,
+    ],
   );
   return children(tab);
 }

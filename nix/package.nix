@@ -90,6 +90,13 @@ buildNpmPackage rec {
   buildPhase = ''
     runHook preBuild
 
+    # npm ci runs with --ignore-scripts above, so it skips the root postinstall
+    # that applies our dependency patches. Apply them explicitly before any
+    # workspace compiles, with the node_modules/.bin PATH npm gives lifecycle
+    # scripts. Keep dependency install scripts disabled: the only native
+    # package rebuilt below is node-pty.
+    PATH="$PWD/node_modules/.bin:$PATH" node scripts/postinstall-patches.mjs
+
     # Rebuild only node-pty (native addon for terminal emulation). The sherpa
     # speech runtime ships prebuilt platform packages and is copied into the
     # daemon closure by scripts/trace-daemon.mjs.

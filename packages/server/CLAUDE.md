@@ -162,8 +162,10 @@ packages/server/src/
 ├── relay-transport.ts        # Outbound relay connection
 ```
 
-Agent state persists to `$PASEO_HOME/agents/{cwd-with-dashes}/{agent-id}.json`  
-Daemon logs: `$PASEO_HOME/daemon.log`
+Agent records persist to `$PASEO_HOME/agents/{cwd-with-dashes}/{agent-id}.json`.
+Canonical timelines and durable message queues live in `$PASEO_HOME/paseo.db`.
+See [data-model.md](../../docs/data-model.md) for migration and rollback boundaries.
+Daemon logs: `$PASEO_HOME/daemon.log`.
 
 ---
 

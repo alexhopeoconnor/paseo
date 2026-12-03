@@ -232,6 +232,18 @@ describe("Mermaid sandbox runtime", () => {
     expect(result).toMatchObject({ type: "rendered", revision: 1, source });
   });
 
+  it("renders mathematical labels through the bundled KaTeX runtime", async () => {
+    const frame = await mountRuntime(undefined, { allowSameOrigin: true });
+    const source = 'flowchart LR\n  A["$$x^2 + y^2 = z^2$$"] --> B[Done]';
+    const result = await render(frame, { revision: 1, source });
+
+    expect(result).toMatchObject({ type: "rendered", revision: 1, source });
+    const math = frame.contentDocument?.querySelector(".katex");
+    expect(math).not.toBeNull();
+    expect(math?.textContent).toContain("x");
+    expect(frame.contentDocument?.querySelector(".katex-error")).toBeNull();
+  });
+
   it("still renders a flowchart edge id", async () => {
     const frame = await mountRuntime();
     const source = "flowchart LR\n  A[Start] e1@--> B[End]";

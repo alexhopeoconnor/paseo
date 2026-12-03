@@ -6,6 +6,7 @@ import { expectFileTabOpen, openFileExplorer } from "../support/helpers/file-exp
 import {
   BUILTIN_MARKDOWN_OPTION,
   MARKDOWN_PANEL_ID,
+  MARKDOWN_PANEL_PLUGIN_ID,
   PLUGIN_MARKDOWN_OPTION,
   expectBuiltinMarkdown,
   expectPluginMarkdown,
@@ -15,6 +16,7 @@ import {
   openMarkdown,
   storedFilePanelAssociations,
 } from "../support/helpers/markdown-file-panel-plugin";
+import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-approval";
 
 async function choosePanel(page: Page, option: string, options: { remember: boolean }) {
   await page.getByRole("radio", { name: option, exact: true }).click();
@@ -111,6 +113,7 @@ test("asks once which panel opens Markdown and remembers it when told to", async
   try {
     await page.setViewportSize({ width: 1280, height: 900 });
     await gotoWorkspace(page, workspace.workspaceId);
+    await approveClientPluginsInUi(page, [MARKDOWN_PANEL_PLUGIN_ID]);
     await openFileExplorer(page);
 
     // First open: no file tab or viewer exists before confirmation.

@@ -1,7 +1,7 @@
-import type { MessageSubmissionWriter } from "@/composer/actions";
+import type { MessageSubmissionBeginOptions, MessageSubmissionWriter } from "@/composer/actions";
 import type { MessageSubmissionPresentation } from "@/composer/submission/model";
 import { useSessionStore } from "@/stores/session-store";
-import type { UserMessageItem } from "@/types/stream";
+import type { UserMessageItem, ProviderSwitchItem } from "@/types/stream";
 
 function createPresentationToken(): string {
   return globalThis.crypto?.randomUUID?.() ?? `submission:${Date.now()}:${Math.random()}`;
@@ -16,21 +16,51 @@ function withCompatibility(
     : { ...presentation, compatibility };
 }
 
+function normalizeBeginOptions(options: MessageSubmissionBeginOptions | undefined): {
+  presentation?: MessageSubmissionPresentation;
+  providerSwitch?: ProviderSwitchItem;
+} {
+  if (!options) return {};
+  if ("presentationToken" in options) return { presentation: options };
+  return options;
+}
+
+function beginOptions(
+  options: MessageSubmissionBeginOptions | undefined,
+  presentation: MessageSubmissionPresentation | undefined,
+): MessageSubmissionBeginOptions {
+  const normalized = normalizeBeginOptions(options);
+  return {
+    ...(presentation ? { presentation } : {}),
+    ...(normalized.providerSwitch ? { providerSwitch: normalized.providerSwitch } : {}),
+  };
+}
+
 function createCompatibilityMessageSubmissionWriter(serverId: string): MessageSubmissionWriter {
   // The map only supplies a token for ordinary old call sites that still begin
   // immediately before transport. Explicit early presentations carry their
   // own token and survive remount in SessionState instead.
   const implicitTokens = new Map<string, string>();
   return {
-    begin: (agentId, message, presentation) => {
-      const token = presentation?.presentationToken ?? createPresentationToken();
-      implicitTokens.set(message.clientMessageId!, token);
-      useSessionStore.getState().beginAgentMessageSubmission(serverId, agentId, message, {
-        presentationToken: token,
-        ownerIdentity: presentation?.ownerIdentity ?? `legacy:${agentId}`,
-        phase: presentation?.phase ?? "dispatching",
-        compatibility: "legacy",
-      });
+    begin: (agentId, message, options) => {
+      const normalized = normalizeBeginOptions(options);
+      const presentation = normalized.presentation
+        ? withCompatibility(normalized.presentation, "legacy")
+        : {
+            presentationToken: createPresentationToken(),
+            ownerIdentity: `legacy:${agentId}`,
+            phase: "dispatching" as const,
+            compatibility: "legacy" as const,
+          };
+      implicitTokens.set(message.clientMessageId!, presentation.presentationToken);
+      useSessionStore
+        .getState()
+        .beginAgentMessageSubmission(
+          serverId,
+          agentId,
+          message,
+          beginOptions(options, presentation),
+        );
     },
     promote: (agentId, clientMessageId, presentationToken) =>
       useSessionStore
@@ -62,15 +92,22 @@ function createCompatibilityMessageSubmissionWriter(serverId: string): MessageSu
 
 function createTrackedMessageSubmissionWriter(serverId: string): MessageSubmissionWriter {
   return {
-    begin: (agentId, message, presentation) =>
+    begin: (agentId, message, options) => {
+      const normalized = normalizeBeginOptions(options);
       useSessionStore
         .getState()
         .beginAgentMessageSubmission(
           serverId,
           agentId,
           message,
-          presentation ? withCompatibility(presentation, "canonical") : undefined,
-        ),
+          beginOptions(
+            options,
+            normalized.presentation
+              ? withCompatibility(normalized.presentation, "canonical")
+              : undefined,
+          ),
+        );
+    },
     promote: (agentId, clientMessageId, presentationToken) =>
       useSessionStore
         .getState()

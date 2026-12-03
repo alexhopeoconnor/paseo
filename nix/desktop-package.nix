@@ -99,6 +99,13 @@ buildNpmPackage {
   buildPhase = ''
     runHook preBuild
 
+    # npm ci runs with --ignore-scripts above, so it skips the root postinstall
+    # that applies our dependency patches. Apply them explicitly before any
+    # workspace compiles, with the node_modules/.bin PATH npm gives lifecycle
+    # scripts. Keep dependency install scripts disabled: the only native
+    # package rebuilt below is node-pty.
+    PATH="$PWD/node_modules/.bin:$PATH" node scripts/postinstall-patches.mjs
+
     # Native deps (terminal emulation; libuv-linked on Linux)
     npm rebuild node-pty
 

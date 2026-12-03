@@ -9,8 +9,35 @@ export type SendBehavior = ActiveTurnBehavior | "queue";
 export function resolveActiveSendBehavior(
   sendBehavior: SendBehavior,
   hasPendingPermission: boolean,
+  hostHasMessageQueue: boolean,
 ): SendBehavior {
-  return sendBehavior === "queue" && hasPendingPermission ? "interrupt" : sendBehavior;
+  if (sendBehavior !== "queue") return sendBehavior;
+  if (hasPendingPermission) return "interrupt";
+  // COMPAT(agentMessageQueue): added in v0.18.2, remove gate after 2027-06-01.
+  // Steering keeps the running turn alive on a host that cannot hold the message.
+  return hostHasMessageQueue ? "queue" : "steer";
+}
+
+/**
+ * A staged provider switch must not race a turn the host still considers running.
+ * The chat's active-turn presentation can be idle while the host agent status is
+ * still `running`; queue whenever either source says the turn is live. An idle
+ * explicit Send Now remains direct: `forceSend` alone is not running evidence.
+ */
+export function resolveStagedProviderSwitchSubmission(input: {
+  hasStagedSwitch: boolean;
+  isAgentRunning: boolean;
+  hostIsRunning: boolean;
+  forceSend: boolean | undefined;
+}): { isAgentRunning: boolean; forceSend: boolean | undefined } {
+  if (!input.hasStagedSwitch) {
+    return { isAgentRunning: input.isAgentRunning, forceSend: input.forceSend };
+  }
+  const queueBehindStagedSwitch = input.isAgentRunning || input.hostIsRunning;
+  return {
+    isAgentRunning: queueBehindStagedSwitch,
+    forceSend: queueBehindStagedSwitch ? false : input.forceSend,
+  };
 }
 
 interface ComposerSurfaceState {

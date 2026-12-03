@@ -32,7 +32,13 @@ export function resolveCompactSheetPolicy(
   });
 }
 
-/** Whether the sheet's tab holds unsaved work, which must never be discarded with the sheet. */
+/**
+ * Whether a sheet must survive an implicit displacement. Cached `modified` covers the dirty dot;
+ * a registered close-protection resolver covers a remote editor whose fresh state is still
+ * unknown. The sheet stack is synchronous, so an unknown fresh state fails closed instead of
+ * discarding work while an async check would otherwise be required.
+ */
 export function isSheetTabModified(workspaceKey: string, tabId: string): boolean {
-  return getWorkspacePanelAttributes(workspaceKey, tabId).modified;
+  const attributes = getWorkspacePanelAttributes(workspaceKey, tabId);
+  return attributes.modified || Boolean(attributes.resolveCloseProtection);
 }

@@ -218,6 +218,13 @@ async function main() {
     // Resolve native speech packages from the same modules as the runtime.
     resolvedPackageFiles(repoRoot, sherpaModule, "sherpa-onnx-node"),
     resolvedPackageFiles(repoRoot, sherpaEnvModule, sherpaPlatformPackageName()),
+    // Photon's Emscripten glue reads its .wasm through a computed __dirname path,
+    // which nft cannot see as a module asset. Keep the package's wasm beside it.
+    resolvedPackageFiles(
+      repoRoot,
+      "packages/server/dist/server/server/agent/preprocess-image.js",
+      "@silvia-odwyer/photon-node",
+    ),
     ...(traceDesktop
       ? [
           // The unpackaged Nix launcher resolves these beside desktop/dist.

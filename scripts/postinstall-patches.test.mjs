@@ -440,3 +440,41 @@ test("patched react-native-gesture-handler Android root view passes mouse button
   const extensions = readFileSync(path.resolve(gestureHandlerDir, "react/Extensions.kt"), "utf8");
   assert.match(extensions, /fun MotionEvent\.isButtonAction\(\)[\s\S]*?ACTION_BUTTON_PRESS/);
 });
+
+test("Nix builds apply dependency patches before compiling while keeping install scripts disabled", () => {
+  const patchCall = 'PATH="$PWD/node_modules/.bin:$PATH" node scripts/postinstall-patches.mjs';
+
+  for (const file of ["nix/package.nix", "nix/desktop-package.nix"]) {
+    const source = readFileSync(file, "utf8");
+    const buildPhase = source.match(/buildPhase = ''\n([\s\S]*?)\n  '';/)?.[1];
+
+    assert.ok(buildPhase, `${file} has a buildPhase`);
+    assert.match(
+      source,
+      /npmRebuildFlags\s*=\s*\[\s*"--ignore-scripts"\s*\]/,
+      `${file} keeps dependency install scripts disabled during npm rebuild`,
+    );
+
+    const callIndex = buildPhase.indexOf(patchCall);
+    assert.notEqual(callIndex, -1, `${file} applies dependency patches in buildPhase`);
+    assert.ok(
+      callIndex < buildPhase.indexOf("npm rebuild node-pty"),
+      `${file} applies dependency patches before rebuilding node-pty`,
+    );
+    assert.ok(
+      callIndex < buildPhase.indexOf("npm run build:server"),
+      `${file} applies dependency patches before compiling workspaces`,
+    );
+
+    // The source filters intentionally keep the helper and its patch inputs.
+    assert.doesNotMatch(source, /baseName\s*==\s*"patches"/);
+    assert.doesNotMatch(source, /hasPrefix\s+"\/patches"/);
+    assert.doesNotMatch(source, /hasPrefix\s+"\/scripts"/);
+  }
+
+  assert.ok(existsSync("patches"), "patches directory is present in the source");
+  assert.ok(
+    existsSync("scripts/postinstall-patches.mjs"),
+    "postinstall patch helper is present in the source",
+  );
+});

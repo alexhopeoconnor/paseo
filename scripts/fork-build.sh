@@ -6,7 +6,9 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 mode=${1:-check}
 [[ $# == 0 ]] || shift
 ref=
-check_base= check_plan=false check_all_linux=false check_cpus=8 check_memory=32g check_workers=4
+check_base= check_plan=false check_all_linux=false
+# Resource limits are shared by check, package and baseline; defaults preserve the normal budget.
+check_cpus=8 check_memory=32g check_workers=4
 check_command=()
 if [[ $mode == check ]]; then
   while (( $# )); do
@@ -22,19 +24,27 @@ if [[ $mode == check ]]; then
     esac
   done
 else
-  if [[ ${1:-} == --ref ]]; then ref=${2:?Missing source commit}; shift 2; fi
+  while (( $# )); do
+    case "$1" in
+      --ref) [[ $# -ge 2 && -z $ref ]] || { echo 'Use --ref FULL_COMMIT once' >&2; exit 2; }; ref=$2; shift 2 ;;
+      --cpus) [[ $# -ge 2 ]] || { echo 'Missing CPU limit' >&2; exit 2; }; check_cpus=$2; shift 2 ;;
+      --memory) [[ $# -ge 2 ]] || { echo 'Missing memory limit' >&2; exit 2; }; check_memory=$2; shift 2 ;;
+      --workers) [[ $# -ge 2 ]] || { echo 'Missing worker count' >&2; exit 2; }; check_workers=$2; shift 2 ;;
+      *) echo "Unknown $mode option: $1" >&2; exit 2 ;;
+    esac
+  done
 fi
+[[ $check_cpus =~ ^[1-9][0-9]*$ && $check_workers =~ ^[1-9][0-9]*$ ]] || { echo 'CPU and worker counts must be positive integers' >&2; exit 2; }
+[[ $check_memory =~ ^[1-9][0-9]*([kKmMgGtT][iI]?[bB]?)?$ ]] || { echo 'Memory must be a positive Docker size such as 32g' >&2; exit 2; }
 case "$mode" in
   check)
     [[ -z $ref ]] || { echo 'check stages the current working tree' >&2; exit 2; }
-    [[ $check_cpus =~ ^[1-9][0-9]*$ && $check_workers =~ ^[1-9][0-9]*$ ]] || { echo 'CPU and worker counts must be positive integers' >&2; exit 2; }
-    [[ $check_memory =~ ^[1-9][0-9]*([kKmMgGtT][iI]?[bB]?)?$ ]] || { echo 'Memory must be a positive Docker size such as 32g' >&2; exit 2; }
     [[ $check_all_linux == false || -z $check_base ]] || { echo '--all-linux does not use --base' >&2; exit 2; }
     [[ ${#check_command[@]} == 0 || ( $check_all_linux == false && -z $check_base ) ]] || { echo 'Custom commands cannot be combined with --base or --all-linux' >&2; exit 2; }
     [[ ${#check_command[@]} != 0 || $check_all_linux == true || -n $check_base ]] || { echo 'Relevant checks require --base FULL_BASE_COMMIT; use --all-linux for the deliberate broad selection' >&2; exit 2; }
     ;;
-  package|baseline) [[ $ref =~ ^[0-9a-f]{40}$ && $# == 0 ]] || { echo 'Use package|baseline --ref FULL_COMMIT' >&2; exit 2; } ;;
-  *) echo 'Usage: fork-build.sh check [--base FULL_COMMIT] [--plan|--all-linux] [--cpus N --memory SIZE --workers N] [-- COMMAND...] | package|baseline --ref FULL_COMMIT' >&2; exit 2 ;;
+  package|baseline) [[ $ref =~ ^[0-9a-f]{40}$ && $# == 0 ]] || { echo "Use $mode --ref FULL_COMMIT [--cpus N --memory SIZE --workers N]" >&2; exit 2; } ;;
+  *) echo 'Usage: fork-build.sh check [--base FULL_COMMIT] [--plan|--all-linux] [--cpus N --memory SIZE --workers N] [-- COMMAND...] | package|baseline --ref FULL_COMMIT [--cpus N --memory SIZE --workers N]' >&2; exit 2 ;;
 esac
 source_commit=$(git -C "$repo" rev-parse "${ref:-HEAD}^{commit}")
 if [[ $mode == package ]]; then

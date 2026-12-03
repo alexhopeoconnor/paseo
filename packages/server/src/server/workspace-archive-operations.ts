@@ -25,7 +25,7 @@ interface PendingArchive {
 }
 
 type LaneEntry =
-  | { kind: "archiving"; controller: AbortController; done: Promise<WorkspaceArchiveOutcome> }
+  | ({ kind: "archiving"; force: boolean } & PendingArchive)
   | {
       kind: "restoring";
       pendingArchive: PendingArchive | null;
@@ -38,7 +38,7 @@ type LaneEntry =
  * Daemon-wide coordinator for workspace archive, undo, and restore operations.
  *
  * Per-workspace lanes:
- * - An archive while one runs joins it.
+ * - An archive while one runs joins it if both requests use the same removal policy.
  * - An undo while an archive runs (including when a restore queued behind it) aborts the archive,
  *   waits for it to stop, then restores.
  * - A restore while an archive runs waits for the archive without aborting it, then restores.
@@ -88,10 +88,14 @@ export class WorkspaceArchiveOperations {
   archive(
     workspaceId: string,
     run: (signal: AbortSignal, input: WorkspaceArchiveRunInput) => Promise<ArchiveResult>,
+    force = false,
   ): Promise<WorkspaceArchiveOutcome> {
     const current = this.lanes.get(workspaceId);
     if (current?.kind === "archiving") {
-      return current.done;
+      if (current.force === force) return current.done;
+      return Promise.reject(
+        new Error("An archive with different force settings is already running."),
+      );
     }
     const controller = new AbortController();
     const done = (async (): Promise<WorkspaceArchiveOutcome> => {
@@ -121,7 +125,7 @@ export class WorkspaceArchiveOperations {
         throw error;
       }
     })();
-    this.claim(workspaceId, { kind: "archiving", controller, done });
+    this.claim(workspaceId, { kind: "archiving", force, controller, done });
     return done;
   }
 

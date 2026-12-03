@@ -1,7 +1,10 @@
 import { MockLoadTestAgentClient } from "./agent/providers/mock-load-test-agent.js";
 import { createPaseoApi, type PaseoAgentStream } from "@getpaseo/client";
 import type { AgentManager } from "./agent/agent-manager.js";
+import { AgentStorage } from "./agent/agent-storage.js";
+import { createTestLogger } from "../test-utils/test-logger.js";
 import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "vitest";
@@ -807,27 +810,27 @@ test("public timeline observers distinguish repeated provider history from fresh
     });
     await daemon.daemon.agentManager.hydrateTimelineFromProvider(agent.id, { broadcast: true });
     await expect.poll(() => updates.length).toBe(1);
-    // Force hydration repeats the content under a new epoch; both broadcasts remain history.
+    expect(updates[0]?.replayed).toBe(true);
+
+    // .19 reconciliation is append-only: forcing it again cannot duplicate the
+    // owned rows or emit them as if they were loaded anew.
     await daemon.daemon.agentManager.hydrateTimelineFromProvider(agent.id, {
       force: true,
       broadcast: true,
     });
-    await expect.poll(() => updates.length).toBe(2);
     await daemon.daemon.agentManager.hydrateTimelineFromProvider(agent.id, {
       force: true,
       broadcast: true,
     });
-    await expect.poll(() => updates.length).toBe(3);
-    expect(updates.every((update) => update.replayed === true)).toBe(true);
-    expect(new Set(updates.map((update) => update.epoch)).size).toBe(3);
+    expect(updates).toHaveLength(1);
 
     await daemon.daemon.agentManager.appendTimelineItem(agent.id, {
       type: "assistant_message",
       text: "Fresh output",
     });
-    await expect.poll(() => updates.length).toBe(4);
-    expect(updates[3]).not.toHaveProperty("replayed");
-    expect(updates[3].event).toMatchObject({ item: { text: "Fresh output" } });
+    await expect.poll(() => updates.length).toBe(2);
+    expect(updates[1]).not.toHaveProperty("replayed");
+    expect(updates[1].event).toMatchObject({ item: { text: "Fresh output" } });
     await subscription.release();
   } finally {
     await api.dispose();
@@ -1510,6 +1513,42 @@ test("archive and delete replies retain their historical names and reach only th
     expect(sibling.frames).toEqual([]);
   } finally {
     for (const peer of peers) peer.close();
+    await admin.close();
+    await daemon.close();
+  }
+});
+
+test("a delete that cannot remove the agent's history fails and leaves the agent usable", async () => {
+  const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
+  const admin = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+  // A second connection to the daemon's database makes the history delete fail.
+  const database = new DatabaseSync(path.join(daemon.paseoHome, "paseo.db"));
+  try {
+    await admin.connect();
+    const agent = await admin.createAgent({ provider: "codex", cwd: daemon.staticDir });
+    database.exec(`CREATE TRIGGER refuse_history_delete BEFORE DELETE ON timeline_scopes
+      BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+
+    await expect(admin.deleteAgent(agent.id)).rejects.toThrow("disk I/O error");
+    const afterFailure = await admin.fetchAgents();
+    expect(afterFailure.entries.map((entry) => entry.agent.id)).toEqual([agent.id]);
+
+    await admin.updateAgent(agent.id, { name: "After the failed delete" });
+    // A fresh reader of the agent directory sees only what reached disk.
+    const stored = await new AgentStorage(
+      path.join(daemon.paseoHome, "agents"),
+      createTestLogger(),
+    ).get(agent.id);
+    expect(stored?.title).toBe("After the failed delete");
+
+    database.exec("DROP TRIGGER refuse_history_delete");
+    await admin.deleteAgent(agent.id);
+    expect((await admin.fetchAgents()).entries).toEqual([]);
+    expect(
+      database.prepare("SELECT agent_id FROM timeline_scopes WHERE agent_id = ?").all(agent.id),
+    ).toEqual([]);
+  } finally {
+    database.close();
     await admin.close();
     await daemon.close();
   }

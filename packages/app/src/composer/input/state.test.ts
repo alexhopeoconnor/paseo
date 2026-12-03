@@ -9,6 +9,7 @@ import {
   resolveGlyphRailOffset,
   resolveMessageInputEnterAction,
   resolveRetainedSelection,
+  resolveStagedProviderSwitchSubmission,
   resolveAlternateSendAction,
   runAlternateSendAction,
   runDefaultSendAction,
@@ -244,9 +245,71 @@ describe("dictation transcript behavior", () => {
 
 describe("composer send behavior", () => {
   it("sends immediately when queue mode cannot advance past a permission", () => {
-    expect(resolveActiveSendBehavior("queue", true)).toBe("interrupt");
-    expect(resolveActiveSendBehavior("queue", false)).toBe("queue");
-    expect(resolveActiveSendBehavior("steer", true)).toBe("steer");
+    expect(resolveActiveSendBehavior("queue", true, true)).toBe("interrupt");
+    expect(resolveActiveSendBehavior("queue", false, true)).toBe("queue");
+    expect(resolveActiveSendBehavior("steer", true, true)).toBe("steer");
+  });
+
+  it("steers instead of queueing on a host without a message queue, keeping the turn", () => {
+    expect(resolveActiveSendBehavior("queue", false, false)).toBe("steer");
+    expect(resolveActiveSendBehavior("queue", true, false)).toBe("interrupt");
+    expect(resolveActiveSendBehavior("steer", false, false)).toBe("steer");
+    expect(resolveActiveSendBehavior("interrupt", false, false)).toBe("interrupt");
+  });
+
+  it("queues a staged provider switch while the turn is active", () => {
+    expect(
+      resolveStagedProviderSwitchSubmission({
+        hasStagedSwitch: true,
+        isAgentRunning: true,
+        hostIsRunning: false,
+        forceSend: true,
+      }),
+    ).toEqual({ isAgentRunning: true, forceSend: false });
+  });
+
+  it("keeps an explicit force-send direct when neither turn source reports running", () => {
+    expect(
+      resolveStagedProviderSwitchSubmission({
+        hasStagedSwitch: true,
+        isAgentRunning: false,
+        hostIsRunning: false,
+        forceSend: true,
+      }),
+    ).toEqual({ isAgentRunning: false, forceSend: true });
+  });
+
+  it("queues a staged switch when the host still reports the turn running", () => {
+    expect(
+      resolveStagedProviderSwitchSubmission({
+        hasStagedSwitch: true,
+        isAgentRunning: false,
+        hostIsRunning: true,
+        forceSend: undefined,
+      }),
+    ).toEqual({ isAgentRunning: true, forceSend: false });
+  });
+
+  it("keeps an idle staged switch direct when no force-send was captured", () => {
+    expect(
+      resolveStagedProviderSwitchSubmission({
+        hasStagedSwitch: true,
+        isAgentRunning: false,
+        hostIsRunning: false,
+        forceSend: undefined,
+      }),
+    ).toEqual({ isAgentRunning: false, forceSend: undefined });
+  });
+
+  it("leaves ordinary submissions untouched by the staged-switch queue rule", () => {
+    expect(
+      resolveStagedProviderSwitchSubmission({
+        hasStagedSwitch: false,
+        isAgentRunning: false,
+        hostIsRunning: false,
+        forceSend: true,
+      }),
+    ).toEqual({ isAgentRunning: false, forceSend: true });
   });
 
   function actions() {

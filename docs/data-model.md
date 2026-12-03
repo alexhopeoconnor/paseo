@@ -34,7 +34,7 @@ Workspace archive runs lifecycle teardown from the exact `cwd` but removes only 
 `worktreeRoot` after its last active reference disappears. Worktree recovery recreates that backing
 checkout from `mainRepoRoot`, then restores the relative path from `worktreeRoot` to `cwd`.
 
-Paseo uses **file-based JSON persistence** instead of a traditional database. All data is validated at runtime with Zod schemas. Most stores write atomically (write to temp file, then rename); a few still use plain `writeFile` — see each section. There is no schema-versioning/migration framework — schemas rely on optional fields with defaults for forward compatibility, with a small amount of inline normalization in `persisted-config.ts` for legacy provider/speech entries.
+Paseo persists most stores as JSON files, and agent timelines and agent message queues in the [daemon database](#daemon-database). JSON data is validated at runtime with Zod schemas. Most JSON stores write atomically (write to temp file, then rename); a few still use plain `writeFile` — see each section. JSON stores have no schema-versioning/migration framework — schemas rely on optional fields with defaults for forward compatibility, with a small amount of inline normalization in `persisted-config.ts` for legacy provider/speech entries.
 
 All server-side stores live under `$PASEO_HOME` (defaults to `~/.paseo`).
 
@@ -53,6 +53,7 @@ $PASEO_HOME/
 ├── daemon-keypair.json                  # E2EE keypair for relay (mode 0600)
 ├── paseo.pid                            # Daemon PID lock file
 ├── local-credential                     # Per-run local client credential (mode 0600)
+├── paseo.db                             # Daemon database (SQLite, with -wal and -shm files)
 ├── daemon.log                           # Default log file (path configurable)
 ├── agents/
 │   └── {sanitized-cwd}/
@@ -125,7 +126,7 @@ remain available. See the
 The guard belongs to actual resident or admitted work. An ordinary stored conversation commits
 locally without a new native stop or guard, and native archive state synchronizes best-effort after
 that commit. A matching obsolete receipt is validated and cleared atomically with the committed
-archive. Final candidate receipt validation remains pending.
+archive.
 
 Use a guard-aware daemon with a home containing unresolved intent. Older daemons ignore the guard
 on read and can drop it when rewriting a record; downgrading that home is unsupported and can
@@ -201,6 +202,59 @@ Terminal activity contributes to the workspace status bucket **per `workspaceId`
 
 ---
 
+## Daemon database
+
+`$PASEO_HOME/paseo.db` is one SQLite file that the daemon opens at startup with `node:sqlite`
+(`packages/server/src/server/database/`). Agent timelines and agent message queues live here. Each store is a
+`SchemaModule`: its own table-name prefix and an append-only list of migrations.
+
+- **Migrations.** Startup runs every module's pending migrations in one transaction, so a failed
+  migration leaves the file as it was. `schema_versions` records each module's version and
+  `min_reader_version`. Mark a migration `breaking` when an older daemon cannot read the result,
+  for example a dropped or renamed column. An older database-aware daemon then refuses to start with
+  `DatabaseSchemaTooNewError`. Additive migrations leave compatible database readers working, and they ignore
+  modules they do not know. This matters because the app and the daemon update separately, and a
+  user can run an older daemon on the same `$PASEO_HOME`.
+- **Failure.** A file that SQLite cannot open stops the daemon with `DatabaseOpenError`, which
+  names the path. The daemon does not delete or recreate the file.
+- **Access.** The file holds every prompt and reply, so the daemon sets it and its `-wal` and `-shm`
+  files to mode `0600` on every open. SQLite gives the WAL files it creates the mode of the database
+  file.
+- **Durability.** The database uses WAL with `synchronous = NORMAL`. A power loss can drop the
+  last commits but does not corrupt the file.
+- **Checkpoints.** A checkpoint syncs the file to disk and takes up to 100 ms. SQLite's
+  auto-checkpoint runs it on the committing thread, which stalled the event loop during streaming.
+  The daemon turns it off and checkpoints from a worker thread with its own connection. If the
+  worker exits, the daemon turns auto-checkpoint back on.
+- **Transactions.** `write` and `read` callbacks are synchronous, so a transaction never spans an
+  `await` and transactions never interleave.
+- **Node.** `node:sqlite` needs Node 22.16 or later. Node 22 prints an experimental warning once,
+  when the daemon opens the database.
+
+Daemons from before SQLite storage, including `0.17.6-workstation.2`, do not perform
+this schema-version check. They cannot read the authoritative timeline or durable queue tables.
+Starting one against a newer home does not prove that history or queued work survived. Keep the
+complete stopped newer home, including any WAL, and the pre-upgrade backup. Use the release's
+reviewed rollback procedure before selecting the older binary; an app/daemon protocol pass or an
+older package starting successfully is not a storage migration.
+
+### Agent timelines
+
+`AgentTimeline` owns each agent's history, and its SQLite backend stores the projected rows, the
+source ranges, retirements, the open rewind, and provider children in `timeline_*` tables. The text
+of a streamed assistant or reasoning message is stored as one chunk per source event, beside its
+row, so a chunk never rewrites the message. An earlier file store rewrote the whole transcript on
+every update. See [owned history](timeline-sync.md#owned-history).
+
+### Agent message queues
+
+`AgentMessageQueueStore` stores undelivered per-recipient messages in `agent_message_queue_items`
+and monotonic per-recipient sequence counters in `agent_message_queue_recipients`. Message text and
+structured payloads are stored as JSON strings so NUL bytes and lone surrogates round-trip through
+`node:sqlite`. See [agent-lifecycle.md](agent-lifecycle.md).
+
+---
+
 ## 2. Daemon Configuration
 
 **Path:** `$PASEO_HOME/config.json`
@@ -229,7 +283,8 @@ snapshot so a mixed edit can apply its live subset and still name the paths that
     listen: "127.0.0.1:6767",
     hostnames: true | string[],   // legacy alias `allowedHosts` is migrated on load
     trustedProxies: true | string[], // defaults to ["loopback"]; Express proxy names/CIDRs
-    mcp: { enabled: boolean, injectIntoAgents: boolean },
+    tools: { enabled: boolean, groups: { orchestration, schedules, changeRequests, browser: boolean } },
+    mcp: { enabled: boolean, injectIntoAgents: boolean }, // legacy, read only when `tools` is absent
     git: { maxProcessesPerSecond: number, maxProcessConcurrency: number },
     appendSystemPrompt: string,    // appended to supported provider system/developer prompts
     terminalProfiles: TerminalProfile[],  // named shell commands; omitted means DEFAULT_TERMINAL_PROFILES
@@ -331,12 +386,14 @@ Each entry may include a Paseo-tool policy:
 Absent `paseoTools`, or absent fields within it, means Paseo tools are enabled and all tools are
 allowed. `enabled: false` disables the provider's Paseo catalog; `disabledTools` lists exact tool
 IDs to omit. The policy covers the core and browser catalog, not the voice-only `speak` tool.
-Browser tools also require `daemon.browserTools.enabled` and a connected browser host.
+Browser tools also require `daemon.tools.groups.browser` and a connected browser host.
 This policy controls the catalog presented to an agent. It is not an authorization boundary for
 agents that can access the host through a shell.
 
-`daemon.mcp.injectIntoAgents` is the global override. When it is `false`, no provider receives
-Paseo tools; otherwise the provider policy applies. Provider and global policy are resolved when a
+`daemon.tools` is the global override. When `enabled` is `false`, no provider receives Paseo or
+plugin tools; otherwise each group in `daemon.tools.groups` and then the provider policy applies.
+When `daemon.tools` is absent, the daemon reads the legacy `daemon.mcp.injectIntoAgents` and
+`daemon.browserTools.enabled` fields. Provider and global policy are resolved when a
 session is created, resumed, imported, or reloaded, so configuration changes affect the next
 session rather than an already-running one.
 
@@ -641,7 +698,7 @@ can't read, and write them back on every save. A value that isn't a JSON array i
 
 ### Draft Store
 
-**AsyncStorage key:** `paseo-drafts` (envelope version 8)
+**AsyncStorage key:** `paseo-drafts` (envelope version 9)
 
 ```typescript
 {
@@ -673,6 +730,20 @@ occurrence, even when its text matches an earlier draft. Legacy occurrence
 derivation must be deterministic across tabs and must not infer a v6 checkpoint.
 Native storage retains its existing single-runtime serialization; this does not
 claim cross-process atomicity for AsyncStorage.
+
+Version 9 admits `agent_attachment`, the host-owned wire attachment returned when
+editing a queued message. Migration retains v6/v7/v8 contents, checkpoint bindings
+and occurrence identities. An older reader must preserve the unsupported envelope
+and refuse writes; silently dropping the new attachment variant is not a downgrade.
+When promoting a legacy scoped New Workspace draft, `agent_attachment` entries are
+dropped with checkout-owned `github_pr` context: host-queue ownership belongs to a
+specific agent and is not transferable to the New Workspace surface.
+
+Selective downgrade is therefore read-only preservation, not usability: a v8 app
+keeps v9 bytes but cannot hydrate that draft, and a v2 recovery reader refuses v3
+records rather than discarding them. Do not copy v9 draft or v3 recovery bytes into
+an older app expecting a usable checkpoint; only the current app can inspect or
+settle them.
 
 Draft storage uses a preserving adapter rather than the settings store's invalid
 value deletion path. Unsupported or malformed raw envelopes are retained, and
@@ -720,25 +791,24 @@ pending for a reference-only retry rather than inserting the text or uploading t
 
 Before a submission clears its origin draft, the app writes an immutable recovery record containing
 the stable client message ID, exact submission snapshot, origin draft snapshot, and dispatch state.
-Keyboard, long-press and dictation queue actions retain the source draft until that durable
-reservation is bound and the queued item exists. A failed reservation leaves the original draft available.
-The recovery record ID identifies the durable occurrence reservation; it is distinct from the
-client message ID sent to the daemon. Queued messages retain both identities so inspection,
-discard and dispatch claims address the same recovery record as the original submission.
+Recovery schema v3 also retains the exact staged provider switch; v1/v2 records remain readable.
+Keyboard, long-press and dictation queue actions reserve and claim that record before calling the
+host. A failed reservation leaves the original draft available. The recovery record ID identifies
+the durable occurrence reservation; it is distinct from the client message ID sent to the daemon.
+Inspection, discard and dispatch claims address that same local recovery record.
 Claims are atomic per record and use a dispatch fence so a late acknowledgement can settle the
 original attempt even after another window observes an expired claim. Hydration only exposes
 queued, stale, or uncertain records for manual inspection; it never claims or auto-resends them.
-Accepted records remain accepted even if draft cleanup later fails. Uncertain records require an
-explicit inspect/copy/restore decision, rather than being retried automatically. Attachment garbage
-collection retains bytes still referenced by live drafts, the current runtime's queues, or
-unresolved recovery records; it does not delete shared bytes merely because one UI pill is removed.
-A legacy queued send holds every local attachment ID before removing its queue row and keeps
-those references through submission and durable settlement, or until a failed send restores the
-row. Reference collection copies these temporary holds before its first asynchronous read, so a
-later release cannot invalidate an already captured reference snapshot.
+Host queue acceptance settles the local recovery record without claiming provider dispatch.
+The host owns the durable queued message and uploaded attachments; the app's queue track is a
+projection, not a reconnect-driven local send queue. The settled record remains as evidence that
+the occurrence was accepted even if draft cleanup later fails. An uncertain enqueue retains its
+dispatch fence and requires an explicit inspect/copy/restore decision, never an automatic retry.
 
-These temporary holds and legacy queue-only entries are local to one runtime. Unlike durable
-submission recovery records, they do not advertise ownership to another browser tab. The raw
+Attachment garbage collection retains bytes referenced by live drafts or unresolved recovery
+records, as well as temporary local consumers such as previews. It does not delete shared bytes
+merely because one UI pill is removed. Temporary consumer holds are local to one runtime; unlike
+durable recovery records, they do not advertise ownership to another browser tab. The raw
 draft-byte admission check does not cover that separate cross-tab ownership boundary.
 
 Discard compares the inspected record's revision and state atomically. Only a

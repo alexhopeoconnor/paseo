@@ -634,6 +634,7 @@ export function WorkspaceDraftComposer({
         onOpenWorkspaceAttachment={handleOpenWorkspaceAttachment}
         onChangeAttachments={draftInput.setAttachments}
         cwd={composerState.workingDir}
+        getDraftRevision={draftInput.getRevision}
         clearDraft={draftInput.clear}
         submissionBinding={draftInput.submissionBinding}
         submissionSnapshot={draftInput.submissionSnapshot}

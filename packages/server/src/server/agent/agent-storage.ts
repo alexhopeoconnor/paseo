@@ -78,16 +78,16 @@ const SERIALIZABLE_CONFIG_SCHEMA = z
   .nullable()
   .optional();
 
-const PERSISTENCE_HANDLE_SCHEMA = z
+const PERSISTENCE_HANDLE_OBJECT_SCHEMA = z
   .object({
     provider: z.string(),
     sessionId: z.string(),
     nativeHandle: z.any().optional(),
     metadata: z.record(z.string(), z.any()).optional(),
   })
-  .passthrough()
-  .nullable()
-  .optional();
+  .passthrough();
+
+const PERSISTENCE_HANDLE_SCHEMA = PERSISTENCE_HANDLE_OBJECT_SCHEMA.nullable().optional();
 
 const RAW_STORED_AGENT_SCHEMA = z
   .object({
@@ -122,6 +122,7 @@ const RAW_STORED_AGENT_SCHEMA = z
     // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. Read-only; becomes controls.
     features: z.array(AgentFeatureSchema).optional(),
     persistence: PERSISTENCE_HANDLE_SCHEMA,
+    previousSessions: z.array(PERSISTENCE_HANDLE_OBJECT_SCHEMA).optional(),
     sessionMetrics: z.array(AgentMetricSchema).optional(),
     lastError: z.string().nullable().optional(),
     requiresAttention: z.boolean().optional(),
@@ -190,6 +191,8 @@ interface KnownStoredAgentRecord {
   runtimeInfo?: StoredRuntimeInfo;
   controls?: AgentOptionControl[];
   persistence?: StoredPersistenceHandle | null;
+  /** Provider-switch handoff targets retain their prior resumable identities. */
+  previousSessions?: StoredPersistenceHandle[];
   sessionMetrics?: AgentMetric[];
   lastError?: string | null;
   requiresAttention?: boolean;
@@ -243,6 +246,7 @@ const STORED_RECORD_KEYS = new Set([
   "controls",
   "features",
   "persistence",
+  "previousSessions",
   "sessionMetrics",
   "lastError",
   "requiresAttention",
@@ -461,6 +465,81 @@ function chooseCanonicalStoredRecord(
   };
 }
 
+/** Appends a prior persistence handle to `previousSessions`, deduplicating by provider + id. */
+export function appendUniquePreviousSession(
+  previousSessions: readonly StoredPersistenceHandle[] | undefined,
+  handle: StoredPersistenceHandle | null | undefined,
+): StoredPersistenceHandle[] | undefined {
+  const existing = previousSessions ? [...previousSessions] : [];
+  if (!handle) return existing.length > 0 ? existing : undefined;
+  const alreadyPresent = existing.some(
+    (entry) =>
+      entry.provider === handle.provider &&
+      entry.sessionId === handle.sessionId &&
+      entry.nativeHandle === handle.nativeHandle,
+  );
+  if (!alreadyPresent) existing.push(handle);
+  return existing;
+}
+
+function resolveSnapshotFields(
+  agent: ManagedAgent,
+  existing: StoredAgentRecord | null | undefined,
+  overrides: {
+    hasTitleOverride: boolean;
+    hasInternalOverride: boolean;
+    options?: { title?: string | null; internal?: boolean };
+  },
+) {
+  const title = overrides.hasTitleOverride
+    ? (overrides.options?.title ?? null)
+    : (existing?.title ?? null);
+  const internal = overrides.hasInternalOverride
+    ? overrides.options?.internal
+    : (agent.internal ?? existing?.internal);
+  return { title, createdAt: existing?.createdAt, internal };
+}
+
+function mergeStoredAgentSnapshot(
+  agent: ManagedAgent,
+  existing: StoredAgentRecord | null | undefined,
+  overrides: {
+    hasTitleOverride: boolean;
+    hasInternalOverride: boolean;
+    hasPreviousSessionsOverride: boolean;
+    options?: {
+      title?: string | null;
+      internal?: boolean;
+      previousSessions?: StoredPersistenceHandle[];
+      createArchiveStopPending?: boolean;
+    };
+  },
+): StoredAgentRecord {
+  let record = toStoredAgentRecord(agent, resolveSnapshotFields(agent, existing, overrides));
+  // Preserve the fork's fail-closed archive guards and any opaque fields written
+  // by a newer daemon before applying the upstream provider-switch snapshot.
+  record = preserveOpaqueRecordFields(existing ?? null, record);
+  record = preserveArchiveStopPending(existing ?? null, record, overrides.options);
+  if (existing && hasArchiveStopIntent(existing)) {
+    record[ARCHIVE_STOP_INTENT_RECORD_KEY] = existing[ARCHIVE_STOP_INTENT_RECORD_KEY];
+  }
+  if (existing && existing.archivedAt !== undefined) {
+    record.archivedAt = existing.archivedAt;
+  }
+  if (existing?.background) {
+    record.background = true;
+  }
+  const previousSessions = overrides.hasPreviousSessionsOverride
+    ? overrides.options?.previousSessions
+    : existing?.previousSessions;
+  if (previousSessions && previousSessions.length > 0) {
+    record.previousSessions = previousSessions;
+  }
+  record.resumeOnStartup =
+    Boolean(existing?.resumeOnStartup) && agent.lifecycle !== "idle" && agent.lifecycle !== "error";
+  return record;
+}
+
 export class AgentStorage {
   private cache: Map<string, StoredAgentRecord> = new Map();
   private pathById: Map<string, string> = new Map();
@@ -609,13 +688,17 @@ export class AgentStorage {
   async listByProviderSession(
     provider: string,
     providerHandleId: string,
+    options?: { includePreviousSessions?: boolean },
   ): Promise<StoredAgentRecord[]> {
     await this.load();
+    const includePrevious = options?.includePreviousSessions === true;
+    const matchesHandle = (handle: StoredPersistenceHandle | null | undefined) =>
+      handle?.provider === provider &&
+      (handle.sessionId === providerHandleId || handle.nativeHandle === providerHandleId);
     return Array.from(this.cache.values()).filter(
       (record) =>
-        record.persistence?.provider === provider &&
-        (record.persistence.sessionId === providerHandleId ||
-          record.persistence.nativeHandle === providerHandleId),
+        matchesHandle(record.persistence) ||
+        (includePrevious && (record.previousSessions?.some(matchesHandle) ?? false)),
     );
   }
 
@@ -644,6 +727,11 @@ export class AgentStorage {
       let next = preserveArchivedAt
         ? { ...preservedRecord, archivedAt: existing!.archivedAt }
         : preservedRecord;
+      // Provider switching appends previous handles. Ordinary snapshots do not
+      // carry them, so a normal write must never erase the switch history.
+      if (next.previousSessions === undefined && existing?.previousSessions !== undefined) {
+        next = { ...next, previousSessions: existing.previousSessions };
+      }
       if (options?.clearArchiveStopIntent) {
         next = withoutArchiveStopIntent(next);
       } else if (existing && hasArchiveStopIntent(existing)) {
@@ -750,6 +838,11 @@ export class AgentStorage {
     this.deleting.add(agentId);
   }
 
+  /** Ends a delete that did not happen; the agent's record takes writes again. */
+  abandonDelete(agentId: string): void {
+    this.deleting.delete(agentId);
+  }
+
   async remove(agentId: string): Promise<void> {
     await this.load();
     this.beginDelete(agentId);
@@ -787,40 +880,28 @@ export class AgentStorage {
 
   async applySnapshot(
     agent: ManagedAgent,
-    options?: { title?: string | null; internal?: boolean; createArchiveStopPending?: boolean },
+    options?: {
+      title?: string | null;
+      internal?: boolean;
+      previousSessions?: StoredPersistenceHandle[];
+      createArchiveStopPending?: boolean;
+    },
   ): Promise<void> {
     await this.load();
     const hasTitleOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "title");
     const hasInternalOverride =
       options !== undefined && Object.prototype.hasOwnProperty.call(options, "internal");
-    await this.queueRecordMutation(agent.id, (existing) => {
-      let record = toStoredAgentRecord(agent, {
-        title: hasTitleOverride ? (options?.title ?? null) : (existing?.title ?? null),
-        createdAt: existing?.createdAt,
-        internal: hasInternalOverride ? options?.internal : (agent.internal ?? existing?.internal),
-      });
-
-      // Preserve soft-delete/archive status across snapshot flushes. The
-      // projection runs inside the per-agent write queue so it cannot commit a
-      // stale pre-archive record after the archive mutation.
-      if (existing && existing.archivedAt !== undefined) {
-        record.archivedAt = existing.archivedAt;
-      }
-      record = preserveOpaqueRecordFields(existing, record);
-      record = preserveArchiveStopPending(existing, record, options);
-      // Background is fixed at creation; a runtime opened without it cannot clear it.
-      if (existing?.background) record.background = true;
-      // Archive intent is a fail-closed admission guard rather than live
-      // session state. Snapshot refreshes must preserve even malformed-present
-      // values until a verified terminal transition explicitly removes them.
-      if (existing && hasArchiveStopIntent(existing)) {
-        record[ARCHIVE_STOP_INTENT_RECORD_KEY] = existing[ARCHIVE_STOP_INTENT_RECORD_KEY];
-      }
-      record.resumeOnStartup =
-        existing?.resumeOnStartup && agent.lifecycle !== "idle" && agent.lifecycle !== "error";
-      return record;
-    });
+    const hasPreviousSessionsOverride =
+      options !== undefined && Object.prototype.hasOwnProperty.call(options, "previousSessions");
+    await this.queueRecordMutation(agent.id, (existing) =>
+      mergeStoredAgentSnapshot(agent, existing, {
+        hasTitleOverride,
+        hasInternalOverride,
+        hasPreviousSessionsOverride,
+        options,
+      }),
+    );
   }
 
   async setTitle(agentId: string, title: string): Promise<void> {

@@ -172,5 +172,17 @@
     "sha256": "a1f17c6332a6382bce466d248fa57d80264825ef720b64f81b0e71c50a09cfc8",
     "rule": "generic-api-key",
     "reason": "Historical upstream usage-source test revision with the same synthetic expired OAuth fixture in its temporary test home."
+  },
+  {
+    "path": "packages/server/src/server/plugins/usage-sources.e2e.test.ts",
+    "sha256": "26bad81bad92e4c3da6d562783db10f6675c99592eb01af2a38bdc0ae0c03363",
+    "rule": "generic-api-key",
+    "reason": "Selected upstream v0.19 test writes fixture-go-key into a fresh temporary OpenCode auth file; this is synthetic mock-provider test data, not a credential."
+  },
+  {
+    "path": "plugins/copilot-usage-source/server/usage.test.ts",
+    "sha256": "8871ede7f2b73da585384474ed4e6d1ce05903ff6c0f5349a1fe0381ed3ff249",
+    "rule": "generic-api-key",
+    "reason": "Selected upstream v0.19 parsing tests use explicit gho_double_quoted_123 and gho_unquoted_789 placeholder strings and a mocked fetch to assert header formatting; no real GitHub credential is present."
   }
 ]

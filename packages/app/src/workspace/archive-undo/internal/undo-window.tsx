@@ -7,6 +7,7 @@ import {
   isWorkspaceListed,
   undoWorkspaceArchiveOptimistically,
   type WorkspaceArchiveTarget,
+  type WorkspaceArchiveClient,
 } from "@/workspace/workspace-archive";
 import { WorkspaceArchivedToast } from "./workspace-archived-toast";
 
@@ -15,8 +16,7 @@ export const WORKSPACE_ARCHIVE_UNDO_WINDOW_MS = 6000;
 
 const ARCHIVE_IN_PROGRESS = "Workspace archive is already in progress";
 
-export interface UndoableWorkspaceArchiveClient {
-  archiveWorkspace: (workspaceId: string) => Promise<{ error: string | null; canceled?: boolean }>;
+export interface UndoableWorkspaceArchiveClient extends WorkspaceArchiveClient {
   undoWorkspaceArchive: (workspaceId: string) => Promise<void>;
 }
 
@@ -33,6 +33,7 @@ export interface WorkspaceArchiveRecoveryEntry {
 export interface UndoableWorkspaceArchiveEntryInput {
   client: UndoableWorkspaceArchiveClient;
   workspace: WorkspaceArchiveTarget;
+  force?: boolean;
   onArchiveCommitted: () => void;
 }
 

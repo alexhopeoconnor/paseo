@@ -9,10 +9,20 @@ import { join, relative } from "node:path";
 // the patch's node_modules/... paths relative to its working directory.
 const patchedPackages = [
   // Backport for expo-modules-core 57.0.23: https://github.com/expo/expo/pull/49634.
-  // Remove when the installed Expo SDK includes the Activity recreation fix.
+  // Also retain in-flight picker callbacks across same-process Activity recreation (#7557).
+  // Remove when the installed Expo SDK includes both Activity recreation fixes.
   {
     nodeModulesPath: "node_modules/expo-modules-core",
     patchPrefix: "expo-modules-core+",
+  },
+  // query-string 9.5.1 exposes only a default namespace. Expo Router's compiled
+  // getPathFromState and @react-navigation/core's namespace import still call
+  // named parse/stringify exports, so navigation crashes before rendering.
+  // Re-export base.js names alongside the default until both consumers stop
+  // importing the package namespace.
+  {
+    nodeModulesPath: "node_modules/query-string",
+    patchPrefix: "query-string+",
   },
   // Expo Router's web NavigationContainer executes this bundled React Navigation fork, rather
   // than @react-navigation/native. Backport the target-entry guard and bounded Firefox traversal
@@ -123,7 +133,8 @@ const patchedPackages = [
     patchPrefix: "@mattermost+react-native-paste-input+",
   },
   // Backport of https://github.com/mermaid-js/mermaid/pull/8459 (lexer half): a flowchart label
-  // with an "@" parses. The patch header has the details. Remove when the app uses mermaid 12.
+  // with an "@" parses. The patch is ported to mermaid 11.16.1's core chunk and must be removed
+  // when the app moves to mermaid 12.
   {
     nodeModulesPath: "node_modules/mermaid",
     patchPrefix: "mermaid+",

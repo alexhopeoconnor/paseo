@@ -116,8 +116,8 @@ function futureEnvelope(): string {
       },
       createModalDraft: null,
     },
-    // This must remain newer than the currently supported v8 envelope.
-    version: 9,
+    // This must remain newer than the currently supported v9 envelope.
+    version: 10,
   });
 }
 
@@ -145,7 +145,7 @@ function currentEnvelopeWithAttachment(): string {
       },
       createModalDraft: null,
     },
-    version: 8,
+    version: 9,
   });
 }
 
@@ -155,34 +155,11 @@ function supportedEmptyEnvelope(): string {
       drafts: {},
       createModalDraft: null,
     },
-    version: 8,
+    version: 9,
   });
 }
 
-function legacyQueuedBrowserElementWithScreenshot(): Extract<
-  ComposerAttachment,
-  { kind: "browser_element" }
-> {
-  return {
-    kind: "browser_element",
-    attachment: {
-      url: "https://example.test/queued-element",
-      selector: "button.save",
-      tag: "button",
-      text: "Save",
-      outerHTML: '<button class="save">Save</button>',
-      computedStyles: {},
-      boundingRect: { x: 0, y: 0, width: 10, height: 10 },
-      reactSource: null,
-      parentChain: [],
-      children: [],
-      formatted: "Save button",
-      screenshot: agedAttachment,
-    },
-  };
-}
-
-function currentV8LegacyModalEnvelope(): string {
+function legacyModalEnvelope(version = 9): string {
   return JSON.stringify({
     state: {
       drafts: {},
@@ -202,7 +179,7 @@ function currentV8LegacyModalEnvelope(): string {
         draftOccurrenceKey: "modal-occurrence",
       },
     },
-    version: 8,
+    version,
   });
 }
 
@@ -354,7 +331,7 @@ async function establishSafeHydration(input: {
   attachmentStore: ReturnType<typeof createAgedAttachmentStore>;
 }): Promise<void> {
   await waitForFinalization(
-    // This is intentionally source-driven: the persisted, supported v8
+    // This is intentionally source-driven: the persisted, supported v9
     // envelope must become safe and the hydration finalizer itself must
     // schedule GC. A recorded store call proves an authority reached actual
     // destructive admission; no test-issued collector request can hide a
@@ -431,7 +408,7 @@ describe("draft attachment retention when persisted references are unknown", () 
         draftOccurrenceKey: expect.any(String),
       });
       const persisted = JSON.parse(asyncStorage.get("paseo-drafts") ?? "{}");
-      expect(persisted.version).toBe(8);
+      expect(persisted.version).toBe(9);
       expect(persisted.state.drafts[draftKey]).toEqual(migrated);
       expect(attachmentStore.deletedIds).toEqual([]);
 
@@ -508,210 +485,6 @@ describe("draft attachment retention when persisted references are unknown", () 
       expect(attachmentStore.deletedIds).toEqual([]);
       expect(warn).toHaveBeenCalled();
     });
-  });
-
-  describe("legacy queued screenshot fixture", () => {
-    let harness: Awaited<ReturnType<typeof createHarness>>;
-
-    beforeEach(async () => {
-      // This case needs a separately initialized module graph, but it must
-      // expose its supported empty envelope before imports begin.
-      asyncStorage.set("paseo-drafts", supportedEmptyEnvelope());
-      harness = await createHarness();
-    }, 10_000);
-
-    it("retains a legacy queued browser-element screenshot from automatic GC and direct deletion", async () => {
-      const {
-        attachmentStore,
-        deleteAttachments,
-        scheduleAttachmentGarbageCollection,
-        useSessionStore,
-      } = harness;
-      await establishSafeHydration({ attachmentStore });
-
-      const serverId = "legacy-queue-server";
-      const agentId = "legacy-queue-agent";
-      const sessionStore = useSessionStore.getState();
-      const legacyQueuedRow = {
-        id: "legacy-browser-element-row",
-        text: "Keep the queued screenshot.",
-        // Intentionally no clientMessageId/submissionRecoveryId: this is the
-        // pre-v8 in-memory queue shape whose screenshot must still be retained.
-        attachments: [legacyQueuedBrowserElementWithScreenshot()],
-      };
-      sessionStore.initializeSession(serverId, null as never);
-      sessionStore.setQueuedMessages(serverId, new Map([[agentId, [legacyQueuedRow]]]));
-
-      try {
-        await deleteAttachments([agedAttachment]);
-        expect(attachmentStore.deletedIds).toEqual([]);
-
-        scheduleAttachmentGarbageCollection();
-        await waitForAgedAttachmentSnapshot(
-          attachmentStore,
-          "legacy queued screenshot attachment collector",
-        );
-
-        expect(attachmentStore.garbageCollectionReferenceSnapshots).toContainEqual([
-          agedAttachment.id,
-        ]);
-        expect(attachmentStore.deletedIds).toEqual([]);
-      } finally {
-        sessionStore.clearSession(serverId);
-      }
-    });
-  });
-
-  it("keeps a legacy queued attachment in an automatic-GC snapshot after a failed handoff restores its row", async () => {
-    asyncStorage.set("paseo-drafts", supportedEmptyEnvelope());
-    const { attachmentStore, scheduleAttachmentGarbageCollection, useSessionStore } =
-      await createHarness();
-    await establishSafeHydration({ attachmentStore });
-    const { sendQueuedComposerMessageNow } = await import("@/composer/actions");
-    const { collectRetainedAttachmentIds } = await import("@/attachments/gc-retention");
-    const serverId = "legacy-queue-gc-tail-server";
-    const agentId = "legacy-queue-gc-tail-agent";
-    const sessionStore = useSessionStore.getState();
-    const item = {
-      id: "legacy-queue-gc-tail-row",
-      text: "Keep this image through the recovery-list tail.",
-      attachments: [{ kind: "image" as const, metadata: agedAttachment }],
-    };
-    sessionStore.initializeSession(serverId, null as never);
-    sessionStore.setQueuedMessages(serverId, new Map([[agentId, [item]]]));
-    const submitStarted = deferred<void>();
-    const submitGate = deferred<void>();
-    const recoveryListStarted = deferred<void>();
-    const releaseRecoveryList = deferred<unknown[]>();
-    const storeSetupStarted = deferred<void>();
-    const releaseStoreSetup = deferred<void>();
-    const originalGarbageCollect = attachmentStore.garbageCollect.bind(attachmentStore);
-    const admittedReferences: string[][] = [];
-    attachmentStore.garbageCollect = async (input) => {
-      admittedReferences.push([...input.referencedIds]);
-      storeSetupStarted.resolve();
-      await releaseStoreSetup.promise;
-      await originalGarbageCollect(input);
-    };
-    controls.recoveryList = async () => {
-      recoveryListStarted.resolve();
-      return await releaseRecoveryList.promise;
-    };
-
-    try {
-      const sending = sendQueuedComposerMessageNow({
-        agentId,
-        messageId: item.id,
-        queue: {
-          read: (queuedAgentId) =>
-            useSessionStore.getState().sessions[serverId]?.queuedMessages.get(queuedAgentId) ?? [],
-          write: (updater) => useSessionStore.getState().setQueuedMessages(serverId, updater),
-        },
-        submitMessage: async () => {
-          submitStarted.resolve();
-          await submitGate.promise;
-        },
-      });
-      await submitStarted.promise;
-      expect(useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId)).toEqual(
-        [],
-      );
-      expect(collectRetainedAttachmentIds()).toEqual(new Set([agedAttachment.id]));
-
-      // The collector sees the row absent but copies the temporary hold before
-      // its recovery-store await. The send then fails, restores the row, and
-      // releases that temporary hold before the stale collector resumes.
-      scheduleAttachmentGarbageCollection();
-      await recoveryListStarted.promise;
-      submitGate.reject(new Error("legacy reservation rejected"));
-      await expect(sending).resolves.toEqual({
-        status: "failed",
-        errorMessage: "legacy reservation rejected",
-      });
-      expect(useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId)).toEqual([
-        item,
-      ]);
-      expect(collectRetainedAttachmentIds()).toEqual(new Set());
-
-      releaseRecoveryList.resolve([]);
-      await storeSetupStarted.promise;
-      // The service reached its store-load boundary after the hold had gone;
-      // the returned lifecycle snapshot itself must still carry the ID.
-      expect(admittedReferences).toEqual([[agedAttachment.id]]);
-      releaseStoreSetup.resolve();
-      await waitForFinalization(
-        () => attachmentStore.garbageCollectionReferenceSnapshots.length === 1,
-        "legacy failed-handoff automatic collector",
-      );
-      expect(attachmentStore.deletedIds).toEqual([]);
-    } finally {
-      releaseRecoveryList.resolve([]);
-      releaseStoreSetup.resolve();
-      sessionStore.clearSession(serverId);
-    }
-  });
-
-  it("keeps a legacy queued attachment out of direct deletion after a delayed recovery-list tail", async () => {
-    asyncStorage.set("paseo-drafts", supportedEmptyEnvelope());
-    const { attachmentStore, deleteAttachments, useSessionStore } = await createHarness();
-    await establishSafeHydration({ attachmentStore });
-    const { sendQueuedComposerMessageNow } = await import("@/composer/actions");
-    const { collectRetainedAttachmentIds } = await import("@/attachments/gc-retention");
-    const serverId = "legacy-queue-delete-tail-server";
-    const agentId = "legacy-queue-delete-tail-agent";
-    const sessionStore = useSessionStore.getState();
-    const item = {
-      id: "legacy-queue-delete-tail-row",
-      text: "Keep this image through direct delete.",
-      attachments: [{ kind: "image" as const, metadata: agedAttachment }],
-    };
-    sessionStore.initializeSession(serverId, null as never);
-    sessionStore.setQueuedMessages(serverId, new Map([[agentId, [item]]]));
-    const submitStarted = deferred<void>();
-    const submitGate = deferred<void>();
-    const recoveryListStarted = deferred<void>();
-    const releaseRecoveryList = deferred<unknown[]>();
-    controls.recoveryList = async () => {
-      recoveryListStarted.resolve();
-      return await releaseRecoveryList.promise;
-    };
-
-    try {
-      const sending = sendQueuedComposerMessageNow({
-        agentId,
-        messageId: item.id,
-        queue: {
-          read: (queuedAgentId) =>
-            useSessionStore.getState().sessions[serverId]?.queuedMessages.get(queuedAgentId) ?? [],
-          write: (updater) => useSessionStore.getState().setQueuedMessages(serverId, updater),
-        },
-        submitMessage: async () => {
-          submitStarted.resolve();
-          await submitGate.promise;
-        },
-      });
-      await submitStarted.promise;
-      expect(collectRetainedAttachmentIds()).toEqual(new Set([agedAttachment.id]));
-
-      const deletion = deleteAttachments([agedAttachment]);
-      await recoveryListStarted.promise;
-      submitGate.reject(new Error("legacy direct-delete reservation rejected"));
-      await expect(sending).resolves.toEqual({
-        status: "failed",
-        errorMessage: "legacy direct-delete reservation rejected",
-      });
-      expect(collectRetainedAttachmentIds()).toEqual(new Set());
-
-      releaseRecoveryList.resolve([]);
-      await deletion;
-      expect(attachmentStore.deletedIds).toEqual([]);
-      expect(useSessionStore.getState().sessions[serverId]?.queuedMessages.get(agentId)).toEqual([
-        item,
-      ]);
-    } finally {
-      releaseRecoveryList.resolve([]);
-      sessionStore.clearSession(serverId);
-    }
   });
 
   it("aborts automatic GC when a delayed recovery read overlaps a future rehydrate", async () => {
@@ -986,71 +759,81 @@ describe("draft attachment retention when persisted references are unknown", () 
     expect(attachmentStore.deletedIds).toEqual([]);
   });
 
-  it("canonicalizes a current-v8 legacy modal image before GC and keeps it visible", async () => {
-    asyncStorage.set("paseo-drafts", currentV8LegacyModalEnvelope());
-    const { attachmentStore, useDraftStore } = await createHarness();
+  it.each([8, 9])(
+    "canonicalizes a v%s legacy modal image before GC and keeps it visible",
+    async (version) => {
+      asyncStorage.set("paseo-drafts", legacyModalEnvelope(version));
+      const { attachmentStore, useDraftStore } = await createHarness();
 
-    await useDraftStore.persist.rehydrate();
-    await waitForFinalization(
-      () => includesAgedImage(useDraftStore.getState().getCreateModalDraft()?.attachments),
-      "legacy modal canonicalization",
-    );
-    // The startup finalizer itself must schedule this collector after the
-    // canonical modal has safely crossed the durability/reference gate. A
-    // manual request here could hide a handoff that leaves GC permanently
-    // unscheduled even though references eventually become safe.
-    await waitForFinalization(
-      () => attachmentStore.garbageCollectionReferenceSnapshots.length > 0,
-      "startup canonical modal attachment GC",
-    );
+      await useDraftStore.persist.rehydrate();
+      await waitForFinalization(
+        () => includesAgedImage(useDraftStore.getState().getCreateModalDraft()?.attachments),
+        "legacy modal canonicalization",
+      );
+      // The startup finalizer itself must schedule this collector after the
+      // canonical modal has safely crossed the durability/reference gate. A
+      // manual request here could hide a handoff that leaves GC permanently
+      // unscheduled even though references eventually become safe.
+      await waitForFinalization(
+        () => attachmentStore.garbageCollectionReferenceSnapshots.length > 0,
+        "startup canonical modal attachment GC",
+      );
 
-    expect(attachmentStore.saveSources).toContain("data_url");
-    expect(useDraftStore.getState().getCreateModalDraft()).toEqual({
-      text: "visible modal",
-      attachments: [{ kind: "image", metadata: agedAttachment }],
-    });
-    expect(attachmentStore.garbageCollectionReferenceSnapshots).toContainEqual([agedAttachment.id]);
-    expect(attachmentStore.deletedIds).toEqual([]);
-
-    const persisted = JSON.parse(asyncStorage.get("paseo-drafts") ?? "{}");
-    expect(persisted.state.createModalDraft).toMatchObject({
-      draftOccurrenceKey: "modal-occurrence",
-      input: {
+      expect(attachmentStore.saveSources).toContain("data_url");
+      expect(useDraftStore.getState().getCreateModalDraft()).toEqual({
         text: "visible modal",
         attachments: [{ kind: "image", metadata: agedAttachment }],
-      },
-    });
-  });
+      });
+      expect(attachmentStore.garbageCollectionReferenceSnapshots).toContainEqual([
+        agedAttachment.id,
+      ]);
+      expect(attachmentStore.deletedIds).toEqual([]);
 
-  it("preserves current-v8 legacy modal bytes and blocks GC when attachment migration fails", async () => {
-    const raw = currentV8LegacyModalEnvelope();
-    asyncStorage.set("paseo-drafts", raw);
-    const { attachmentStore, scheduleAttachmentGarbageCollection, useDraftStore } =
-      await createHarness({ failSave: true });
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const persisted = JSON.parse(asyncStorage.get("paseo-drafts") ?? "{}");
+      expect(persisted.state.createModalDraft).toMatchObject({
+        draftOccurrenceKey: "modal-occurrence",
+        input: {
+          text: "visible modal",
+          attachments: [{ kind: "image", metadata: agedAttachment }],
+        },
+      });
+    },
+  );
 
-    await useDraftStore.persist.rehydrate();
-    await waitForWarning(
-      warn,
-      "hydration did not become durable",
-      "legacy modal migration failure",
-    );
-    scheduleAttachmentGarbageCollection();
-    await waitForWarning(
-      warn,
-      "Skipping attachment garbage collection",
-      "failed legacy modal GC guard",
-    );
+  it.each([8, 9])(
+    "preserves v%s legacy modal bytes and blocks GC when attachment migration fails",
+    async (version) => {
+      const raw = legacyModalEnvelope(version);
+      asyncStorage.set("paseo-drafts", raw);
+      const {
+        attachmentStore,
+        scheduleAttachmentGarbageCollection,
+        useDraftStore,
+        flushDraftPersistStorageOrThrow,
+      } = await createHarness({ failSave: true });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
-    expect(useDraftStore.getState().getCreateModalDraft()).toBeNull();
-    expect(asyncStorage.get("paseo-drafts")).toBe(raw);
-    expect(attachmentStore.garbageCollectionReferenceSnapshots).toEqual([]);
-    expect(attachmentStore.deletedIds).toEqual([]);
-    expect(warn).toHaveBeenCalled();
-  });
+      await useDraftStore.persist.rehydrate();
+      // v8 fails in Zustand's version migration; v9 fails in the current-envelope
+      // finalizer. Both must close the durability barrier and retain the same bytes.
+      await expect(flushDraftPersistStorageOrThrow()).rejects.toThrow(/hydration|migration/);
+      scheduleAttachmentGarbageCollection();
+      await waitForWarning(
+        warn,
+        "Skipping attachment garbage collection",
+        "failed legacy modal GC guard",
+      );
+
+      expect(useDraftStore.getState().getCreateModalDraft()).toBeNull();
+      expect(asyncStorage.get("paseo-drafts")).toBe(raw);
+      expect(attachmentStore.garbageCollectionReferenceSnapshots).toEqual([]);
+      expect(attachmentStore.deletedIds).toEqual([]);
+      expect(warn).toHaveBeenCalled();
+    },
+  );
 
   it("does not overwrite a modal prompt edited while legacy attachment migration awaits", async () => {
-    asyncStorage.set("paseo-drafts", currentV8LegacyModalEnvelope());
+    asyncStorage.set("paseo-drafts", legacyModalEnvelope());
     const { attachmentStore, useDraftStore } = await createHarness({ deferSave: true });
 
     const rehydrate = useDraftStore.persist.rehydrate();

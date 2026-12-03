@@ -4,6 +4,7 @@ import {
   type UserComposerAttachment,
 } from "@/attachments/types";
 import { PluginResourceComposerAttachmentSchema } from "@/plugins/attachments";
+import { AgentAttachmentSchema } from "@getpaseo/protocol/messages";
 import { z } from "zod";
 import { shallow } from "zustand/vanilla/shallow";
 
@@ -11,7 +12,13 @@ import { shallow } from "zustand/vanilla/shallow";
 export const DRAFT_SUBMISSION_CHECKPOINT_VERSION = 7;
 /** v8 adds a durable occurrence identity for cross-tab submission reservation. */
 export const DRAFT_OCCURRENCE_VERSION = 8;
-export const DRAFT_STORE_VERSION = DRAFT_OCCURRENCE_VERSION;
+/**
+ * v9 adds `agent_attachment` entries restored from host queue rows. A v8
+ * reader treats these bytes as a future envelope and preserves them untouched
+ * instead of silently dropping the queued-message attachment.
+ */
+export const DRAFT_AGENT_ATTACHMENT_VERSION = 9;
+export const DRAFT_STORE_VERSION = DRAFT_AGENT_ATTACHMENT_VERSION;
 export const FINALIZED_DRAFT_TTL_MS = 5 * 60 * 1000;
 
 export interface LegacyDraftImage {
@@ -119,9 +126,9 @@ export function editDraftRecordText(
   now: number,
 ): DraftRecord {
   if (
-    record?.lifecycle === "active" &&
+    record?.input.text === text &&
     record.submissionCheckpointId === undefined &&
-    record.input.text === text
+    (record.lifecycle === "active" || record.lifecycle === "abandoned")
   ) {
     return record;
   }
@@ -348,6 +355,7 @@ export const UserComposerAttachmentSchema: z.ZodType<UserComposerAttachment> = z
     z.strictObject({ kind: z.literal("forge_change_request"), item: ChangeRequestItemSchema }),
     z.strictObject({ kind: z.literal("github_issue"), item: IssueItemSchema }),
     PluginResourceComposerAttachmentSchema,
+    z.strictObject({ kind: z.literal("agent_attachment"), attachment: AgentAttachmentSchema }),
     z.strictObject({
       kind: z.literal("github_pr"),
       item: ChangeRequestItemSchema,

@@ -69,6 +69,11 @@ export function splitComposerAttachmentsForSubmit(
       continue;
     }
 
+    if (attachment.kind === "agent_attachment") {
+      agentAttachments.push(attachment.attachment);
+      continue;
+    }
+
     if (attachment.kind === "workspace_file") {
       agentAttachments.push(workspaceFileAttachmentToAgentAttachment(attachment));
       continue;
@@ -135,6 +140,11 @@ export async function prepareComposerAttachmentsForSubmit(
     }
 
     if (attachment.kind === "file") {
+      agentAttachments.push(attachment.attachment);
+      continue;
+    }
+
+    if (attachment.kind === "agent_attachment") {
       agentAttachments.push(attachment.attachment);
       continue;
     }

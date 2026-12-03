@@ -78,6 +78,10 @@ class FakeLifecycleAgentManager implements LifecycleAgentManager {
     this.clearedAttentionAgentIds.push(agentId);
   }
 
+  async archiveAgentForClient(agentId: string): Promise<{ archivedAt: string }> {
+    return await this.archiveAgent(agentId);
+  }
+
   async archiveAgent(agentId: string): Promise<{ archivedAt: string }> {
     this.archivedAgentIds.push(agentId);
     this.liveAgents.delete(agentId);

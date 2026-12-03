@@ -11,7 +11,12 @@ import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { useRetainedPanelActive } from "@/components/retained-panel";
-import { useFileHandle, useFileHandleSnapshot } from "@/file-panels/file";
+import {
+  useFileHandle,
+  useFileHandleSnapshot,
+  type FileHandle,
+  type FileHandleSnapshot,
+} from "@/file-panels/file";
 import { FilePanelLoading } from "@/file-panels/loading";
 import { FilePanelPicker, FilePanelView, useFilePanelChoice, type FilePanel } from "@/file-panels";
 import { resolveFilePreviewReadTarget } from "@/file-explorer/preview-target";
@@ -19,11 +24,43 @@ import { useFileDownload } from "@/hooks/use-file-download";
 import { useAppActivelyVisible } from "@/hooks/use-app-visible";
 import { usePublishPanelInstanceAttributes } from "@/panels/panel-instance-attributes";
 import { useSheetPaneHostIfAny } from "@/screens/workspace/sheet-pane/host";
-import { useSessionStore } from "@/stores/session-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { useHostRuntimeConnectionStatus } from "@/runtime/host-runtime";
 import { buildAbsoluteExplorerPath } from "@/utils/explorer-paths";
 import { formatFileSize } from "@/utils/format-file-size";
 import type { WorkspaceFileLocation } from "@/workspace/file-open";
+import type { WorkspaceTabTarget } from "@/workspace-tabs/model";
+
+function filePaneShowsHostUnavailable(input: {
+  isHostUnavailable: boolean;
+  target: unknown | null;
+  status: FileHandleSnapshot["status"];
+}): boolean {
+  return input.isHostUnavailable && input.status !== "ready" && input.target !== null;
+}
+
+function filePaneHasHandle(handle: FileHandle | null): handle is FileHandle {
+  return handle !== null;
+}
+
+function filePaneShowsProblem(
+  snapshot: FileHandleSnapshot,
+): snapshot is Extract<FileHandleSnapshot, { status: "missing" | "error" }> {
+  return snapshot.status === "missing" || snapshot.status === "error";
+}
+
+function filePaneAsksForPanel(panel: FilePanel | null, unresolved: boolean): boolean {
+  return !panel && unresolved;
+}
+
+function filePanelRetarget(
+  confirmedPanelId: string | null | undefined,
+  target: WorkspaceTabTarget,
+): WorkspaceTabTarget | null {
+  if (!confirmedPanelId || target.kind !== "file" || target.panelId === confirmedPanelId)
+    return null;
+  return { ...target, panelId: confirmedPanelId };
+}
 
 /**
  * The file tab: stats the file, picks its panel and mounts it. The panel reads, saves and shows
@@ -48,7 +85,8 @@ export function FilePane({
   const { t } = useTranslation();
   const identity = usePaneContext();
   const dispatchFile = useContext(WorkspaceFileDispatchContext);
-  const connected = useSessionStore((state) => Boolean(state.sessions[serverId]?.client));
+  const connectionStatus = useHostRuntimeConnectionStatus(serverId);
+  const isHostUnavailable = connectionStatus === "offline" || connectionStatus === "error";
   const root = workspaceRoot.trim();
   const path = location.path.trim();
   const target = useMemo(
@@ -118,11 +156,21 @@ export function FilePane({
       });
     },
   });
+  const [modified, setModified] = useState(false);
+  const [retained, setRetained] = useState(false);
+  const [resolveCloseProtection, setCloseProtectionResolver] = useState<
+    (() => boolean | Promise<boolean>) | null
+  >(null);
+  usePublishPanelInstanceAttributes({
+    modified,
+    retained,
+    suspendPendingSave: handle?.holdWrites,
+    resolveCloseProtection,
+  });
   const { target: tabTarget, retargetCurrentTab } = identity;
   useEffect(() => {
-    if (confirmedPanelId && tabTarget.kind === "file" && tabTarget.panelId !== confirmedPanelId) {
-      retargetCurrentTab({ ...tabTarget, panelId: confirmedPanelId });
-    }
+    const nextTarget = filePanelRetarget(confirmedPanelId, tabTarget);
+    if (nextTarget) retargetCurrentTab(nextTarget);
   }, [confirmedPanelId, tabTarget, retargetCurrentTab]);
   const panelLocation = useMemo(
     () => ({
@@ -133,16 +181,19 @@ export function FilePane({
     [location.lineEnd, location.lineStart, path],
   );
 
+  const loadingView = (
+    <View style={styles.container} testID="workspace-file-pane">
+      <FilePanelLoading />
+    </View>
+  );
   let body;
-  if (!connected && target) {
+  if (filePaneShowsHostUnavailable({ isHostUnavailable, target, status: snapshot.status })) {
     body = <Text style={styles.errorText}>{t("workspace.terminal.hostDisconnected")}</Text>;
-  } else if (!handle || snapshot.status === "loading") {
-    return (
-      <View style={styles.container} testID="workspace-file-pane">
-        <FilePanelLoading />
-      </View>
-    );
-  } else if (snapshot.status === "missing" || snapshot.status === "error") {
+  } else if (!filePaneHasHandle(handle)) {
+    return loadingView;
+  } else if (snapshot.status === "loading") {
+    return loadingView;
+  } else if (filePaneShowsProblem(snapshot)) {
     body = (
       <>
         <Text style={styles.errorText}>
@@ -153,7 +204,7 @@ export function FilePane({
         </Button>
       </>
     );
-  } else if (!panel && unresolved) {
+  } else if (filePaneAsksForPanel(panel, unresolved)) {
     return (
       <View style={styles.container} testID="workspace-file-pane">
         <FilePanelPicker choice={choice} />
@@ -179,7 +230,9 @@ export function FilePane({
           file={handle.file}
           params={panelLocation}
           revision={navigationRevision}
-          suspendPendingSave={handle.holdWrites}
+          onModifiedChange={setModified}
+          onRetainedChange={setRetained}
+          onCloseProtectionResolverChange={setCloseProtectionResolver}
         />
       </View>
     );
@@ -205,15 +258,19 @@ function MountedFilePanel({
   file,
   params,
   revision,
-  suspendPendingSave,
+  onModifiedChange,
+  onRetainedChange,
+  onCloseProtectionResolverChange,
 }: {
   panel: FilePanel;
   file: PluginFile;
   params: { path: string; lineStart?: number; lineEnd?: number };
   revision: number;
-  suspendPendingSave?: () => () => void;
+  onModifiedChange: (modified: boolean) => void;
+  onRetainedChange: (retained: boolean) => void;
+  onCloseProtectionResolverChange: (resolver: (() => boolean | Promise<boolean>) | null) => void;
 }) {
-  const { state, tabId, setCurrentTabState } = usePaneContext();
+  const { tabId, state, setCurrentTabState } = usePaneContext();
   const retainedVisible = useRetainedPanelActive();
   const sheetHost = useSheetPaneHostIfAny();
   const isTopSheet = useWorkspaceLayoutStore((store) => {
@@ -223,48 +280,33 @@ function MountedFilePanel({
     return containing === -1 || containing === sheets.length - 1;
   });
   const visible = retainedVisible && isTopSheet;
-  const [modified, updateModified] = useState(false);
-  const [retained, updateRetained] = useState(false);
-  const [resolveCloseProtection, setResolver] = useState<(() => boolean | Promise<boolean>) | null>(
-    null,
-  );
-  const publishAttributes = usePublishPanelInstanceAttributes({
-    modified,
-    retained,
-    suspendPendingSave,
-    resolveCloseProtection,
-  });
-  const setModified = useCallback(
-    (value: boolean) => {
-      publishAttributes({ modified: value });
-      updateModified(value);
-    },
-    [publishAttributes],
-  );
-  const setRetained = useCallback(
-    (value: boolean) => {
-      publishAttributes({ retained: value });
-      updateRetained(value);
-    },
-    [publishAttributes],
-  );
-  const setCloseProtectionResolver = useCallback(
-    (resolver: (() => boolean | Promise<boolean>) | null) => {
-      publishAttributes({ resolveCloseProtection: resolver });
-      setResolver(() => resolver);
-    },
-    [publishAttributes],
-  );
   const tab = useMemo<PluginTab>(
     () => ({
-      setModified,
-      setRetained,
-      setCloseProtectionResolver,
+      id: tabId,
       state,
       setState: setCurrentTabState,
+      setModified: onModifiedChange,
+      setRetained: onRetainedChange,
+      setCloseProtectionResolver: onCloseProtectionResolverChange,
       visible,
     }),
-    [state, setCurrentTabState, setModified, setRetained, setCloseProtectionResolver, visible],
+    [
+      tabId,
+      state,
+      setCurrentTabState,
+      onModifiedChange,
+      onRetainedChange,
+      onCloseProtectionResolverChange,
+      visible,
+    ],
+  );
+  useEffect(
+    () => () => {
+      onModifiedChange(false);
+      onRetainedChange(false);
+      onCloseProtectionResolverChange(null);
+    },
+    [onModifiedChange, onRetainedChange, onCloseProtectionResolverChange],
   );
   return <FilePanelView panel={panel} file={file} tab={tab} params={params} revision={revision} />;
 }

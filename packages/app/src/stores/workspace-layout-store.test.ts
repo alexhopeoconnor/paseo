@@ -836,6 +836,43 @@ describe("workspace-layout-store tree transforms", () => {
 });
 
 describe("workspace-layout-store actions", () => {
+  // The main canvas draws a group's panes evenly unless the group has explicit sizes.
+  it("gives a split pane the share asked for, out of the target's space only", () => {
+    const workspaceKey = createWorkspaceKey();
+    const store = workspaceLayoutStore.getState();
+    store.showExplorerSidebar(workspaceKey);
+    const explicitSizes = () =>
+      Object.values(workspaceLayoutStore.getState().splitSizesByWorkspace[workspaceKey] ?? {});
+
+    const right = store.splitPaneEmpty(workspaceKey, {
+      targetPaneId: "main",
+      position: "right",
+      newPaneShare: 0.4,
+    })!;
+
+    expect(explicitSizes()).toEqual([[expect.closeTo(0.6), expect.closeTo(0.4)]]);
+
+    store.splitPaneEmpty(workspaceKey, {
+      targetPaneId: right,
+      position: "right",
+      newPaneShare: 0.5,
+    });
+
+    expect(explicitSizes()).toEqual([
+      [expect.closeTo(0.6), expect.closeTo(0.2), expect.closeTo(0.2)],
+    ]);
+  });
+
+  it("leaves a split with no share to be drawn evenly", () => {
+    const workspaceKey = createWorkspaceKey();
+    const store = workspaceLayoutStore.getState();
+    store.showExplorerSidebar(workspaceKey);
+
+    store.splitPaneEmpty(workspaceKey, { targetPaneId: "main", position: "right" });
+
+    expect(workspaceLayoutStore.getState().splitSizesByWorkspace[workspaceKey]).toBeUndefined();
+  });
+
   it("creates duplicate Changes instances while reveal keeps the first instance", () => {
     const workspaceKey = createWorkspaceKey();
     const store = workspaceLayoutStore.getState();
@@ -5627,6 +5664,7 @@ describe("compact workspace sheet", () => {
       tabId,
     });
     let modifiedTabId: string | null = null;
+    let protectedTabId: string | null = null;
 
     function openModifiedFileSheet(store: ReturnType<typeof createCompactStore>): string {
       const tabId = store
@@ -5651,7 +5689,14 @@ describe("compact workspace sheet", () => {
 
     afterEach(() => {
       if (modifiedTabId) setPanelInstanceAttributes(sheetPanel(modifiedTabId), { modified: false });
+      if (protectedTabId) {
+        setPanelInstanceAttributes(sheetPanel(protectedTabId), {
+          modified: false,
+          resolveCloseProtection: null,
+        });
+      }
       modifiedTabId = null;
+      protectedTabId = null;
     });
 
     function sheetTabId(store: ReturnType<typeof createCompactStore>): string | null {
@@ -5732,6 +5777,35 @@ describe("compact workspace sheet", () => {
 
       store.getState().closeTab(workspaceKey, modifiedSheetTabId);
       expect(sheetTabId(store)).toBeNull();
+      expect(tabKinds(store)).toEqual(["terminal", "terminal"]);
+    });
+
+    it("keeps a sheet with a fresh close resolver when another tab is chosen", () => {
+      const store = createCompactStore();
+      const secondTabId = store.getState().openTab({
+        workspaceKey,
+        target: { kind: "terminal", terminalId: "term-2" },
+        intent: "reveal",
+      });
+      const firstTabId = store.getState().getWorkspaceTabs(workspaceKey)[0]?.tabId ?? "";
+      const protectedSheetTabId = store
+        .getState()
+        .openTab({ workspaceKey, target: fileTarget, intent: "reveal" });
+      if (!protectedSheetTabId) throw new Error("Expected a sheet tab");
+      protectedTabId = protectedSheetTabId;
+      // The remote editor has not reported a dirty dot yet, but its fresh resolver is registered.
+      setPanelInstanceAttributes(sheetPanel(protectedSheetTabId), {
+        modified: false,
+        resolveCloseProtection: () => false,
+      });
+
+      store.getState().focusTab(workspaceKey, firstTabId);
+      expect(sheetTabId(store)).toBe(protectedSheetTabId);
+      expect(focusedTabId(store)).toBe(firstTabId);
+
+      store.getState().selectTabInPane(workspaceKey, "main", secondTabId ?? "");
+      expect(sheetTabId(store)).toBe(protectedSheetTabId);
+      expect(focusedTabId(store)).toBe(secondTabId);
       expect(tabKinds(store)).toEqual(["terminal", "terminal"]);
     });
 

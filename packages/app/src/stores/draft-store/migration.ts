@@ -283,7 +283,11 @@ function migrateNewWorkspaceDraftKeys(
       input: {
         ...newestActiveDraft.input,
         attachments: newestActiveDraft.input.attachments.filter(
-          (attachment) => attachment.kind !== "github_pr",
+          (attachment) =>
+            attachment.kind !== "github_pr" &&
+            // A restored host-queue attachment is owned by a specific agent's
+            // host queue. It has no valid origin on the New Workspace surface.
+            attachment.kind !== "agent_attachment",
         ),
       },
     };

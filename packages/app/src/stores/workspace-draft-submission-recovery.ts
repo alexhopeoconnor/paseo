@@ -1,12 +1,14 @@
 import { z } from "zod";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { ComposerAttachment } from "@/attachments/types";
+import type { StagedProviderSwitch } from "@/composer/provider-switch";
 import { AttachmentMetadataSchema, UserComposerAttachmentSchema } from "@/stores/draft-store/state";
 import { ReviewAttachmentSchema, TextAttachmentSchema } from "@getpaseo/protocol/messages";
 import { isWeb } from "@/constants/platform";
 
 export const LEGACY_SUBMISSION_RECOVERY_SCHEMA_VERSION = 1;
-export const SUBMISSION_RECOVERY_SCHEMA_VERSION = 2;
+export const SUBMISSION_RECOVERY_V2_SCHEMA_VERSION = 2;
+export const SUBMISSION_RECOVERY_SCHEMA_VERSION = 3;
 const DATABASE_NAME = "paseo-composer-submission-recovery";
 const DATABASE_VERSION = 2;
 const STORE_NAME = "submissions";
@@ -29,6 +31,7 @@ export interface SubmissionRecoveryLease {
 export interface SubmissionRecoveryRecord {
   schemaVersion:
     | typeof LEGACY_SUBMISSION_RECOVERY_SCHEMA_VERSION
+    | typeof SUBMISSION_RECOVERY_V2_SCHEMA_VERSION
     | typeof SUBMISSION_RECOVERY_SCHEMA_VERSION;
   id: string;
   clientMessageId: string;
@@ -53,6 +56,12 @@ export interface SubmissionRecoveryRecord {
     cwd: string;
     text: string;
     attachments: ComposerAttachment[];
+    /**
+     * The exact provider choice this message was staged with. v3 records carry
+     * it immutably so an uncertain host-queue attempt can be restored or
+     * inspected without consulting the mutable in-memory staging store.
+     */
+    providerSwitch?: StagedProviderSwitch;
   };
   originalDraft: {
     ownerKey: string;
@@ -153,6 +162,13 @@ const LeaseSchema = z.strictObject({
   fence: z.string(),
   expiresAt: z.number().finite(),
 });
+const StagedProviderSwitchSchema = z.strictObject({
+  provider: z.string(),
+  model: z.string().nullable(),
+  thinkingOptionId: z.string().nullable(),
+  modeId: z.string().nullable(),
+  providerOptions: z.record(z.string(), z.unknown()),
+});
 
 const SubmissionRecoveryRecordFields = {
   id: z.string(),
@@ -192,13 +208,23 @@ const LegacySubmissionRecoveryRecordSchema = z.strictObject({
   schemaVersion: z.literal(LEGACY_SUBMISSION_RECOVERY_SCHEMA_VERSION),
   ...SubmissionRecoveryRecordFields,
 });
+const V2SubmissionRecoveryRecordSchema = z.strictObject({
+  schemaVersion: z.literal(SUBMISSION_RECOVERY_V2_SCHEMA_VERSION),
+  draftOccurrenceKey: z.string(),
+  ...SubmissionRecoveryRecordFields,
+});
 const CurrentSubmissionRecoveryRecordSchema = z.strictObject({
   schemaVersion: z.literal(SUBMISSION_RECOVERY_SCHEMA_VERSION),
   draftOccurrenceKey: z.string(),
   ...SubmissionRecoveryRecordFields,
+  submission: z.strictObject({
+    ...SubmissionRecoveryRecordFields.submission.shape,
+    providerSwitch: StagedProviderSwitchSchema.optional(),
+  }),
 });
 export const SubmissionRecoveryRecordSchema = z.union([
   LegacySubmissionRecoveryRecordSchema,
+  V2SubmissionRecoveryRecordSchema,
   CurrentSubmissionRecoveryRecordSchema,
 ]);
 
@@ -584,6 +610,7 @@ export function createSubmissionRecoveryRecord(input: {
   state?: Extract<SubmissionRecoveryState, "queued">;
   submission: SubmissionRecoveryRecord["submission"];
   originalDraft: SubmissionRecoveryRecord["originalDraft"];
+  providerSwitch?: StagedProviderSwitch | null;
   now?: number;
 }): SubmissionRecoveryRecord {
   const now = input.now ?? Date.now();
@@ -594,7 +621,10 @@ export function createSubmissionRecoveryRecord(input: {
     draftOccurrenceKey: input.draftOccurrenceKey ?? `legacy-recovery-occurrence:${input.id}`,
     revision: 1,
     state: input.state ?? "queued",
-    submission: input.submission,
+    submission: {
+      ...input.submission,
+      ...(input.providerSwitch ? { providerSwitch: input.providerSwitch } : {}),
+    },
     originalDraft: input.originalDraft,
     lease: null,
     dispatchLease: null,
@@ -792,6 +822,10 @@ interface AsyncKeyValueStorage {
 const NativeRecoveryDocumentSchema = z.union([
   z.strictObject({
     schemaVersion: z.literal(LEGACY_SUBMISSION_RECOVERY_SCHEMA_VERSION),
+    records: z.array(SubmissionRecoveryRecordSchema),
+  }),
+  z.strictObject({
+    schemaVersion: z.literal(SUBMISSION_RECOVERY_V2_SCHEMA_VERSION),
     records: z.array(SubmissionRecoveryRecordSchema),
   }),
   z.strictObject({

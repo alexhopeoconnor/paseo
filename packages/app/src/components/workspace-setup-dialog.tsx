@@ -473,6 +473,7 @@ export function WorkspaceSetupDialog() {
             attachments={chatDraft.attachments}
             onChangeAttachments={chatDraft.setAttachments}
             cwd={sourceDirectory}
+            getDraftRevision={chatDraft.getRevision}
             clearDraft={chatDraft.clear}
             submissionBinding={chatDraft.submissionBinding}
             submissionSnapshot={chatDraft.submissionSnapshot}

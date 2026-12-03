@@ -30,7 +30,6 @@ import {
 } from "@/composer/editing-session";
 import { SheetHostScope } from "@/components/ui/isolated-bottom-sheet-modal";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
-import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import {
   memo,
   useCallback,
@@ -76,7 +75,6 @@ import { ImportSessionSheet } from "@/components/import-session-sheet";
 import { useNavigateToImportedAgent } from "@/hooks/use-import-session";
 import { useToast } from "@/contexts/toast-context";
 import { useOpenOutsideWorkspaceFolder } from "@/workspace/open-in-file-manager/outside-folder";
-import { getOrCreateClientId } from "@/utils/client-id";
 import { selectIsAgentListOpen, usePanelStore } from "@/stores/panel-store";
 import { toggleDesktopSidebarsWithCheckoutIntent } from "@/utils/desktop-sidebar-toggle";
 import {
@@ -94,7 +92,6 @@ import { openWorkspacePullRequest } from "@/workspace-tabs/open-supporting-view"
 import { traceInstant } from "@/performance/native-trace";
 import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
 import {
-  canDismissPaneInLayout,
   collectAllTabs,
   DEFAULT_PANE_ID,
   findPaneById,
@@ -139,12 +136,9 @@ import {
 } from "@/stores/workspace-setup-store";
 import { useWorkspace } from "@/stores/session-store-hooks";
 import type { CheckoutStatusPayload } from "@/git/use-status-query";
-import { confirmDialog } from "@/utils/confirm-dialog";
-import { useArchiveAgent } from "@/hooks/use-archive-agent";
 import { useWorkspaceArchiveUndoRunning } from "@/workspace/archive-undo";
 import { useStableEvent } from "@/hooks/use-stable-event";
-import { removeResidentBrowserWebview } from "@/desktop/browser/resident-webviews";
-import { createWorkspaceBrowser, useBrowserStore } from "@/desktop/browser/store";
+import { createWorkspaceBrowser, getBrowserRecord } from "@/desktop/browser/store";
 import { getDesktopHost } from "@/desktop/host";
 import { buildProviderCommand } from "@/utils/provider-command-templates";
 import { generateDraftId } from "@/stores/draft-keys";
@@ -177,6 +171,10 @@ import {
   usePostRestoreWorkspaceRouteState,
 } from "@/screens/workspace/use-post-restore-handoff";
 import {
+  type PostRestoreRevealHolds,
+  PostRestoreRevealHoldsProvider,
+} from "@/screens/workspace/post-restore-reveal-holds";
+import {
   renderWorkspaceRouteGate,
   WorkspaceLoading,
 } from "@/screens/workspace/workspace-route-state-views";
@@ -208,19 +206,18 @@ import {
 } from "@/workspace-tabs/launcher";
 import type { TerminalTabDestination } from "@/screens/workspace/terminals/use-workspace-terminals";
 import {
-  buildBulkCloseConfirmationMessage,
-  type BulkCloseConfirmationLabels,
-  classifyBulkClosableTabs,
-  closeBulkWorkspaceTabs,
-} from "@/screens/workspace/workspace-bulk-close";
-import { resolveCloseAgentTabPolicy, type CloseAgentTabPolicy } from "@/subagents";
-import {
   createPendingFileOpenRequest,
   resolveFileOpenSourceForParentTab,
   resolveFileOpenSourceForPreferredTarget,
 } from "@/screens/workspace/workspace-file-open-command";
 import { useModifiedPanelTabIds } from "@/panels/panel-instance-attributes";
-import { requestPanelClose } from "@/panels/close-protection";
+import {
+  closeWorkspacePane,
+  closeWorkspaceTab,
+  closeWorkspaceTabs,
+  useClosingWorkspaceTabIds,
+  type BulkCloseScope,
+} from "@/workspace-tabs/close";
 import { findAdjacentPane } from "@/utils/split-navigation";
 import { supportsDesktopPaneSplits, useIsCompactFormFactor } from "@/constants/layout";
 import { getIsElectron, isNative, isWeb } from "@/constants/platform";
@@ -258,37 +255,6 @@ function fileOpenSourceForParentTab(
     parentTabId,
     tabs: useWorkspaceLayoutStore.getState().getWorkspaceTabs(workspaceKey),
   });
-}
-
-async function resolveAgentTabClosePolicy(input: {
-  isRunning: boolean;
-  policy: CloseAgentTabPolicy;
-  confirmRunningArchive: () => Promise<boolean>;
-  markLayoutOnlyClosed: () => Promise<CloseAgentTabPolicy>;
-  onLayoutOnlyFailure: (error: unknown) => void;
-}): Promise<CloseAgentTabPolicy | null> {
-  let policy = input.policy;
-  if (input.isRunning && policy.kind === "archive-on-close") {
-    if (!(await input.confirmRunningArchive())) return null;
-  }
-  if (policy.kind === "layout-only") {
-    try {
-      policy = await input.markLayoutOnlyClosed();
-    } catch (error) {
-      input.onLayoutOnlyFailure(error);
-      return null;
-    }
-  }
-  return policy;
-}
-
-function isCurrentAgentTab(workspaceKey: string | null, tabId: string, agentId: string): boolean {
-  if (!workspaceKey) return false;
-  const target = useWorkspaceLayoutStore
-    .getState()
-    .getWorkspaceTabs(workspaceKey)
-    .find((tab) => tab.tabId === tabId)?.target;
-  return target?.kind === "agent" && target.agentId === agentId;
 }
 
 function getWorkspaceSetupStatus(workspace: WorkspaceDescriptor | null | undefined) {
@@ -497,33 +463,6 @@ export const WorkspaceScreen = memo(function WorkspaceScreen({
   );
 });
 
-interface UseCloseTabsResult {
-  closingTabIds: Set<string>;
-  closeTab: (tabId: string, action: () => Promise<void>) => Promise<void>;
-}
-
-function useCloseTabs(): UseCloseTabsResult {
-  const pendingRef = useRef(new Set<string>());
-  const [closingTabIds, setClosingTabIds] = useState<Set<string>>(EMPTY_SET);
-
-  const closeTab = useCallback(async (tabId: string, action: () => Promise<void>) => {
-    const normalized = tabId.trim();
-    if (!normalized || pendingRef.current.has(normalized)) {
-      return;
-    }
-    pendingRef.current.add(normalized);
-    setClosingTabIds(new Set(pendingRef.current));
-    try {
-      await action();
-    } finally {
-      pendingRef.current.delete(normalized);
-      setClosingTabIds(new Set(pendingRef.current));
-    }
-  }, []);
-
-  return { closingTabIds, closeTab };
-}
-
 interface WorkspaceHeaderTitleBarProps {
   isLoading: boolean;
   title: string;
@@ -603,7 +542,6 @@ function parsePaneDirection(actionId: string): PaneDirection | null {
 interface RenderWorkspaceContentInput {
   isMissingWorkspaceDirectory: boolean;
   activeTabDescriptor: WorkspaceTabDescriptor | null;
-  hostName: string;
   hasHydratedWorkspaceLayoutStore: boolean;
   hasHydratedAgents: boolean;
   hasLoadedTerminals: boolean;
@@ -623,7 +561,6 @@ function renderWorkspaceContent(input: RenderWorkspaceContentInput): React.React
   const {
     isMissingWorkspaceDirectory,
     activeTabDescriptor,
-    hostName,
     hasHydratedWorkspaceLayoutStore,
     hasHydratedAgents,
     hasLoadedTerminals,
@@ -648,10 +585,10 @@ function renderWorkspaceContent(input: RenderWorkspaceContentInput): React.React
   // The saved tabs come from local storage. Without them, the tabs wait on the host's agents
   // and terminals.
   if (!activeTabDescriptor && !hasHydratedWorkspaceLayoutStore) {
-    return <WorkspaceLoading waitingFor="cache" hostName={hostName} />;
+    return <WorkspaceLoading waitingFor="cache" />;
   }
   if (!activeTabDescriptor && (!hasHydratedAgents || !hasLoadedTerminals)) {
-    return <WorkspaceLoading waitingFor="workspace" hostName={hostName} />;
+    return <WorkspaceLoading waitingFor="workspace" />;
   }
   if (!activeTabDescriptor) {
     return (
@@ -1318,14 +1255,11 @@ function WorkspaceScreenContent({
     createTerminal,
     handleScriptTerminalStarted,
     handleViewScriptTerminal,
-    invalidateTerminals,
-    killMutation: killTerminalMutation,
     knownTerminalIds,
     liveTerminalIds,
     pendingCreateInput: pendingTerminalCreateInput,
     query: terminalsQuery,
     queryKey: terminalsQueryKey,
-    removeTerminalFromCache,
     standaloneTerminalIds,
   } = useWorkspaceTerminals({
     client,
@@ -1350,7 +1284,6 @@ function WorkspaceScreenContent({
     scripts: workspaceScripts,
     onScriptTerminalStarted: handleScriptTerminalStarted,
   });
-  const { archiveAgent } = useArchiveAgent();
 
   const { checkoutQuery, isCheckoutStatusLoading } = useWorkspaceCheckoutStatus({
     client,
@@ -1473,18 +1406,14 @@ function WorkspaceScreenContent({
   const openInSidePane = useSettings((settings) => settings.openInSidePane);
   const pullRequestOpenLocation = useSettings((settings) => settings.pullRequestOpenLocation);
   const selectWorkspaceTabInPane = useWorkspaceLayoutStore((state) => state.selectTabInPane);
-  const closeWorkspaceTab = useWorkspaceLayoutStore((state) => state.closeTab);
   const sheets = useWorkspaceLayoutStore((state) =>
     persistenceKey ? (state.sheetsByWorkspace[persistenceKey] ?? NO_SHEETS) : NO_SHEETS,
   );
-  const unpinWorkspaceAgent = useWorkspaceLayoutStore((state) => state.unpinAgent);
-  const hideWorkspaceAgent = useWorkspaceLayoutStore((state) => state.hideAgent);
   const setWorkspaceTabState = useWorkspaceLayoutStore((state) => state.setTabState);
   const reconcileWorkspaceTabs = useWorkspaceLayoutStore((state) => state.reconcileTabs);
   const splitWorkspacePane = useWorkspaceLayoutStore((state) => state.splitPane);
   const splitWorkspacePaneEmpty = useWorkspaceLayoutStore((state) => state.splitPaneEmpty);
   const moveWorkspaceTabToPane = useWorkspaceLayoutStore((state) => state.moveTabToPane);
-  const closeWorkspacePane = useWorkspaceLayoutStore((state) => state.closePane);
   const handleToggleExplorerSidebar = useCallback(() => {
     toggleExplorerSidebar({
       isCompact: isMobile,
@@ -1503,46 +1432,7 @@ function WorkspaceScreenContent({
     persistenceKey ? (state.hiddenAgentIdsByWorkspace[persistenceKey] ?? EMPTY_SET) : EMPTY_SET,
   );
   const pendingByDraftId = useCreateFlowStore((state) => state.pendingByDraftId);
-  const { closingTabIds: providerClosingTabIds, closeTab } = useCloseTabs();
-  const [checkingCloseTabIds, setCheckingCloseTabIds] = useState<Set<string>>(EMPTY_SET);
-  const setCheckingPanelClose = useCallback((tabIds: string[], pending: boolean) => {
-    setCheckingCloseTabIds((current) => {
-      const next = new Set(current);
-      for (const tabId of tabIds) {
-        if (pending) next.add(tabId);
-        else next.delete(tabId);
-      }
-      return next;
-    });
-  }, []);
-  const closingTabIds = useMemo(
-    () => new Set([...providerClosingTabIds, ...checkingCloseTabIds]),
-    [providerClosingTabIds, checkingCloseTabIds],
-  );
-  const closeWorkspaceTabWithCleanup = useCallback(
-    function closeWorkspaceTabWithCleanup(input: {
-      tabId: string;
-      target?: WorkspaceTabTarget | null;
-    }) {
-      const normalizedTabId = trimNonEmpty(input.tabId);
-      if (!normalizedTabId || !persistenceKey) {
-        return;
-      }
-
-      if (input.target?.kind === "agent") {
-        unpinWorkspaceAgent(persistenceKey, input.target.agentId);
-        hideWorkspaceAgent(persistenceKey, input.target.agentId);
-      }
-      if (input.target?.kind === "browser") {
-        const { browserId } = input.target;
-        useBrowserStore.getState().removeBrowser(browserId);
-        removeResidentBrowserWebview(browserId);
-        void getDesktopHost()?.browser?.unregisterWorkspaceBrowser?.(browserId);
-      }
-      closeWorkspaceTab(persistenceKey, normalizedTabId);
-    },
-    [closeWorkspaceTab, hideWorkspaceAgent, persistenceKey, unpinWorkspaceAgent],
-  );
+  const closingTabIds = useClosingWorkspaceTabIds(persistenceKey);
 
   const focusedPaneTabState = useMemo(
     () =>
@@ -1610,6 +1500,7 @@ function WorkspaceScreenContent({
 
   const {
     displayedRouteState: displayedWorkspaceRouteState,
+    revealHolds,
     isHoldingHandoff,
     isPaneRouteFocused,
     effectivePaneFocusSuspended,
@@ -1900,47 +1791,6 @@ function WorkspaceScreenContent({
       terminalsQueryKey,
     });
 
-  const allTabDescriptorsById = useMemo(() => {
-    const map = new Map<string, WorkspaceTabDescriptor>();
-    for (const tab of uiTabs) {
-      map.set(tab.tabId, {
-        key: tab.tabId,
-        tabId: tab.tabId,
-        kind: tab.target.kind,
-        target: tab.target,
-      });
-    }
-    return map;
-  }, [uiTabs]);
-  const bulkCloseConfirmationLabels = useMemo<BulkCloseConfirmationLabels>(
-    () => ({
-      newTab: t("workspace.tabs.actions.newTab"),
-      all: ({ agents, terminals: terminalCount, tabs: tabCount }) =>
-        t("workspace.tabs.confirmations.bulk.all", {
-          agents,
-          terminals: terminalCount,
-          tabs: tabCount,
-        }),
-      agentsAndTerminals: ({ agents, terminals: terminalCount }) =>
-        t("workspace.tabs.confirmations.bulk.agentsAndTerminals", {
-          agents,
-          terminals: terminalCount,
-        }),
-      terminalsAndTabs: ({ terminals: terminalCount, tabs: tabCount }) =>
-        t("workspace.tabs.confirmations.bulk.terminalsAndTabs", {
-          terminals: terminalCount,
-          tabs: tabCount,
-        }),
-      agentsAndTabs: ({ agents, tabs: tabCount }) =>
-        t("workspace.tabs.confirmations.bulk.agentsAndTabs", { agents, tabs: tabCount }),
-      terminals: ({ terminals: terminalCount }) =>
-        t("workspace.tabs.confirmations.bulk.terminals", { terminals: terminalCount }),
-      tabs: ({ tabs: tabCount }) => t("workspace.tabs.confirmations.bulk.tabs", { tabs: tabCount }),
-      agents: ({ agents }) => t("workspace.tabs.confirmations.bulk.agents", { agents }),
-    }),
-    [t],
-  );
-
   const activeTabKey = useMemo(() => activeTabId ?? "", [activeTabId]);
   const handleCreateDraftTab = useCallback(
     (input?: { paneId?: string }) => {
@@ -2024,11 +1874,18 @@ function WorkspaceScreenContent({
   );
 
   const handleOpenUrlInBrowserTab = useCallback(
-    (url: string) => {
+    (url: string, request?: { sourceBrowserId?: string }) => {
       if (!persistenceKey || !getIsElectron()) {
         return;
       }
-      const { browserId } = createWorkspaceBrowser({ initialUrl: url });
+      const sourceRecord = request?.sourceBrowserId
+        ? getBrowserRecord(request.sourceBrowserId)
+        : null;
+      const { browserId } = createWorkspaceBrowser({
+        initialUrl: url,
+        profileSlug: sourceRecord?.profileSlug,
+        ...(sourceRecord?.routingMode ? { routingMode: sourceRecord.routingMode } : {}),
+      });
       openWorkspaceTabFocused(
         persistenceKey,
         { kind: "browser", browserId },
@@ -2063,183 +1920,19 @@ function WorkspaceScreenContent({
     [persistenceKey, splitWorkspacePaneEmpty],
   );
 
-  const killTerminalAsync = killTerminalMutation.mutateAsync;
-
-  const handleCloseTerminalTab = useCallback(
-    async (input: { tabId: string; terminalId: string }) => {
-      const { tabId, terminalId } = input;
-      await closeTab(tabId, async () => {
-        const confirmed = await confirmDialog({
-          title: t("workspace.tabs.confirmations.closeTerminalTitle"),
-          message: t("workspace.tabs.confirmations.closeTerminalMessage"),
-          confirmLabel: t("workspace.tabs.confirmations.close"),
-          cancelLabel: t("workspace.tabs.confirmations.cancel"),
-          destructive: true,
-        });
-        if (!confirmed) {
-          return;
-        }
-
-        removeTerminalFromCache(terminalId);
-        setHoveredCloseTabKey((current) => (current === tabId ? null : current));
-        if (persistenceKey) {
-          closeWorkspaceTabWithCleanup({
-            tabId,
-            target: { kind: "terminal", terminalId },
-          });
-        }
-
-        void killTerminalAsync(terminalId).catch(invalidateTerminals);
-      });
-    },
-    [
-      closeTab,
-      closeWorkspaceTabWithCleanup,
-      invalidateTerminals,
-      killTerminalAsync,
-      persistenceKey,
-      removeTerminalFromCache,
-      t,
-    ],
-  );
-
-  const handleCloseAgentTab = useCallback(
-    async (input: { tabId: string; agentId: string }) => {
-      const { tabId, agentId } = input;
-      await closeTab(tabId, async () => {
-        if (!normalizedServerId) {
-          return;
-        }
-
-        const agent =
-          useSessionStore.getState().sessions[normalizedServerId]?.agents?.get(agentId) ?? null;
-        const closePolicy = await resolveAgentTabClosePolicy({
-          isRunning: agent?.status === "running",
-          policy: resolveCloseAgentTabPolicy(agent),
-          confirmRunningArchive: () =>
-            confirmDialog({
-              title: t("workspace.tabs.confirmations.archiveRunningAgentTitle"),
-              message: t("workspace.tabs.confirmations.archiveRunningAgentMessage"),
-              confirmLabel: t("workspace.tabs.confirmations.archive"),
-              cancelLabel: t("workspace.tabs.confirmations.cancel"),
-              destructive: true,
-            }),
-          markLayoutOnlyClosed: async () => {
-            const sessionClient = useSessionStore.getState().sessions[normalizedServerId]?.client;
-            if (!sessionClient) {
-              throw new Error(t("common.errors.daemonClientUnavailable"));
-            }
-            const clientId = await getOrCreateClientId();
-            await sessionClient.updateAgent(agentId, {
-              labels: { [getOpenAgentTabLabel(clientId)]: "false" },
-            });
-            const latestAgent =
-              useSessionStore.getState().sessions[normalizedServerId]?.agents?.get(agentId) ?? null;
-            return resolveCloseAgentTabPolicy(latestAgent);
-          },
-          onLayoutOnlyFailure: (error) => {
-            console.error("[WorkspaceScreen] Failed to close subagent tab", { error, agentId });
-            toast.error(t("workspace.tabs.toasts.failedToCloseAgent"));
-          },
-        });
-        if (!closePolicy) {
-          return;
-        }
-
-        if (closePolicy.kind !== "layout-only") {
-          // Keep the tab visible until the native archive settles. A timeout is an uncertain
-          // outcome, not a reason to hide the only retry affordance.
-          try {
-            await archiveAgent({ serverId: normalizedServerId, agentId });
-          } catch {
-            toast.error(t("workspace.tabs.toasts.failedToCloseAgent"));
-            return;
-          }
-        }
-
-        if (!isCurrentAgentTab(persistenceKey, tabId, agentId)) {
-          return;
-        }
-
-        setHoveredCloseTabKey((current) => (current === tabId ? null : current));
-        if (persistenceKey) {
-          closeWorkspaceTabWithCleanup({
-            tabId,
-            target: { kind: "agent", agentId },
-          });
-        }
-      });
-    },
-    [
-      archiveAgent,
-      closeTab,
-      closeWorkspaceTabWithCleanup,
-      normalizedServerId,
-      persistenceKey,
-      t,
-      toast,
-    ],
-  );
-
-  const handleClosePassiveTab = useCallback(
-    function handleClosePassiveTab(input: { tabId: string; target?: WorkspaceTabTarget | null }) {
-      setHoveredCloseTabKey((current) => (current === input.tabId ? null : current));
-      if (persistenceKey) {
-        closeWorkspaceTabWithCleanup({ tabId: input.tabId, target: input.target });
-      }
-    },
-    [closeWorkspaceTabWithCleanup, persistenceKey],
-  );
+  const clearCloseHover = useCallback((closedTabIds: readonly string[]) => {
+    setHoveredCloseTabKey((current) =>
+      current && closedTabIds.includes(current) ? null : current,
+    );
+  }, []);
 
   const handleCloseTabById = useCallback(
     async (tabId: string) => {
-      const identity = { serverId: normalizedServerId, workspaceId: normalizedWorkspaceId, tabId };
-      await requestPanelClose({
-        identities: [identity],
-        cancelled: false,
-        onPendingChange: (pending) => setCheckingPanelClose([tabId], pending),
-        confirm: (protectedCount) =>
-          protectedCount === 0
-            ? Promise.resolve(true)
-            : confirmDialog({
-                title: t("workspace.tabs.confirmations.unsavedTitle"),
-                message: t("workspace.tabs.confirmations.unsavedMessage"),
-                confirmLabel: t("workspace.tabs.confirmations.closeWithoutSaving"),
-                cancelLabel: t("workspace.tabs.confirmations.cancel"),
-                destructive: true,
-              }),
-        apply: async () => {
-          if (persistenceKey && sheets.some((sheet) => sheet.tab.tabId === tabId)) {
-            closeWorkspaceTab(persistenceKey, tabId);
-            return true;
-          }
-          const tab = allTabDescriptorsById.get(tabId);
-          if (!tab) return false;
-          if (tab.target.kind === "terminal") {
-            await handleCloseTerminalTab({ tabId, terminalId: tab.target.terminalId });
-          } else if (tab.target.kind === "agent") {
-            await handleCloseAgentTab({ tabId, agentId: tab.target.agentId });
-          } else {
-            handleClosePassiveTab({ tabId, target: tab.target });
-          }
-          return true;
-        },
-        didClose: (closed) => closed,
-      });
+      if (persistenceKey && (await closeWorkspaceTab(persistenceKey, tabId))) {
+        clearCloseHover([tabId]);
+      }
     },
-    [
-      allTabDescriptorsById,
-      closeWorkspaceTab,
-      handleCloseAgentTab,
-      handleClosePassiveTab,
-      handleCloseTerminalTab,
-      normalizedServerId,
-      normalizedWorkspaceId,
-      persistenceKey,
-      setCheckingPanelClose,
-      sheets,
-      t,
-    ],
+    [clearCloseHover, persistenceKey],
   );
 
   const handleCopyAgentId = useCallback(
@@ -2315,11 +2008,10 @@ function WorkspaceScreenContent({
 
       toast.show(t("workspace.tabs.toasts.reloadingAgent"), { durationMs: null });
       try {
-        await client.refreshAgent(agentId);
-        // Send the existing cursor so the server detects the new epoch and
-        // returns reset:true. Without a cursor, the server returns reset:false
-        // and the client takes the incremental path, where new-epoch rows are
-        // dropped against the stale cursor.
+        const refreshed = await client.refreshAgent(agentId);
+        // Send the existing cursor: Reload agent keeps the history, so the server
+        // returns only the rows it added. When the history was imported again
+        // under a new epoch, the cursor reads as stale and the server resets.
         const sessionState = useSessionStore.getState().sessions[normalizedServerId];
         const currentCursor = sessionState?.agentTimelineCursor.get(agentId);
         await getHostRuntimeStore().fetchAgentTimeline(normalizedServerId, agentId, {
@@ -2328,7 +2020,13 @@ function WorkspaceScreenContent({
             ? { cursor: { epoch: currentCursor.epoch, seq: currentCursor.endSeq } }
             : {}),
         });
-        toast.show(t("workspace.tabs.toasts.reloadedAgent"), { variant: "success" });
+        if (refreshed.historyDiverged) {
+          toast.show(t("workspace.tabs.toasts.reloadedAgentHistoryDiverged"), {
+            variant: "warning",
+          });
+        } else {
+          toast.show(t("workspace.tabs.toasts.reloadedAgent"), { variant: "success" });
+        }
       } catch (error) {
         toast.error(
           error instanceof Error ? error.message : t("workspace.tabs.toasts.failedToReloadAgent"),
@@ -2381,128 +2079,16 @@ function WorkspaceScreenContent({
   }, [normalizedWorkspaceId, openWorkspaceTabFocused, persistenceKey]);
 
   const handleBulkCloseTabs = useCallback(
-    async (input: {
-      tabsToClose: WorkspaceTabDescriptor[];
-      title: string;
-      logLabel: string;
-    }): Promise<boolean> => {
-      const { tabsToClose, title, logLabel } = input;
-      if (tabsToClose.length === 0) {
-        return true;
+    async (tabsToClose: WorkspaceTabDescriptor[], scope: BulkCloseScope) => {
+      if (!persistenceKey) {
+        return;
       }
-
-      const groups = classifyBulkClosableTabs(tabsToClose, (agentId) => {
-        const agent = useSessionStore.getState().sessions[normalizedServerId]?.agents?.get(agentId);
-        return resolveCloseAgentTabPolicy(agent).kind === "layout-only" ? "layout-only" : "archive";
-      });
-      const identities = tabsToClose.map((tab) => ({
-        serverId: normalizedServerId,
-        workspaceId: normalizedWorkspaceId,
-        tabId: tab.tabId,
-      }));
-      return requestPanelClose({
-        identities,
-        cancelled: false,
-        onPendingChange: (pending) =>
-          setCheckingPanelClose(
-            tabsToClose.map((tab) => tab.tabId),
-            pending,
-          ),
-        confirm: (modifiedCount) => {
-          const bulkMessage = buildBulkCloseConfirmationMessage(
-            groups,
-            bulkCloseConfirmationLabels,
-          );
-          return confirmDialog({
-            title,
-            message:
-              modifiedCount > 0
-                ? `${bulkMessage}\n\n${t("workspace.tabs.confirmations.bulkUnsaved", { count: modifiedCount })}`
-                : bulkMessage,
-            confirmLabel: t("workspace.tabs.confirmations.close"),
-            cancelLabel: t("workspace.tabs.confirmations.cancel"),
-            destructive: true,
-          });
-        },
-        apply: async (isCurrent, markClosed) => {
-          let allClosed = true;
-          const result = await closeBulkWorkspaceTabs({
-            client,
-            groups,
-            closeTab,
-            closeLayoutOnlyAgent: async (agentId) => {
-              if (!client) {
-                throw new Error(t("common.errors.daemonClientUnavailable"));
-              }
-              const clientId = await getOrCreateClientId();
-              await client.updateAgent(agentId, {
-                labels: { [getOpenAgentTabLabel(clientId)]: "false" },
-              });
-              const latestAgent =
-                useSessionStore.getState().sessions[normalizedServerId]?.agents?.get(agentId) ??
-                null;
-              if (resolveCloseAgentTabPolicy(latestAgent).kind === "archive-on-close") {
-                await archiveAgent({ serverId: normalizedServerId, agentId });
-              }
-            },
-            closeWorkspaceTabWithCleanup: (cleanupInput) => {
-              const identity = {
-                serverId: normalizedServerId,
-                workspaceId: normalizedWorkspaceId,
-                tabId: cleanupInput.tabId,
-              };
-              if (!persistenceKey || !isCurrent(identity)) {
-                allClosed = false;
-                return;
-              }
-              closeWorkspaceTabWithCleanup(cleanupInput);
-              markClosed(identity);
-            },
-            logLabel,
-            warn: (message, payload) => {
-              console.warn(message, payload);
-            },
-          });
-
-          if (
-            result.error !== null ||
-            result.failedAgentIds.length > 0 ||
-            result.failedTerminalIds.length > 0 ||
-            result.failedLayoutOnlyAgentIds.length > 0
-          ) {
-            allClosed = false;
-            let failureMessage = t("common.errors.error");
-            if (result.error instanceof Error && result.error.message) {
-              failureMessage = result.error.message;
-            } else if (
-              result.failedAgentIds.length > 0 ||
-              result.failedLayoutOnlyAgentIds.length > 0
-            ) {
-              failureMessage = t("workspace.tabs.toasts.failedToCloseAgent");
-            }
-            toast.error(failureMessage);
-          }
-
-          const closedKeys = new Set(tabsToClose.map((tab) => tab.key));
-          setHoveredCloseTabKey((current) => (current && closedKeys.has(current) ? null : current));
-          return allClosed;
-        },
-        didClose: (closed) => closed,
-      });
+      const tabIds = tabsToClose.map((tab) => tab.tabId);
+      if (await closeWorkspaceTabs(persistenceKey, tabIds, scope)) {
+        clearCloseHover(tabIds);
+      }
     },
-    [
-      archiveAgent,
-      bulkCloseConfirmationLabels,
-      client,
-      closeTab,
-      closeWorkspaceTabWithCleanup,
-      normalizedServerId,
-      normalizedWorkspaceId,
-      persistenceKey,
-      setCheckingPanelClose,
-      t,
-      toast,
-    ],
+    [clearCloseHover, persistenceKey],
   );
 
   const handleCloseTabsToLeftInPane = useCallback(
@@ -2511,13 +2097,9 @@ function WorkspaceScreenContent({
       if (index < 0) {
         return;
       }
-      await handleBulkCloseTabs({
-        tabsToClose: paneTabs.slice(0, index),
-        title: t("workspace.tabs.confirmations.closeTabsLeftTitle"),
-        logLabel: "to the left",
-      });
+      await handleBulkCloseTabs(paneTabs.slice(0, index), "left");
     },
-    [handleBulkCloseTabs, t],
+    [handleBulkCloseTabs],
   );
 
   const handleCloseTabsToLeft = useCallback(
@@ -2533,13 +2115,9 @@ function WorkspaceScreenContent({
       if (index < 0) {
         return;
       }
-      await handleBulkCloseTabs({
-        tabsToClose: paneTabs.slice(index + 1),
-        title: t("workspace.tabs.confirmations.closeTabsRightTitle"),
-        logLabel: "to the right",
-      });
+      await handleBulkCloseTabs(paneTabs.slice(index + 1), "right");
     },
-    [handleBulkCloseTabs, t],
+    [handleBulkCloseTabs],
   );
 
   const handleCloseTabsToRight = useCallback(
@@ -2551,14 +2129,12 @@ function WorkspaceScreenContent({
 
   const handleCloseOtherTabsInPane = useCallback(
     async (tabId: string, paneTabs: WorkspaceTabDescriptor[]) => {
-      const tabsToClose = paneTabs.filter((tab) => tab.tabId !== tabId);
-      await handleBulkCloseTabs({
-        tabsToClose,
-        title: t("workspace.tabs.confirmations.closeOtherTabsTitle"),
-        logLabel: "from close other tabs",
-      });
+      await handleBulkCloseTabs(
+        paneTabs.filter((tab) => tab.tabId !== tabId),
+        "others",
+      );
     },
-    [handleBulkCloseTabs, t],
+    [handleBulkCloseTabs],
   );
 
   const handleCloseOtherTabs = useCallback(
@@ -2570,39 +2146,17 @@ function WorkspaceScreenContent({
 
   const handleClosePane = useCallback(
     async (paneId: string) => {
-      if (!persistenceKey || !workspaceLayout) {
+      if (!persistenceKey) {
         return;
       }
-      const pane = findPaneById(workspaceLayout.root, paneId);
-      // Ask before tearing anything down. The layout refuses to dismiss the final
-      // visible pane, and discovering that after closing its tabs would cost the
-      // user the tabs and leave the pane standing.
-      if (!pane || !canDismissPaneInLayout(workspaceLayout, paneId, explorerSidebarPaneId)) {
-        return;
+      const closingIds = workspaceLayout
+        ? (findPaneById(workspaceLayout.root, paneId)?.tabIds ?? [])
+        : [];
+      if (await closeWorkspacePane(persistenceKey, paneId)) {
+        clearCloseHover(closingIds);
       }
-      const tabsToClose = pane.tabIds.flatMap((tabId) => {
-        const tab = allTabDescriptorsById.get(tabId);
-        return tab ? [tab] : [];
-      });
-      const closed = await handleBulkCloseTabs({
-        tabsToClose,
-        title: t("workspace.tabs.confirmations.closePaneTitle"),
-        logLabel: "from pane close",
-      });
-      if (!closed) {
-        return;
-      }
-      closeWorkspacePane(persistenceKey, paneId);
     },
-    [
-      allTabDescriptorsById,
-      closeWorkspacePane,
-      handleBulkCloseTabs,
-      persistenceKey,
-      t,
-      workspaceLayout,
-      explorerSidebarPaneId,
-    ],
+    [clearCloseHover, persistenceKey, workspaceLayout],
   );
 
   const handleWorkspacePanelOpenAction = useCallback(
@@ -3328,7 +2882,6 @@ function WorkspaceScreenContent({
   const content = renderWorkspaceContent({
     isMissingWorkspaceDirectory,
     activeTabDescriptor,
-    hostName,
     hasHydratedWorkspaceLayoutStore,
     hasHydratedAgents,
     hasLoadedTerminals: terminalsQuery.isSuccess,
@@ -3469,7 +3022,11 @@ function WorkspaceScreenContent({
         ) : null}
         {workspaceDirectory ? (
           <>
-            <WorkspaceActions serverId={normalizedServerId} cwd={workspaceDirectory} />
+            <WorkspaceActions
+              serverId={normalizedServerId}
+              workspaceId={normalizedWorkspaceId}
+              cwd={workspaceDirectory}
+            />
             {workspaceActionsInBar ? null : explorerControls.headerAction}
           </>
         ) : null}
@@ -4050,6 +3607,7 @@ function WorkspaceScreenContent({
   return (
     <PostRestoreOverlayShell
       isHoldingHandoff={isHoldingHandoff}
+      revealHolds={revealHolds}
       overlay={gatedWorkspaceScreen}
       workspaceKey={persistenceKey}
       sheetPaneHost={sheetPaneHost}
@@ -4074,6 +3632,7 @@ function WorkspaceScreenContent({
 /** Keeps mounted workspace chrome hidden beneath the restoring gate during layout settle. */
 function PostRestoreOverlayShell({
   isHoldingHandoff,
+  revealHolds,
   overlay,
   workspaceKey,
   sheetPaneHost,
@@ -4081,6 +3640,7 @@ function PostRestoreOverlayShell({
   children,
 }: {
   isHoldingHandoff: boolean;
+  revealHolds: PostRestoreRevealHolds;
   overlay: ReactNode;
   workspaceKey: string | null;
   sheetPaneHost: Parameters<typeof WorkspaceContentProviders>[0]["sheetPaneHost"];
@@ -4099,14 +3659,16 @@ function PostRestoreOverlayShell({
           accessibilityElementsHidden={isHoldingHandoff}
           importantForAccessibility={isHoldingHandoff ? "no-hide-descendants" : "auto"}
         >
-          <WorkspaceContentProviders
-            key={workspaceKey}
-            workspaceKey={workspaceKey}
-            sheetPaneHost={sheetPaneHost}
-            openFile={openFile}
-          >
-            {children}
-          </WorkspaceContentProviders>
+          <PostRestoreRevealHoldsProvider holds={isHoldingHandoff ? revealHolds : null}>
+            <WorkspaceContentProviders
+              key={workspaceKey}
+              workspaceKey={workspaceKey}
+              sheetPaneHost={sheetPaneHost}
+              openFile={openFile}
+            >
+              {children}
+            </WorkspaceContentProviders>
+          </PostRestoreRevealHoldsProvider>
         </View>
       ) : null}
       {overlay ? <View style={styles.postRestoreOverlay}>{overlay}</View> : null}

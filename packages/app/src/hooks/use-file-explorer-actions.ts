@@ -1,63 +1,31 @@
 import { useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useSessionStore, type AgentFileExplorerState } from "@/stores/session-store";
-import { usePanelStore } from "@/stores/panel-store";
 import { revealExplorerDirectory } from "@/file-explorer/tree";
-import { requestExplorerReveal } from "@/file-explorer/reveal";
-import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import { clearFileFilter } from "@/file-explorer/filter";
-import { isHiddenExplorerPath } from "@/file-explorer/visibility";
 import {
-  loadExplorerDirectory,
   type DirectoryListingResult,
   invalidateExplorerDirectoryListings,
 } from "@/file-explorer/directory-listings";
+import {
+  buildWorkspaceExplorerStateKey,
+  expandWorkspaceExplorerPaths,
+  listWorkspaceExplorerDirectory,
+  normalizeWorkspaceValue,
+  revealWorkspaceExplorerEntry,
+  showWorkspaceExplorerHiddenFiles,
+  updateWorkspaceExplorerState,
+  type FileExplorerWorkspaceScope,
+  type WorkspaceFileTree,
+} from "@/file-explorer/workspace-tree";
 import { parentExplorerPath } from "@/utils/explorer-paths";
 
-function createExplorerState(): AgentFileExplorerState {
-  return {
-    listingGeneration: 0,
-    directories: new Map(),
-    isLoading: false,
-    lastError: null,
-    pendingRequest: null,
-    currentPath: ".",
-    history: ["."],
-    lastVisitedPath: ".",
-    selectedEntryPath: null,
-  };
-}
-
-export interface FileExplorerWorkspaceScope {
-  workspaceId?: string | null;
-  workspaceRoot?: string | null;
-}
-
-function normalizeWorkspaceValue(value: string | null | undefined): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-export function buildWorkspaceExplorerStateKey(scope: FileExplorerWorkspaceScope): string | null {
-  const normalizedWorkspaceId = normalizeWorkspaceValue(scope.workspaceId);
-  if (normalizedWorkspaceId) {
-    return `workspace:${normalizedWorkspaceId}`;
-  }
-  const normalizedWorkspaceRoot = normalizeWorkspaceValue(scope.workspaceRoot);
-  if (!normalizedWorkspaceRoot) {
-    return null;
-  }
-  return `root:${normalizedWorkspaceRoot}`;
-}
+export { buildWorkspaceExplorerStateKey, type FileExplorerWorkspaceScope };
 
 export function useFileExplorerActions(params: { serverId: string } & FileExplorerWorkspaceScope) {
   const { t } = useTranslation();
   const { serverId, workspaceId, workspaceRoot } = params;
   const client = useSessionStore((state) => state.sessions[serverId]?.client ?? null);
-  const setFileExplorer = useSessionStore((state) => state.setFileExplorer);
   const normalizedWorkspaceRoot = useMemo(
     () => normalizeWorkspaceValue(workspaceRoot),
     [workspaceRoot],
@@ -70,75 +38,28 @@ export function useFileExplorerActions(params: { serverId: string } & FileExplor
       }),
     [workspaceId, normalizedWorkspaceRoot],
   );
-  const revealWorkspaceKey = useMemo(
+  const tree = useMemo<WorkspaceFileTree | null>(
     () =>
-      buildWorkspaceTabPersistenceKey({
-        serverId,
-        workspaceId: workspaceId ?? "",
-      }) ?? workspaceStateKey,
-    [serverId, workspaceId, workspaceStateKey],
+      workspaceStateKey
+        ? { serverId, stateKey: workspaceStateKey, workspaceRoot: normalizedWorkspaceRoot }
+        : null,
+    [normalizedWorkspaceRoot, serverId, workspaceStateKey],
   );
 
   const updateExplorerState = useCallback(
     (
       updater: (prev: AgentFileExplorerState) => AgentFileExplorerState,
-    ): AgentFileExplorerState | null => {
-      if (!workspaceStateKey) {
-        return null;
-      }
-      let updated: AgentFileExplorerState | null = null;
-      setFileExplorer(serverId, (prev) => {
-        const next = new Map(prev);
-        const current = next.get(workspaceStateKey) ?? createExplorerState();
-        updated = updater(current);
-        next.set(workspaceStateKey, updated);
-        return next;
-      });
-      return updated;
-    },
-    [serverId, setFileExplorer, workspaceStateKey],
+    ): AgentFileExplorerState | null => (tree ? updateWorkspaceExplorerState(tree, updater) : null),
+    [tree],
   );
 
   const requestDirectoryListing = useCallback(
     async (
       path: string,
       options?: { recordHistory?: boolean; setCurrentPath?: boolean },
-    ): Promise<DirectoryListingResult> => {
-      if (!workspaceStateKey) {
-        return null;
-      }
-      const normalizedPath = path && path.length > 0 ? path : ".";
-      return loadExplorerDirectory({
-        path: normalizedPath,
-        options,
-        updateState: updateExplorerState,
-        fallbackError: t("workspace.fileExplorer.errors.failedToListDirectory"),
-        listDirectory: async () => {
-          if (!normalizedWorkspaceRoot)
-            throw new Error(t("workspace.fileExplorer.states.unavailable"));
-          if (!client) throw new Error(t("workspace.terminal.hostDisconnected"));
-          return client.listDirectory(normalizedWorkspaceRoot, normalizedPath);
-        },
-      });
-    },
-    [client, normalizedWorkspaceRoot, t, updateExplorerState, workspaceStateKey],
-  );
-
-  const showHiddenFiles = useCallback(() => {
-    const panel = usePanelStore.getState();
-    if (!panel.explorerShowHiddenFiles) panel.toggleExplorerShowHiddenFiles();
-  }, []);
-
-  const expandPaths = useCallback(
-    (paths: string[]) => {
-      if (!workspaceStateKey) return;
-      usePanelStore
-        .getState()
-        .setExpandedPathsForWorkspace(workspaceStateKey, (current) =>
-          Array.from(new Set([...current, ...paths])),
-        );
-    },
-    [workspaceStateKey],
+    ): Promise<DirectoryListingResult> =>
+      tree ? listWorkspaceExplorerDirectory(tree, path, options) : null,
+    [tree],
   );
 
   const selectExplorerEntry = useCallback(
@@ -151,50 +72,34 @@ export function useFileExplorerActions(params: { serverId: string } & FileExplor
     [updateExplorerState],
   );
 
-  /** Asks the one tree reveal owner to show an entry and confirms the row became visible. */
-  const showEntry = useCallback(
-    (entryPath: string, options?: { expandDirectory?: boolean }): Promise<boolean> => {
-      if (!workspaceStateKey || !revealWorkspaceKey) return Promise.resolve(false);
-      if (isHiddenExplorerPath(entryPath)) showHiddenFiles();
-      // One reveal owner serves both this menu path and the plugin API. The tree claims it,
-      // clears a filter that hides the row, scrolls it into view and acknowledges only then.
-      return requestExplorerReveal({
-        workspaceKey: revealWorkspaceKey,
-        path: entryPath,
-        intent: "explicit",
-        ...(options?.expandDirectory ? { expandTargetDirectory: true } : {}),
-      }).result.then((status) => status === "revealed");
-    },
-    [revealWorkspaceKey, showHiddenFiles, workspaceStateKey],
-  );
-
   /** Expands to a directory and into it. `select` also selects it and scrolls the tree to it. */
   const revealDirectory = useCallback(
     async (directoryPath: string, { select = false }: { select?: boolean } = {}) => {
-      if (!workspaceStateKey) return;
-      clearFileFilter(workspaceStateKey);
+      if (!tree) return;
+      clearFileFilter(tree.stateKey);
       if (select) {
         // The shared reveal walk loads and expands the directory once, then confirms the row.
-        await showEntry(directoryPath, { expandDirectory: true });
+        await revealWorkspaceExplorerEntry(tree, directoryPath, {
+          expandDirectory: true,
+          requireVisibleAck: true,
+        });
         return;
       }
       await revealExplorerDirectory({
         directoryPath,
         requestDirectoryListing,
-        showHiddenFiles,
-        expandPaths,
+        showHiddenFiles: showWorkspaceExplorerHiddenFiles,
+        expandPaths: (paths) => expandWorkspaceExplorerPaths(tree.stateKey, paths),
       });
     },
-    [expandPaths, requestDirectoryListing, showEntry, showHiddenFiles, workspaceStateKey],
+    [requestDirectoryListing, tree],
   );
 
   /** Shows an entry through the shared reveal operation, including the row acknowledgement. */
   const revealEntry = useCallback(
-    async (entryPath: string): Promise<boolean> => {
-      if (!workspaceStateKey) return false;
-      return await showEntry(entryPath);
-    },
-    [showEntry, workspaceStateKey],
+    async (entryPath: string): Promise<boolean> =>
+      tree ? revealWorkspaceExplorerEntry(tree, entryPath, { requireVisibleAck: true }) : false,
+    [tree],
   );
 
   const requestFileDownloadToken = useCallback(

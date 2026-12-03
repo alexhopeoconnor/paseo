@@ -66,6 +66,7 @@ import type {
   ExplorerEntry,
 } from "@/stores/session-store";
 import { useSessionStore } from "@/stores/session-store";
+import { useHostRuntimeClient, useHostRuntimeConnectionStatus } from "@/runtime/host-runtime";
 import { FileActionsContextMenuContent } from "@/components/file-actions-menu";
 import { ContextMenu, ContextMenuTrigger, useContextMenu } from "@/components/ui/context-menu";
 import { useFileExplorerActions } from "@/hooks/use-file-explorer-actions";
@@ -98,6 +99,7 @@ import {
   acknowledgeExplorerReveal,
   claimExplorerReveal,
   useExplorerReveal,
+  type ExplorerRevealRequest,
 } from "@/file-explorer/reveal";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
@@ -211,6 +213,57 @@ function listRowKeyExtractor(row: ExplorerListRow) {
     return row.row.entry.path;
   }
   return row.type === "rename" ? `rename:${row.entry.path}` : `draft:${row.parentPath}:${row.kind}`;
+}
+
+function resolveExplorerRevealAttempt(input: {
+  revealRequest: ExplorerRevealRequest | null;
+  hasWorkspaceScope: boolean;
+  revealWorkspaceKey: string | null;
+  workspaceStateKey: string | null;
+  paneVisible: boolean;
+}): { request: ExplorerRevealRequest; workspaceKey: string; stateKey: string } | null {
+  if (
+    !input.revealRequest ||
+    !input.hasWorkspaceScope ||
+    !input.revealWorkspaceKey ||
+    !input.workspaceStateKey ||
+    !input.paneVisible
+  ) {
+    return null;
+  }
+  return {
+    request: input.revealRequest,
+    workspaceKey: input.revealWorkspaceKey,
+    stateKey: input.workspaceStateKey,
+  };
+}
+
+function explorerRevealRowIndex(
+  rows: readonly ExplorerListRow[],
+  pendingPath: string | null | undefined,
+  selectedPath: string | null,
+): number {
+  if (!pendingPath || pendingPath !== selectedPath) return -1;
+  return rows.findIndex((row) => row.type === "entry" && row.row.entry.path === pendingPath);
+}
+
+function explorerRevealScrollScope(
+  revealWorkspaceKey: string | null,
+  filterQuery: string,
+): string | null {
+  return filterQuery ? `${revealWorkspaceKey ?? "root"}:filter` : revealWorkspaceKey;
+}
+
+function explorerRevealScrollTarget(input: {
+  pending: { id: string; path: string } | null;
+  requestId: string | undefined;
+  index: number;
+  hidden: boolean;
+  showHidden: boolean;
+}): { id: string; path: string; index: number } | null {
+  if (!input.pending || input.requestId !== input.pending.id || input.index < 0) return null;
+  if (input.hidden && !input.showHidden) return null;
+  return { ...input.pending, index: input.index };
 }
 
 interface EntryNameInputRowProps {
@@ -584,13 +637,33 @@ export function FileExplorerPane({
   const treeListRef = useRef<FlatList<ExplorerListRow>>(null);
   const scrollbar = useOverlayFlatListScrollbar(treeListRef, { enabled: !isCompact });
 
+  const client = useHostRuntimeClient(serverId);
+  const connectionStatus = useHostRuntimeConnectionStatus(serverId);
+  const canFetch = Boolean(client && connectionStatus === "online");
+  const isHostConnecting = connectionStatus === "connecting" || connectionStatus === "idle";
+  const isHostUnavailable = connectionStatus === "offline" || connectionStatus === "error";
+
   const hasInitializedRef = useRef(false);
+  const wasCanFetchRef = useRef(canFetch);
 
   useEffect(() => {
     hasInitializedRef.current = false;
+    wasCanFetchRef.current = false;
   }, [workspaceStateKey]);
 
   useEffect(() => {
+    const reconnected = !wasCanFetchRef.current && canFetch;
+    wasCanFetchRef.current = canFetch;
+    if (!canFetch) {
+      return;
+    }
+    if (
+      reconnected &&
+      workspaceStateKey &&
+      useSessionStore.getState().sessions[serverId]?.fileExplorer.get(workspaceStateKey)?.lastError
+    ) {
+      hasInitializedRef.current = false;
+    }
     void initializeExplorer({
       hasWorkspaceScope,
       hasInitializedRef,
@@ -601,9 +674,12 @@ export function FileExplorerPane({
       setExpandedPathsForWorkspace,
     });
   }, [
+    canFetch,
+    client,
     expandedPaths,
     hasWorkspaceScope,
     requestDirectoryListing,
+    serverId,
     setExpandedPathsForWorkspace,
     showHiddenFiles,
     workspaceStateKey,
@@ -1015,23 +1091,22 @@ export function FileExplorerPane({
   }, [pendingEdit, treeRows]);
 
   useEffect(() => {
-    if (
-      !revealRequest ||
-      !hasWorkspaceScope ||
-      !revealWorkspaceKey ||
-      !workspaceStateKey ||
-      !paneVisible
-    ) {
-      return;
-    }
-    const claimed = claimExplorerReveal(revealWorkspaceKey, revealRequest.id);
+    const attempt = resolveExplorerRevealAttempt({
+      revealRequest,
+      hasWorkspaceScope,
+      revealWorkspaceKey,
+      workspaceStateKey,
+      paneVisible,
+    });
+    if (!attempt) return;
+    const claimed = claimExplorerReveal(attempt.workspaceKey, attempt.request.id);
     if (!claimed) return;
     // An explicit reveal must land on a visible tree row, so a filter showing other rows gives way.
     // A passive reveal never changes the tree's view.
-    if (claimed.intent === "explicit") clearFileFilter(workspaceStateKey);
+    if (claimed.intent === "explicit") clearFileFilter(attempt.stateKey);
     let cancelled = false;
     const acknowledge = (status: "revealed" | "missing" | "hidden" | "cancelled") =>
-      acknowledgeExplorerReveal(revealWorkspaceKey, claimed.id, status);
+      acknowledgeExplorerReveal(attempt.workspaceKey, claimed.id, status);
     void (async () => {
       const result = await revealExplorerFile({
         filePath: claimed.path,
@@ -1041,7 +1116,7 @@ export function FileExplorerPane({
           !isHiddenExplorerPath(claimed.path) || usePanelStore.getState().explorerShowHiddenFiles,
         requestDirectoryListing,
         expandPaths: (paths) =>
-          setExpandedPathsForWorkspace(workspaceStateKey, (current) =>
+          setExpandedPathsForWorkspace(attempt.stateKey, (current) =>
             Array.from(new Set([...current, ...paths])),
           ),
       });
@@ -1089,26 +1164,19 @@ export function FileExplorerPane({
   }, [listRows, revealAckRevision, revealWorkspaceKey, selectedEntryPath, showHiddenFiles]);
 
   const pendingReveal = pendingRevealAckRef.current;
-  const revealIndex =
-    pendingReveal?.path === selectedEntryPath
-      ? listRows.findIndex(
-          (row) => row.type === "entry" && row.row.entry.path === pendingReveal.path,
-        )
-      : -1;
+  const revealIndex = explorerRevealRowIndex(listRows, pendingReveal?.path, selectedEntryPath);
   // The flat list is unmounted while filter results show. A cached row from the tree is not a
   // visibility observation for the filter surface, and vice versa.
-  const revealScrollScope = filterQuery
-    ? `${revealWorkspaceKey ?? "root"}:filter`
-    : revealWorkspaceKey;
+  const revealScrollScope = explorerRevealScrollScope(revealWorkspaceKey, filterQuery);
   const revealScroll = useExplorerRevealScroll<ExplorerListRow>({
     scope: revealScrollScope,
-    target:
-      pendingReveal &&
-      revealRequest?.id === pendingReveal.id &&
-      revealIndex >= 0 &&
-      (!isHiddenExplorerPath(pendingReveal.path) || showHiddenFiles)
-        ? { ...pendingReveal, index: revealIndex }
-        : null,
+    target: explorerRevealScrollTarget({
+      pending: pendingReveal,
+      requestId: revealRequest?.id,
+      index: revealIndex,
+      hidden: pendingReveal ? isHiddenExplorerPath(pendingReveal.path) : false,
+      showHidden: showHiddenFiles,
+    }),
     list: treeListRef,
     pathOf: (row) => (row.type === "entry" ? row.row.entry.path : null),
     onVisible: (id) => {
@@ -1118,12 +1186,16 @@ export function FileExplorerPane({
     },
   });
 
+  const displayedError =
+    error ??
+    (!directories.has(".") && isHostUnavailable ? t("workspace.terminal.hostDisconnected") : null);
   const showInitialLoading = resolveShowInitialLoading({
     directories,
     isExplorerLoading,
     pendingRequest,
+    isHostConnecting,
   });
-  const showBackFromError = Boolean(error && selectedEntryPath);
+  const showBackFromError = Boolean(displayedError && selectedEntryPath);
   const errorRecoveryPath = useMemo(() => getErrorRecoveryPath(explorerState), [explorerState]);
 
   const rowActions = useMemo<EntryRowActions>(
@@ -1295,7 +1367,7 @@ export function FileExplorerPane({
       style={styles.container}
     >
       <FileExplorerPaneContent
-        error={error}
+        error={displayedError}
         isCompact={isCompact}
         serverId={serverId}
         workspaceRoot={normalizedWorkspaceRoot}
@@ -1670,13 +1742,18 @@ function resolveShowInitialLoading({
   directories,
   isExplorerLoading,
   pendingRequest,
+  isHostConnecting,
 }: {
   directories: Map<string, unknown>;
   isExplorerLoading: boolean;
   pendingRequest: AgentFileExplorerState["pendingRequest"] | null;
+  isHostConnecting: boolean;
 }): boolean {
   if (directories.has(".")) {
     return false;
+  }
+  if (isHostConnecting) {
+    return true;
   }
   return Boolean(
     isExplorerLoading && pendingRequest?.mode === "list" && pendingRequest?.path === ".",

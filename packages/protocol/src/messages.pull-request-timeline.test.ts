@@ -9,6 +9,17 @@ import {
 } from "./messages.js";
 
 describe("pull request timeline message schemas", () => {
+  test.each([{}, { payload: undefined }])(
+    "normalizes an absent legacy response payload through the outbound union: %j",
+    (input) => {
+      const message = { type: "pull_request_timeline_response", ...input };
+      const parsed = PullRequestTimelineResponseSchema.parse(message);
+      expect(parsed.payload.requestId).toBe("");
+      expect(parsed.payload.items).toEqual([]);
+      expect(SessionOutboundMessageSchema.parse(message)).toEqual(parsed);
+    },
+  );
+
   test("requires request identity fields", () => {
     expect(() =>
       PullRequestTimelineRequestSchema.parse({

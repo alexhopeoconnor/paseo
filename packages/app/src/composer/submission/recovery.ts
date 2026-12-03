@@ -1,4 +1,5 @@
 import type { ComposerAttachment } from "@/attachments/types";
+import type { StagedProviderSwitch } from "@/composer/provider-switch";
 import {
   createSubmissionRecoveryOwnerKey,
   createSubmissionRecoveryReservation,
@@ -20,7 +21,7 @@ export interface PreparedComposerSubmissionRecovery {
 }
 
 /**
- * These two identities have different jobs in v8: the recovery id fences the
+ * These two identities have different jobs: the recovery id fences the
  * durable occurrence, while the client id identifies the wire/user row.
  * Calculate them before async payload work so provisional presentation never
  * invents a second same-occurrence wire id.
@@ -59,8 +60,8 @@ export function resolveComposerSubmissionIdentity(input: {
 
 /**
  * Reserve the complete source snapshot before the UI clears. The caller binds
- * the returned identity to its durable draft before claiming a direct-send
- * lease; queue sends remain queued until the existing executor drains them.
+ * the returned identity to its durable draft before claiming a dispatch lease.
+ * Both direct sends and host-queue admission require that lease.
  */
 export async function prepareComposerSubmissionRecovery(input: {
   clientMessageId: string;
@@ -78,6 +79,7 @@ export async function prepareComposerSubmissionRecovery(input: {
     attachments: ComposerAttachment[];
     selection: { start: number; end: number };
   };
+  providerSwitch?: StagedProviderSwitch | null;
   identity?: ComposerSubmissionIdentity;
 }): Promise<PreparedComposerSubmissionRecovery> {
   const store = getSubmissionRecoveryStore();
@@ -122,6 +124,7 @@ export async function prepareComposerSubmissionRecovery(input: {
         attachments: input.originalDraft.attachments,
         selection: input.originalDraft.selection,
       },
+      providerSwitch: input.providerSwitch ?? null,
     }),
   );
   if (record.id !== identity.recoveryId || record.clientMessageId !== identity.clientMessageId) {

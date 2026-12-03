@@ -730,7 +730,7 @@ function useArchiveRecoveryControls({
 
 /**
  * The pane's loading state, for its agent or the agent's history. A visible pane keeps the launch
- * splash up while the cache can still answer; after that it says what the host has yet to send.
+ * splash up while the cache can still answer; after that the minimal spinner stays in place.
  */
 function AgentLoadingState({
   serverId,
@@ -751,7 +751,7 @@ function AgentLoadingState({
   return (
     <LoadingState
       testID={testID}
-      title={
+      accessibilityLabel={
         wait.waitingFor === "agent"
           ? t("agentPanel.states.loadingAgent")
           : t("agentPanel.states.loadingHistory")
@@ -1325,6 +1325,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     textReplacement,
     attachments,
     setAttachments,
+    getRevision,
     clear,
     submissionBinding,
     submissionSnapshot,
@@ -1340,6 +1341,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       textReplacement,
       attachments,
       setAttachments,
+      getRevision,
       clear,
       submissionBinding,
       submissionSnapshot,
@@ -1354,6 +1356,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
       textReplacement,
       attachments,
       setAttachments,
+      getRevision,
       clear,
       submissionBinding,
       submissionSnapshot,
@@ -1489,6 +1492,14 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   ) : (
     agentComposerSection
   );
+  const isInitialHistoryLoading =
+    routeBottomAnchorRequest?.reason === "initial-entry" &&
+    !hasCachedHistory &&
+    !showHistorySyncError;
+  const {
+    isHidden: isInitialHistoryHidden,
+    onVisibilityChange: handleInitialHistoryVisibilityChange,
+  } = useInitialHistoryOverlay(agentId, isInitialHistoryLoading);
   const handleAttentionInteraction = useCallback(() => {
     onAttentionInputFocus();
     return false;
@@ -1496,6 +1507,7 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   const streamContent = (
     <View
       style={animatedStaticStyles.content}
+      pointerEvents="box-none"
       onStartShouldSetResponderCapture={handleAttentionInteraction}
     >
       {showsComposer ? null : <SheetAgentFacts serverId={serverId} agentId={agentId} />}
@@ -1508,12 +1520,9 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
           draft={draft}
           routeBottomAnchorRequest={routeBottomAnchorRequest}
           hasAppliedAuthoritativeHistory={hasAppliedAuthoritativeHistory}
-          isInitialHistoryLoading={
-            routeBottomAnchorRequest?.reason === "initial-entry" &&
-            !hasCachedHistory &&
-            !showHistorySyncError
-          }
+          isInitialHistoryLoading={isInitialHistoryLoading}
           revealInitialHistory={hasCachedHistory || showHistorySyncError}
+          onInitialHistoryVisibilityChange={handleInitialHistoryVisibilityChange}
           hasActiveComposer={hasActiveComposer}
           toast={toastApi}
           onOpenWorkspaceFile={onOpenWorkspaceFile}
@@ -1530,8 +1539,10 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     </View>
   );
 
+  // Empty space stays box-none so a tap there reaches the dock background, which closes the
+  // keyboard. A new agent's draft has no list to claim it.
   const dockContent = (
-    <View style={styles.contentContainer}>
+    <View style={styles.contentContainer} pointerEvents="box-none">
       {streamContent}
 
       {showHistorySyncError ? (
@@ -1542,11 +1553,12 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
 
   const dockOverlay = (
     <>
-      {showHistorySyncOverlay ? (
-        <View style={styles.historySyncOverlay}>
-          <AgentLoadingState serverId={serverId} agentId={agentId} testID="agent-history-overlay" />
-        </View>
-      ) : null}
+      <ChatHistoryLoadingOverlay
+        serverId={serverId}
+        agentId={agentId}
+        showHistorySyncOverlay={showHistorySyncOverlay}
+        showInitialHistoryOverlay={isInitialHistoryHidden}
+      />
 
       <TimelineSyncStatus sync={timelineSync} toast={toast} onDismiss={dismiss} />
     </>
@@ -1596,6 +1608,55 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
     children: content,
   });
 });
+
+function useInitialHistoryOverlay(agentId: string, isInitialHistoryLoading: boolean) {
+  const [revealedAgentId, setRevealedAgentId] = useState<string | null>(null);
+  const onVisibilityChange = useCallback(
+    (visible: boolean) => {
+      setRevealedAgentId((current) => {
+        if (visible) return agentId;
+        return current === agentId ? null : current;
+      });
+    },
+    [agentId],
+  );
+  return {
+    isHidden: isInitialHistoryLoading && revealedAgentId !== agentId,
+    onVisibilityChange,
+  };
+}
+
+function ChatHistoryLoadingOverlay({
+  serverId,
+  agentId,
+  showHistorySyncOverlay,
+  showInitialHistoryOverlay,
+}: {
+  serverId: string;
+  agentId: string;
+  showHistorySyncOverlay: boolean;
+  showInitialHistoryOverlay: boolean;
+}) {
+  const { t } = useTranslation();
+  if (showHistorySyncOverlay) {
+    return (
+      <View style={styles.historySyncOverlay}>
+        <AgentLoadingState serverId={serverId} agentId={agentId} testID="agent-history-overlay" />
+      </View>
+    );
+  }
+  if (showInitialHistoryOverlay) {
+    return (
+      <View style={[styles.historySyncOverlay, styles.initialHistoryOverlay]}>
+        <LoadingState
+          testID="agent-initial-fill"
+          accessibilityLabel={t("agentPanel.states.loadingHistory")}
+        />
+      </View>
+    );
+  }
+  return null;
+}
 
 function wrapAgentCommandProvider({
   enabled,
@@ -1694,6 +1755,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
   hasAppliedAuthoritativeHistory,
   isInitialHistoryLoading,
   revealInitialHistory,
+  onInitialHistoryVisibilityChange,
   hasActiveComposer,
   toast,
   onOpenWorkspaceFile,
@@ -1707,6 +1769,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
   hasAppliedAuthoritativeHistory: boolean;
   isInitialHistoryLoading: boolean;
   revealInitialHistory: boolean;
+  onInitialHistoryVisibilityChange?: (visible: boolean) => void;
   hasActiveComposer: boolean;
   toast: ReturnType<typeof useToastHost>["api"];
   onOpenWorkspaceFile?: (request: WorkspaceFileOpenRequest) => void;
@@ -1835,6 +1898,7 @@ const AgentStreamSection = memo(function AgentStreamSection({
       isAuthoritativeHistoryReady={hasAppliedAuthoritativeHistory}
       isInitialHistoryLoading={isInitialHistoryLoading}
       revealInitialHistory={revealInitialHistory}
+      onInitialHistoryVisibilityChange={onInitialHistoryVisibilityChange}
       bottomOverlayTailClearance={bottomOverlayTailClearance}
       bottomOverlayControlClearance={bottomOverlayControlClearance}
       toast={toast}
@@ -2117,6 +2181,7 @@ function ActiveAgentComposer({
         onOpenWorkspaceAttachment={handleOpenWorkspaceAttachment}
         onChangeAttachments={agentInputDraft.setAttachments}
         cwd={cwd}
+        getDraftRevision={agentInputDraft.getRevision}
         clearDraft={agentInputDraft.clear}
         submissionBinding={agentInputDraft.submissionBinding}
         submissionSnapshot={agentInputDraft.submissionSnapshot}
@@ -2268,6 +2333,9 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
     zIndex: 40,
+  },
+  initialHistoryOverlay: {
+    pointerEvents: "none",
   },
   archivingOverlay: {
     position: "absolute",

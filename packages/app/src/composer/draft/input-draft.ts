@@ -29,7 +29,6 @@ import {
   type DraftSubmissionRestoreSnapshot,
   type DraftSubmissionSnapshot,
 } from "@/stores/draft-store";
-import { AfterPaintPublication } from "@/composer/after-paint-publication";
 import { useShallow } from "zustand/shallow";
 import type { ComposerTextSource } from "@/composer/text-source";
 import { isWeb } from "@/constants/platform";
@@ -83,6 +82,7 @@ export interface AgentInputDraft {
   textReplacement: TextReplacement;
   attachments: UserComposerAttachment[];
   setAttachments: (updater: AttachmentUpdater) => void;
+  getRevision: () => number;
   clear: (lifecycle: "sent" | "abandoned") => void;
   submissionBinding: DraftSubmissionBinding;
   submissionSnapshot: DraftSubmissionSnapshot | null;
@@ -207,14 +207,6 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     [draftKey],
   );
 
-  const textPublication = useMemo(
-    () =>
-      new AfterPaintPublication<string>((nextText) => {
-        useDraftStore.getState().editDraftText({ draftKey, text: nextText });
-      }),
-    [draftKey],
-  );
-
   // Text another module put in the draft (a plugin writing to a composer that is not on screen)
   // reaches the input the way a rewind restore does.
   const replacementRequest = useDraftStore(
@@ -225,9 +217,8 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     const shown = shownReplacementRequestRef.current;
     if (shown.draftKey === draftKey && shown.request === replacementRequest) return;
     shownReplacementRequestRef.current = { draftKey, request: replacementRequest };
-    textPublication.cancel();
     publishTextReplacement("replace", textSource.getSnapshot());
-  }, [draftKey, publishTextReplacement, replacementRequest, textPublication, textSource]);
+  }, [draftKey, publishTextReplacement, replacementRequest, textSource]);
 
   const editText = useCallback(
     (nextText: string) => {
@@ -247,21 +238,20 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
         if (currentRecord?.input.text !== nextText) {
           useDraftStore.getState().detachDraftSubmissionCheckpoint({ draftKey });
         }
-        textPublication.stage(nextText);
+        useDraftStore.getState().stageDraftText({ draftKey, text: nextText });
       } else {
         useDraftStore.getState().editDraftText({ draftKey, text: nextText });
       }
     },
-    [draftKey, textPublication],
+    [draftKey],
   );
 
   const replaceText = useCallback(
     (nextText: string) => {
-      textPublication.cancel();
       useDraftStore.getState().replaceDraftText({ draftKey, text: nextText });
       publishTextReplacement("replace", nextText);
     },
-    [draftKey, publishTextReplacement, textPublication],
+    [draftKey, publishTextReplacement],
   );
 
   const setAttachments = useCallback(
@@ -273,7 +263,11 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
       if (haveSameAttachmentIdentity(current.attachments, nextAttachments)) {
         return;
       }
-      saveDraft(() => ({ ...current, attachments: nextAttachments }));
+      // `updateDraftInput` flushes staged web text before applying this
+      // updater. Build from that fresh draft so an attachment change in the
+      // same act as typing cannot overwrite the staged text with a stale
+      // pre-flush snapshot.
+      saveDraft((draft) => ({ ...draft, attachments: nextAttachments }));
     },
     [draftKey, saveDraft],
   );
@@ -285,18 +279,22 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     [draftKey],
   );
 
+  const getRevision = useCallback(
+    () => useDraftStore.getState().getDraftRevision(draftKey),
+    [draftKey],
+  );
+
   const clear = useCallback(
     (lifecycle: "sent" | "abandoned") => {
-      textPublication.cancel();
       useDraftStore.getState().clearDraftInput({ draftKey, lifecycle });
       if (lifecycle === "sent") useDraftStore.getState().clearDraftMetadata({ draftKey });
     },
-    [draftKey, textPublication],
+    [draftKey],
   );
 
   const submissionBinding = useMemo<DraftSubmissionBinding>(
     () => ({
-      flushAfterPaint: () => textPublication.flush(),
+      flushAfterPaint: () => useDraftStore.getState().flushDraftText(draftKey),
       capture: () => useDraftStore.getState().getDraftSubmissionSnapshot(draftKey),
       ensureEmptyForSubmission: () =>
         useDraftStore.getState().ensureEmptyDraftSubmissionSnapshot({ draftKey }),
@@ -347,14 +345,14 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
         });
       },
     }),
-    [draftKey, textPublication],
+    [draftKey],
   );
 
   useEffect(() => {
+    const flush = () => useDraftStore.getState().flushDraftText(draftKey);
     const flushWhenHidden = () => {
-      if (document.visibilityState === "hidden") textPublication.flush();
+      if (document.visibilityState === "hidden") flush();
     };
-    const flush = () => textPublication.flush();
     const canListenForPageHide =
       isWeb && typeof window !== "undefined" && typeof window.addEventListener === "function";
     if (isWeb && typeof document !== "undefined") {
@@ -370,9 +368,9 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
       if (canListenForPageHide) {
         window.removeEventListener("pagehide", flush);
       }
-      textPublication.flush();
+      flush();
     };
-  }, [textPublication]);
+  }, [draftKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -528,6 +526,7 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     textReplacement,
     attachments: draftAttachments,
     setAttachments,
+    getRevision,
     clear,
     submissionBinding,
     submissionSnapshot,

@@ -21,6 +21,7 @@ import {
   useRef,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useImperativeHandle,
   useMemo,
@@ -60,8 +61,13 @@ import { useSessionStore } from "@/stores/session-store";
 import { useVoiceOptional } from "@/contexts/voice-context";
 import { useToast } from "@/contexts/toast-context";
 import { resolveVoiceUnavailableMessage } from "@/utils/server-info-capabilities";
+import {
+  collectImageFilesFromClipboardData,
+  filesToImageAttachments,
+} from "@/utils/image-attachments-from-files";
+import { isRasterImageFile } from "@/attachments/file-types";
 import type { ComposerAttachment } from "@/attachments/types";
-import type { MessagePayload, TextReplacement } from "@/composer/types";
+import type { ImageAttachment, MessagePayload, TextReplacement } from "@/composer/types";
 import {
   classifyClipboardPaste,
   type ClipboardPasteClassification,
@@ -81,7 +87,7 @@ import { formatShortcut, type ShortcutKey } from "@/utils/format-shortcut";
 import { getShortcutOs } from "@/utils/shortcut-platform";
 import type { MessageInputKeyboardActionKind } from "@/keyboard/actions";
 import { isImeComposingKeyboardEvent } from "@/utils/keyboard-ime";
-import { isNative, isWeb } from "@/constants/platform";
+import { getIsElectron, isNative, isWeb } from "@/constants/platform";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useComposerKeyboardScope } from "@/composer/keyboard-scope";
 import { RenderProfile } from "@/utils/render-profiler";
@@ -183,6 +189,8 @@ export interface MessageInputProps {
   onAttachButtonRef?: (node: View | null) => void;
   /** Web-only classified DOM clipboard event. Short text remains native paste. */
   onWebPaste?: (event: WebClipboardPasteEvent) => void;
+  onAddImages?: (images: ImageAttachment[]) => void;
+  onPasteFiles?: (files: File[]) => void;
   onPasteImages?: (files: readonly NativePastedFile[]) => void;
   client: DaemonClient | null;
   /** Dictation start gate from host runtime (socket connected + directory ready). */
@@ -546,10 +554,13 @@ function getTextInputNativeElement(current: ComposerTextInputHandle | null): HTM
 interface ClipboardPasteEffectArgs {
   textarea: HTMLElement | null;
   isConnected: boolean;
+  isSubmitLoading: boolean;
   disabled: boolean;
   isDictating: boolean;
   isRealtimeVoiceForCurrentAgent: boolean;
   onWebPaste: ((event: WebClipboardPasteEvent) => void) | undefined;
+  onAddImages: ((images: ImageAttachment[]) => void) | undefined;
+  onPasteFiles: ((files: File[]) => void) | undefined;
 }
 
 /**
@@ -609,11 +620,24 @@ function useClipboardPasteEffect(args: ClipboardPasteEffectArgs): void {
   const {
     textarea,
     isConnected,
+    isSubmitLoading,
     disabled,
     isDictating,
     isRealtimeVoiceForCurrentAgent,
     onWebPaste,
+    onAddImages,
+    onPasteFiles,
   } = args;
+
+  const pasteFiles = useEffectEvent((clipboardData: DataTransfer | null) => {
+    if (!isConnected || isSubmitLoading || !onPasteFiles || getIsElectron()) return false;
+
+    const files = Array.from(clipboardData?.files ?? []).filter((file) => !isRasterImageFile(file));
+    if (files.length === 0) return false;
+
+    onPasteFiles(files);
+    return true;
+  });
 
   useEffect(() => {
     if (!isWeb) return;
@@ -623,14 +647,42 @@ function useClipboardPasteEffect(args: ClipboardPasteEffectArgs): void {
     let disposed = false;
     const handlePaste = (event: ClipboardEvent) => {
       if (disposed) return;
-      handleWebClipboardPasteEvent({
-        event,
-        isConnected,
-        disabled,
-        isDictating,
-        isRealtimeVoiceForCurrentAgent,
-        onWebPaste,
-      });
+      if (onWebPaste) {
+        handleWebClipboardPasteEvent({
+          event,
+          isConnected,
+          disabled,
+          isDictating,
+          isRealtimeVoiceForCurrentAgent,
+          onWebPaste,
+        });
+        return;
+      }
+      if (disabled || isDictating || isRealtimeVoiceForCurrentAgent) return;
+
+      const imageFiles = collectImageFilesFromClipboardData(event.clipboardData);
+      const didPasteFiles = pasteFiles(event.clipboardData);
+      if (didPasteFiles) event.preventDefault();
+
+      if (imageFiles.length === 0) {
+        if (!didPasteFiles && pasteLinkedClipboardText(textarea, event.clipboardData)) {
+          event.preventDefault();
+        }
+        return;
+      }
+      if (!isConnected || !onAddImages) return;
+
+      event.preventDefault();
+
+      void filesToImageAttachments(imageFiles)
+        .then((pastedAttachments) => {
+          if (disposed || pastedAttachments.length === 0) return;
+          onAddImages(pastedAttachments);
+          return;
+        })
+        .catch((error) => {
+          console.error("[MessageInput] Failed to process pasted images:", error);
+        });
     };
 
     textarea.addEventListener("paste", handlePaste);
@@ -638,7 +690,15 @@ function useClipboardPasteEffect(args: ClipboardPasteEffectArgs): void {
       disposed = true;
       textarea.removeEventListener?.("paste", handlePaste);
     };
-  }, [disabled, textarea, isConnected, isDictating, isRealtimeVoiceForCurrentAgent, onWebPaste]);
+  }, [
+    disabled,
+    textarea,
+    isConnected,
+    isDictating,
+    isRealtimeVoiceForCurrentAgent,
+    onAddImages,
+    onWebPaste,
+  ]);
 }
 
 function useAutoFocusOnWebEffect(
@@ -1264,6 +1324,8 @@ interface ResolvedMessageInputProps {
   attachmentMenuItems: AttachmentMenuItem[];
   onAttachButtonRef: ((node: View | null) => void) | undefined;
   onWebPaste: ((event: WebClipboardPasteEvent) => void) | undefined;
+  onAddImages: ((images: ImageAttachment[]) => void) | undefined;
+  onPasteFiles: ((files: File[]) => void) | undefined;
   onPasteImages: ((files: readonly NativePastedFile[]) => void) | undefined;
   client: DaemonClient | null;
   isReadyForDictation: boolean | undefined;
@@ -1315,6 +1377,8 @@ function resolveMessageInputProps(props: MessageInputProps): ResolvedMessageInpu
     attachmentMenuItems: props.attachmentMenuItems,
     onAttachButtonRef: props.onAttachButtonRef,
     onWebPaste: props.onWebPaste,
+    onAddImages: props.onAddImages,
+    onPasteFiles: props.onPasteFiles,
     onPasteImages: props.onPasteImages,
     client: props.client,
     isReadyForDictation: props.isReadyForDictation,
@@ -1400,6 +1464,8 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       attachmentMenuItems,
       onAttachButtonRef,
       onWebPaste,
+      onAddImages,
+      onPasteFiles,
       onPasteImages,
       client,
       isReadyForDictation,
@@ -2002,10 +2068,13 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     useClipboardPasteEffect({
       textarea: webTextArea,
       isConnected,
+      isSubmitLoading,
       disabled,
       isDictating,
       isRealtimeVoiceForCurrentAgent,
       onWebPaste,
+      onAddImages,
+      onPasteFiles,
     });
 
     const handleSelectionChange = useCallback(

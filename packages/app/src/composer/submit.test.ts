@@ -35,6 +35,7 @@ describe("submitAgentInput", () => {
       canSubmit: true,
       queueMessage,
       submitMessage,
+      getDraftRevision: () => 0,
       clearDraft,
       setUserInput,
       setAttachments,
@@ -59,6 +60,53 @@ describe("submitAgentInput", () => {
     expect(clearDraft).toHaveBeenCalledWith("sent");
   });
 
+  it.each([
+    { delivery: "send", outcome: "failed" },
+    { delivery: "send", outcome: "submitted" },
+    { delivery: "queue", outcome: "failed" },
+    { delivery: "queue", outcome: "queued" },
+  ] as const)(
+    "preserves edits made while a $delivery is pending ($outcome)",
+    async ({ delivery, outcome }) => {
+      let revision = 0;
+      let text = "first message";
+      let attachments = ["first.txt"];
+      const setUserInput = (next: string) => {
+        text = next;
+        revision++;
+      };
+      const setAttachments = (next: string[]) => {
+        attachments = next;
+        revision++;
+      };
+      const deferred = createDeferredPromise<void>();
+      const result = submitAgentInput({
+        message: text,
+        attachments,
+        isAgentRunning: delivery === "queue",
+        canSubmit: true,
+        queueMessage: () => deferred.promise,
+        submitMessage: () => deferred.promise,
+        clearDraft: () => {
+          setUserInput("");
+          setAttachments([]);
+        },
+        setUserInput,
+        setAttachments,
+        getDraftRevision: () => revision,
+        setSendError: vi.fn(),
+        setIsProcessing: vi.fn(),
+      });
+      setUserInput("follow-up");
+      setAttachments(["second.txt"]);
+      if (outcome === "failed") deferred.reject(new Error("offline"));
+      else deferred.resolve();
+      expect(await result).toBe(outcome);
+      expect(text).toBe("follow-up");
+      expect(attachments).toEqual(["second.txt"]);
+    },
+  );
+
   it("preserves the composer before an in-flight submit resolves when requested", async () => {
     const deferred = createDeferredPromise<void>();
     const attachments = [{ id: "img-1" }];
@@ -80,6 +128,7 @@ describe("submitAgentInput", () => {
       canSubmit: true,
       queueMessage,
       submitMessage,
+      getDraftRevision: () => 0,
       clearDraft,
       setUserInput,
       setAttachments,
@@ -104,41 +153,125 @@ describe("submitAgentInput", () => {
     expect(clearDraft).toHaveBeenCalledWith("sent");
   });
 
-  it("queues while the agent is running and clears the composer immediately", async () => {
-    const queueMessage = vi.fn();
-    const submitMessage = vi.fn();
-    const clearDraft = vi.fn();
-    const setUserInput = vi.fn();
-    const setAttachments = vi.fn();
-    const setSendError = vi.fn();
-    const setIsProcessing = vi.fn();
-
-    await expect(
+  function queueingComposer(
+    queueMessage: () => Promise<void>,
+    options: {
+      shouldRestoreOnError?: (error: unknown) => boolean;
+      clearDraft?: (lifecycle: "sent" | "abandoned") => void;
+    } = {},
+  ) {
+    const composer = {
+      text: "  queued message  ",
+      attachments: [{ id: "img-1" }],
+      error: null as string | null,
+      draft: "active",
+      isProcessing: false,
+    };
+    const sent: string[] = [];
+    const submit = () =>
       submitAgentInput({
-        message: "  queued message  ",
-        attachments: [{ id: "img-1" }],
+        message: composer.text,
+        attachments: composer.attachments,
         isAgentRunning: true,
         canSubmit: true,
         queueMessage,
-        submitMessage,
-        clearDraft,
-        setUserInput,
-        setAttachments,
-        setSendError,
-        setIsProcessing,
-      }),
-    ).resolves.toBe("queued");
+        submitMessage: async ({ message }) => {
+          sent.push(message);
+        },
+        getDraftRevision: () => 0,
+        ...(options.shouldRestoreOnError
+          ? { shouldRestoreOnError: options.shouldRestoreOnError }
+          : {}),
+        clearDraft: (lifecycle) => {
+          if (options.clearDraft) {
+            options.clearDraft(lifecycle);
+            return;
+          }
+          composer.draft = lifecycle;
+        },
+        setUserInput: (text) => {
+          composer.text = text;
+        },
+        setAttachments: (attachments) => {
+          composer.attachments = attachments;
+        },
+        setSendError: (message) => {
+          composer.error = message;
+        },
+        setIsProcessing: (isProcessing) => {
+          composer.isProcessing = isProcessing;
+        },
+      });
+    return { composer, sent, submit };
+  }
 
-    expect(queueMessage).toHaveBeenCalledWith({
-      message: "queued message",
-      attachments: [{ id: "img-1" }],
+  it("queues while the agent is running and stays busy until the host accepts", async () => {
+    const accepted = createDeferredPromise<void>();
+    const { composer, sent, submit } = queueingComposer(() => accepted.promise);
+
+    const result = submit();
+
+    expect(composer).toMatchObject({ text: "", attachments: [], isProcessing: true });
+    accepted.resolve();
+    await expect(result).resolves.toBe("queued");
+    expect(composer).toMatchObject({ draft: "sent", isProcessing: false, error: null });
+    expect(sent).toEqual([]);
+  });
+
+  it("restores the composer when the host does not accept a queued message", async () => {
+    const { composer, submit } = queueingComposer(async () => {
+      throw new Error("Host disconnected");
     });
-    expect(submitMessage).not.toHaveBeenCalled();
-    expect(setUserInput).toHaveBeenCalledWith("");
-    expect(setAttachments).toHaveBeenCalledWith([]);
-    expect(setSendError).not.toHaveBeenCalled();
-    expect(setIsProcessing).not.toHaveBeenCalled();
-    expect(clearDraft).toHaveBeenCalledWith("sent");
+
+    await expect(submit()).resolves.toBe("failed");
+
+    expect(composer).toEqual({
+      text: "queued message",
+      attachments: [{ id: "img-1" }],
+      error: "Host disconnected",
+      draft: "active",
+      isProcessing: false,
+    });
+  });
+
+  it("keeps an uncertain queued failure cleared for durable review", async () => {
+    const { composer, submit } = queueingComposer(
+      async () => {
+        throw new Error("Connection lost after queue request");
+      },
+      { shouldRestoreOnError: () => false },
+    );
+
+    await expect(submit()).resolves.toBe("failed");
+
+    expect(composer).toEqual({
+      text: "",
+      attachments: [],
+      error: "Connection lost after queue request",
+      draft: "active",
+      isProcessing: false,
+    });
+  });
+
+  it("keeps an accepted queue accepted when local draft clearing fails", async () => {
+    const { composer, submit } = queueingComposer(async () => undefined, {
+      clearDraft: () => {
+        throw new Error("draft storage unavailable");
+      },
+    });
+
+    await expect(submit()).resolves.toBe("queued");
+
+    // Host acceptance is sticky. The failed local clear leaves the draft
+    // checkpoint settled in the real store, but it must not report a failed
+    // send or restore the source for a second queue attempt.
+    expect(composer).toMatchObject({
+      text: "",
+      attachments: [],
+      error: null,
+      draft: "active",
+      isProcessing: false,
+    });
   });
 
   it("restores the composer when submit fails", async () => {
@@ -163,6 +296,7 @@ describe("submitAgentInput", () => {
         canSubmit: true,
         queueMessage,
         submitMessage,
+        getDraftRevision: () => 0,
         clearDraft,
         setUserInput,
         setAttachments,
@@ -202,6 +336,7 @@ describe("submitAgentInput", () => {
         submitMessage: async () => {
           throw error;
         },
+        getDraftRevision: () => 0,
         clearDraft: vi.fn(),
         setUserInput,
         setAttachments,
@@ -235,6 +370,7 @@ describe("submitAgentInput", () => {
         canSubmit: true,
         queueMessage,
         submitMessage,
+        getDraftRevision: () => 0,
         clearDraft,
         setUserInput,
         setAttachments,

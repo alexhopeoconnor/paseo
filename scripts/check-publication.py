@@ -52,6 +52,9 @@ class InspectionError(Exception):
     pass
 
 
+DEFAULT_SCANNER_CPUS = 4
+
+
 def scanner_cpus():
     try:
         result = subprocess.run(["docker", "info", "--format", "{{.NCPU}}"],
@@ -64,9 +67,24 @@ def scanner_cpus():
     if not re.fullmatch(rb"[1-9][0-9]*", value):
         raise InspectionError("Docker daemon returned an invalid CPU capacity")
     try:
-        return min(4, int(value))
+        available = int(value)
     except ValueError:
         raise InspectionError("Docker daemon returned an invalid CPU capacity") from None
+    maximum = min(DEFAULT_SCANNER_CPUS, available)
+    # Unset keeps the historical four-CPU default; an explicit value may lower
+    # that cap but never exceed it.
+    requested = os.environ.get("PASEO_PUBLICATION_CPUS")
+    if requested is None:
+        return maximum
+    if not re.fullmatch(r"[1-9][0-9]*", requested):
+        raise InspectionError("PASEO_PUBLICATION_CPUS must be a positive integer")
+    try:
+        cpus = int(requested)
+    except ValueError:
+        raise InspectionError("PASEO_PUBLICATION_CPUS must be a positive integer") from None
+    if cpus > maximum:
+        raise InspectionError("PASEO_PUBLICATION_CPUS exceeds the scanner CPU cap")
+    return cpus
 
 
 def git(repository, *args, data=None):

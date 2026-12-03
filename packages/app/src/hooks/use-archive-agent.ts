@@ -1,7 +1,12 @@
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { useCallback, useMemo } from "react";
-import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { useTranslation } from "react-i18next";
+import {
+  useQuery,
+  useQueryClient,
+  type MutationOptions,
+  type QueryClient,
+} from "@tanstack/react-query";
+import { i18n } from "@/i18n/i18next";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
@@ -454,18 +459,21 @@ export function usePendingArchiveAgentIds(serverId: string): ReadonlySet<string>
   );
 }
 
-export function useArchiveAgent() {
-  const queryClient = useQueryClient();
-  const { t } = useTranslation();
-
-  const pendingQuery = useArchiveAgentPendingQuery();
-  const reconciliationQuery = useArchiveAgentReconciliationQuery();
-
-  const archiveMutation = useMutation({
+/** Shares the same confirmed/archive-recovery transition with hooks and tab commands. */
+export async function archiveAgent(
+  queryClient: QueryClient,
+  archiveInput: ArchiveAgentInput,
+): Promise<void> {
+  const options: MutationOptions<
+    { archivedAt: string },
+    Error,
+    ArchiveAgentInput,
+    ArchiveAgentMutationContext
+  > = {
     mutationFn: async (input: ArchiveAgentInput): Promise<{ archivedAt: string }> => {
       const client = useSessionStore.getState().sessions[input.serverId]?.client ?? null;
       if (!client) {
-        throw new Error(t("common.errors.daemonClientUnavailable"));
+        throw new Error(i18n.t("common.errors.daemonClientUnavailable"));
       }
       return await client.archiveAgent(input.agentId);
     },
@@ -481,7 +489,7 @@ export function useArchiveAgent() {
     },
     onSuccess: async (result, input, attempt) => {
       try {
-        await reconcileArchiveStatus(input, t("common.errors.daemonClientUnavailable"));
+        await reconcileArchiveStatus(input, i18n.t("common.errors.daemonClientUnavailable"));
       } catch {
         applyConfirmedArchiveReceipt({
           attempt,
@@ -495,7 +503,7 @@ export function useArchiveAgent() {
     onSettled: async (result, error, input) => {
       if (error) {
         try {
-          await reconcileArchiveStatus(input, t("common.errors.daemonClientUnavailable"));
+          await reconcileArchiveStatus(input, i18n.t("common.errors.daemonClientUnavailable"));
           setArchiveReconciliationState({
             queryClient,
             serverId: input.serverId,
@@ -539,21 +547,23 @@ export function useArchiveAgent() {
         queryKey: allAgentHistoryQueryRootKey(),
       });
     },
-  });
+  };
+  await queryClient.getMutationCache().build(queryClient, options).execute(archiveInput);
+}
 
-  const archiveMutateAsync = archiveMutation.mutateAsync;
-
-  const archiveAgent = useCallback(
-    async (input: ArchiveAgentInput): Promise<void> => {
-      await archiveMutateAsync(input);
-    },
-    [archiveMutateAsync],
+export function useArchiveAgent() {
+  const queryClient = useQueryClient();
+  const pendingQuery = useArchiveAgentPendingQuery();
+  const reconciliationQuery = useArchiveAgentReconciliationQuery();
+  const archive = useCallback(
+    (input: ArchiveAgentInput): Promise<void> => archiveAgent(queryClient, input),
+    [queryClient],
   );
 
   const refreshArchiveStatus = useCallback(
     async (input: ArchiveAgentInput): Promise<void> => {
       try {
-        await reconcileArchiveStatus(input, t("common.errors.daemonClientUnavailable"));
+        await reconcileArchiveStatus(input, i18n.t("common.errors.daemonClientUnavailable"));
         setArchiveReconciliationState({
           queryClient,
           serverId: input.serverId,
@@ -570,7 +580,7 @@ export function useArchiveAgent() {
         throw error;
       }
     },
-    [queryClient, t],
+    [queryClient],
   );
 
   const isArchivingAgent = useCallback(
@@ -596,7 +606,7 @@ export function useArchiveAgent() {
   );
 
   return {
-    archiveAgent,
+    archiveAgent: archive,
     isArchivingAgent,
     refreshArchiveStatus,
     isArchiveReconciliationUncertain: isArchiveReconciliationUncertainForAgent,

@@ -125,7 +125,6 @@ function createManagedAgent(overrides: ManagedAgentOverrides = {}): ManagedAgent
         sessionId: overrides.sessionId ?? "session-123",
       }),
     persistence: overrides.persistence ?? null,
-    historyPrimed: overrides.historyPrimed ?? true,
     lastUserMessageAt: overrides.lastUserMessageAt ?? core.now,
     lastUsage: overrides.lastUsage,
     sessionMetrics: overrides.sessionMetrics,
@@ -304,6 +303,25 @@ describe("AgentStorage", () => {
     // Copying this history on every lookup allocates >16 MiB. Allow generous
     // sampling/runtime overhead without relying on the host's execution speed.
     expect(allocatedBytes).toBeLessThan(4 * 1024 * 1024);
+  });
+
+  test("ordinary snapshots preserve provider-switch previousSessions", async () => {
+    const oldHandle = { provider: "claude" as const, sessionId: "old-session" };
+    const newHandle = { provider: "codex" as const, sessionId: "new-session" };
+    const agent = createManagedAgent({ id: "agent-previous", cwd: "/tmp/project" });
+    await storage.applySnapshot(agent, { previousSessions: [oldHandle] });
+    // A routine snapshot from a live session carries no previousSessions; it must
+    // not erase the provider-switch history.
+    await storage.applySnapshot(agent);
+
+    const reloaded = new AgentStorage(storagePath, createTestLogger());
+    await reloaded.initialize();
+    expect((await reloaded.get("agent-previous"))?.previousSessions).toEqual([oldHandle]);
+
+    await storage.applySnapshot(agent, { previousSessions: [newHandle] });
+    const replaced = new AgentStorage(storagePath, createTestLogger());
+    await replaced.initialize();
+    expect((await replaced.get("agent-previous"))?.previousSessions).toEqual([newHandle]);
   });
 
   test("applySnapshot persists configs and snapshot metadata", async () => {
