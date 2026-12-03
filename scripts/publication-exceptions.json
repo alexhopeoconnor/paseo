@@ -184,5 +184,17 @@
     "sha256": "8871ede7f2b73da585384474ed4e6d1ce05903ff6c0f5349a1fe0381ed3ff249",
     "rule": "generic-api-key",
     "reason": "Selected upstream v0.19 parsing tests use explicit gho_double_quoted_123 and gho_unquoted_789 placeholder strings and a mocked fetch to assert header formatting; no real GitHub credential is present."
+  },
+  {
+    "path": "package.deb!data.tar.xz!opt/Paseo/resources/app.asar!node_modules/zod/src/v4/mini/tests/string.test.ts",
+    "sha256": "f4ebdab74387516508d0ce96a56979fe06af7e2425dccc13d34c0a229ba3a050",
+    "rule": "jwt",
+    "reason": "Zod 4.6.7 JWT syntax-validation fixture uses the public John Doe example token in paired parse/equals assertions; not an authentication credential."
+  },
+  {
+    "path": "package.deb!data.tar.xz!opt/Paseo/resources/app.asar!node_modules/zod/src/v4/classic/tests/string.test.ts",
+    "sha256": "04f902a3638ff3c33f78ee3dacba72a1a9e87034f00d8eded5f65acf2adc0f3a",
+    "rule": "generic-api-key",
+    "reason": "Zod 4.6.7 URL-preservation regression uses example.com with an inert key-shaped query parameter and asserts exact round-trip bytes; no authentication is performed."
   }
 ]

@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 const script = path.resolve("scripts", "postinstall-patches.mjs");
@@ -87,11 +96,124 @@ function install(root, PATH = `${bin}${path.delimiter}${process.env.PATH}`) {
   });
 }
 
+function assertInstallSucceeds(root) {
+  const result = install(root);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  return result;
+}
+
+const opencodeSdkPatch = path.resolve("patches", "@opencode-ai+sdk+1.14.46.patch");
+
+function createOpencodeSdkCheckout(location) {
+  const root = mkdtempSync(path.join(tmpdir(), `postinstall-opencode-${location}-`));
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "checkout" }));
+  if (location === "nested") {
+    mkdirSync(path.join(root, "packages", "server"), { recursive: true });
+    writeFileSync(
+      path.join(root, "packages", "server", "package.json"),
+      JSON.stringify({ name: "server-checkout" }),
+    );
+  }
+  const sdkRoot =
+    location === "root"
+      ? path.join(root, "node_modules", "@opencode-ai", "sdk")
+      : path.join(root, "packages", "server", "node_modules", "@opencode-ai", "sdk");
+  const generatedDir = path.join(sdkRoot, "dist", "gen", "core");
+  const v2GeneratedDir = path.join(sdkRoot, "dist", "v2", "gen", "core");
+  mkdirSync(generatedDir, { recursive: true });
+  mkdirSync(v2GeneratedDir, { recursive: true });
+  writeFileSync(
+    path.join(sdkRoot, "package.json"),
+    JSON.stringify({ name: "@opencode-ai/sdk", version: "1.14.46", type: "module" }),
+  );
+  const handlerSource = (cancelLine, offset) =>
+    [
+      ...Array.from({ length: offset }, () => "// fixture padding"),
+      "export function createAbortHandler(reader) {",
+      '                let buffer = "";',
+      "                const abortHandler = () => {",
+      "                    try {",
+      `                        ${cancelLine}`,
+      "                    }",
+      "                    catch {",
+      "                        // noop",
+      "                    }",
+      "                };",
+      "                return abortHandler;",
+      "}",
+      "",
+    ].join("\n");
+  writeFileSync(
+    path.join(generatedDir, "serverSentEvents.gen.js"),
+    handlerSource("void reader.cancel();", 24),
+  );
+  writeFileSync(
+    path.join(v2GeneratedDir, "serverSentEvents.gen.js"),
+    handlerSource("reader.cancel();", 38),
+  );
+  mkdirSync(path.join(root, "patches"));
+  copyFileSync(opencodeSdkPatch, path.join(root, "patches", path.basename(opencodeSdkPatch)));
+  return { root, sdkRoot };
+}
+
+test("skips the OpenCode SDK patch when neither install location exists", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "postinstall-opencode-absent-"));
+  try {
+    mkdirSync(path.join(root, "patches"));
+    copyFileSync(opencodeSdkPatch, path.join(root, "patches", path.basename(opencodeSdkPatch)));
+    assertInstallSucceeds(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const location of ["root", "nested"]) {
+  test(`applies the OpenCode SDK patch at the ${location} install location`, async () => {
+    const { root, sdkRoot } = createOpencodeSdkCheckout(location);
+    try {
+      assertInstallSucceeds(root);
+      assertInstallSucceeds(root);
+
+      const generatedFile = path.join(sdkRoot, "dist", "gen", "core", "serverSentEvents.gen.js");
+      const v2GeneratedFile = path.join(
+        sdkRoot,
+        "dist",
+        "v2",
+        "gen",
+        "core",
+        "serverSentEvents.gen.js",
+      );
+      assert.match(readFileSync(generatedFile, "utf8"), /reader\.cancel\(\)\.catch/);
+      assert.match(readFileSync(v2GeneratedFile, "utf8"), /reader\.cancel\(\)\.catch/);
+
+      const generated = await import(pathToFileURL(generatedFile).href);
+      const v2Generated = await import(pathToFileURL(v2GeneratedFile).href);
+      const unhandled = [];
+      const listener = (reason) => unhandled.push(reason);
+      process.on("unhandledRejection", listener);
+      try {
+        generated.createAbortHandler({
+          cancel: () => Promise.reject(new Error("generated cancel")),
+        })();
+        v2Generated.createAbortHandler({
+          cancel: () => Promise.reject(new Error("v2 cancel")),
+        })();
+        await new Promise((resolve) => setImmediate(resolve));
+      } finally {
+        process.off("unhandledRejection", listener);
+      }
+      assert.deepEqual(unhandled, []);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("a patch that changed since it was applied removes the package for a clean reinstall", () => {
   const { root, packageDir } = createCheckout();
   try {
     writePatch(root, 1, 2);
-    assert.equal(install(root).status, 0);
+    assertInstallSucceeds(root);
     assert.equal(
       readFileSync(path.join(packageDir, "index.js"), "utf8"),
       "export const value = 2;\n",
@@ -112,8 +234,8 @@ test("an already applied patch leaves the package in place", () => {
   const { root, packageDir } = createCheckout();
   try {
     writePatch(root, 1, 2);
-    assert.equal(install(root).status, 0);
-    assert.equal(install(root).status, 0);
+    assertInstallSucceeds(root);
+    assertInstallSucceeds(root);
     assert.equal(
       readFileSync(path.join(packageDir, "index.js"), "utf8"),
       "export const value = 2;\n",

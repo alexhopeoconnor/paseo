@@ -139,6 +139,13 @@ const patchedPackages = [
     nodeModulesPath: "node_modules/mermaid",
     patchPrefix: "mermaid+",
   },
+  // The OpenCode SDK patch paths are root-relative. npm may hoist the SDK to the
+  // root node_modules or keep it under packages/server; apply to whichever
+  // location actually exists.
+  {
+    nodeModulesPath: "node_modules/@opencode-ai/sdk",
+    patchPrefix: "@opencode-ai+sdk+",
+  },
   {
     nodeModulesPath: "packages/server/node_modules/@opencode-ai/sdk",
     patchPrefix: "@opencode-ai+sdk+",
