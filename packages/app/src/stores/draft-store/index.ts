@@ -49,7 +49,12 @@ import {
   type MigrateLegacyImages,
   PersistedDraftStoreSchema,
 } from "./migration";
-import { createDraftPersistStorage, createPreservingDraftPersistStorage } from "./persistence";
+import {
+  createDraftPersistStorage,
+  createPreservingDraftPersistStorage,
+  type DraftReferenceSafetyAuthority,
+} from "./persistence";
+import { CANDIDATE_DRAFT_PERSISTENCE_KEY, LEGACY_DRAFT_PERSISTENCE_KEY } from "./keys";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { AfterPaintPublication } from "@/composer/after-paint-publication";
 import { applyMetadataPatch } from "@/composer/draft/metadata";
@@ -58,6 +63,8 @@ import {
   collectRecoveryAttachmentIds,
   getSubmissionRecoveryStore,
 } from "@/stores/workspace-draft-submission-recovery";
+
+export { CANDIDATE_DRAFT_PERSISTENCE_KEY, LEGACY_DRAFT_PERSISTENCE_KEY } from "./keys";
 
 export type { DraftInput, DraftLifecycleState } from "./state";
 
@@ -258,7 +265,7 @@ function cancelStagedDraftText(draftKey: string): void {
   stagedDraftText.delete(draftKey);
 }
 
-const DRAFT_STORE_STORAGE_KEY = "paseo-drafts";
+const DRAFT_STORE_STORAGE_KEY = CANDIDATE_DRAFT_PERSISTENCE_KEY;
 
 let gcScheduled = false;
 const DRAFT_PERSISTENCE_KEY = DRAFT_STORE_STORAGE_KEY;
@@ -281,23 +288,348 @@ function readCurrentWebDraftRaw(name: string): string | null {
   return storage.getItem(name);
 }
 
-const draftPersistStorage = createDraftPersistStorage(
-  createPreservingDraftPersistStorage({
-    backingStorage: AsyncStorage,
-    stateSchema: PersistedDraftStoreSchema,
-    maxVersion: DRAFT_STORE_VERSION,
-    // Node-only unit tests intentionally have no browser storage surface;
-    // production browser/Electron runtimes do. A browser access failure is
-    // still surfaced by the reader itself and fails destructive cleanup shut.
-    ...(isWeb && typeof window !== "undefined" ? { readRawSync: readCurrentWebDraftRaw } : {}),
-    // Persistence knows when the last hydration/deferred-write gate actually
-    // opens. Schedule from that handoff too: an earlier startup pass may have
-    // correctly skipped GC while the final Zustand checkpoint was draining.
-    onReferenceSafetyAvailable: (name) => {
-      if (name === DRAFT_PERSISTENCE_KEY) scheduleAttachmentGc();
+const CANDIDATE_DRAFT_RAW_WRITE_LOCK = `${CANDIDATE_DRAFT_PERSISTENCE_KEY}:raw-write`;
+let candidateRawWriteTail: Promise<void> = Promise.resolve();
+
+function serializedCandidateRawWrite<T>(operation: () => Promise<T>): Promise<T> {
+  const next = candidateRawWriteTail.then(operation, operation);
+  candidateRawWriteTail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+/**
+ * Serialize only the actual backing set/remove (and one-time initialize-if-absent) against
+ * peers. The preserving storage's hydration/flush gates must stay outside this lock: holding
+ * it while waiting for reference hydration lets an early save deadlock a bootstrap waiter.
+ */
+function withCandidateDraftRawWriteLock<T>(operation: () => Promise<T>): Promise<T> {
+  const locks =
+    typeof navigator !== "undefined" && typeof navigator.locks?.request === "function"
+      ? navigator.locks
+      : null;
+  if (locks) return locks.request(CANDIDATE_DRAFT_RAW_WRITE_LOCK, operation);
+  return serializedCandidateRawWrite(operation);
+}
+
+const candidateDraftBackingStorage = {
+  getItem: (name: string) => AsyncStorage.getItem(name),
+  setItem: (name: string, value: string) =>
+    withCandidateDraftRawWriteLock(() => AsyncStorage.setItem(name, value)),
+  removeItem: (name: string) => withCandidateDraftRawWriteLock(() => AsyncStorage.removeItem(name)),
+};
+
+const legacyDraftStorage = createPreservingDraftPersistStorage({
+  backingStorage: AsyncStorage,
+  stateSchema: PersistedDraftStoreSchema,
+  maxVersion: DRAFT_STORE_VERSION,
+});
+
+const candidateDraftStorage = createPreservingDraftPersistStorage({
+  backingStorage: candidateDraftBackingStorage,
+  stateSchema: PersistedDraftStoreSchema,
+  maxVersion: DRAFT_STORE_VERSION,
+  // Node-only unit tests intentionally have no browser storage surface;
+  // production browser/Electron runtimes do. A browser access failure is
+  // still surfaced by the reader itself and fails destructive cleanup shut.
+  ...(isWeb && typeof window !== "undefined" ? { readRawSync: readCurrentWebDraftRaw } : {}),
+  // Persistence knows when the last hydration/deferred-write gate actually
+  // opens. Schedule from that handoff too: an earlier startup pass may have
+  // correctly skipped GC while the final Zustand checkpoint was draining.
+  onReferenceSafetyAvailable: (name) => {
+    if (name === DRAFT_PERSISTENCE_KEY) scheduleAttachmentGc();
+  },
+});
+
+let legacyBootstrapError: Error | null = null;
+let legacySourceFatalError: Error | null = null;
+let candidateDraftInitialized = false;
+let legacyReferenceError: Error | null = null;
+let legacySourceRaw: string | null | undefined;
+let legacySource: { state: DraftStoreState; version: number; references: Set<string> } | null =
+  null;
+let legacySourceRefresh: Promise<void> | null = null;
+
+function bootstrapFailure(message: string): Error {
+  return new Error(message);
+}
+
+/**
+ * Read the legacy source through the existing preserving reader (shape/version/failure gates),
+ * then migrate it once per changed source. The source bytes are never rewritten or removed. The
+ * returned reference set remains available to GC even after bootstrap, so an old editor that is
+ * still writing cannot have its attachments collected merely because candidate state ignores it.
+ */
+async function refreshLegacyDraftSource(): Promise<void> {
+  if (legacySourceRefresh) return legacySourceRefresh;
+  legacySourceRefresh = (async () => {
+    let raw: string | null;
+    try {
+      raw = await AsyncStorage.getItem(LEGACY_DRAFT_PERSISTENCE_KEY);
+    } catch (error) {
+      legacySource = null;
+      legacyReferenceError = bootstrapFailure(
+        `Legacy draft storage could not be read; preserving it without replacement (${error instanceof Error ? error.message : String(error)}).`,
+      );
+      return;
+    }
+    if (raw === null) {
+      legacySourceRaw = null;
+      legacySource = null;
+      legacyReferenceError = null;
+      legacySourceFatalError = null;
+      return;
+    }
+    if (raw === legacySourceRaw && !legacyReferenceError) return;
+
+    const stored = await legacyDraftStorage.getItem(LEGACY_DRAFT_PERSISTENCE_KEY);
+    let rawAfter: string | null;
+    try {
+      rawAfter = await AsyncStorage.getItem(LEGACY_DRAFT_PERSISTENCE_KEY);
+    } catch (error) {
+      legacySource = null;
+      legacyReferenceError = bootstrapFailure(
+        `Legacy draft storage could not be rechecked; preserving it without replacement (${error instanceof Error ? error.message : String(error)}).`,
+      );
+      return;
+    }
+    if (rawAfter !== raw) {
+      // The validated reader and the separately-read cache must describe one source. Retry from
+      // the newer bytes rather than caching a source that was never actually read.
+      legacySource = null;
+      legacySourceRaw = undefined;
+      legacyReferenceError = bootstrapFailure(
+        "Legacy draft storage changed while it was being read; preserving it without replacement.",
+      );
+      return;
+    }
+    if (!stored) {
+      legacySource = null;
+      legacyReferenceError =
+        legacyDraftStorage.getWriteBlockError() ??
+        bootstrapFailure(
+          "Legacy draft storage could not be read safely; preserving it without replacement.",
+        );
+      legacySourceFatalError = legacyReferenceError;
+      return;
+    }
+    try {
+      const migrated = await migratePersistedState(
+        stored.state,
+        { migrateLegacyImages, nowMs: Date.now() },
+        stored.version ?? DRAFT_STORE_VERSION,
+      );
+      const parsed = DraftStoreStateSchema.safeParse(migrated);
+      if (!parsed.success) {
+        legacySource = null;
+        legacyReferenceError = bootstrapFailure(
+          "Legacy draft storage could not be migrated; preserving legacy bytes without replacement.",
+        );
+        legacySourceFatalError = legacyReferenceError;
+        return;
+      }
+      legacySourceRaw = raw;
+      legacySource = {
+        state: parsed.data,
+        version: stored.version ?? DRAFT_STORE_VERSION,
+        references: collectReferencedAttachmentIdsFromState(parsed.data),
+      };
+      legacyReferenceError = null;
+      legacySourceFatalError = null;
+    } catch (error) {
+      legacySource = null;
+      legacyReferenceError = bootstrapFailure(
+        `Legacy draft migration failed; preserving legacy bytes without replacement (${error instanceof Error ? error.message : String(error)}).`,
+      );
+      legacySourceFatalError = legacyReferenceError;
+    }
+  })().finally(() => {
+    legacySourceRefresh = null;
+  });
+  return legacySourceRefresh;
+}
+
+function currentLegacyDraftSource(): DraftStoreState | null {
+  return legacySource?.state ?? null;
+}
+
+async function revalidateLegacyReferencesForDeletion(
+  validatedRaw: string | null,
+): Promise<DraftReferenceSafetyAuthority> {
+  // External durable pages were read after the initial collection. Re-read the legacy source so
+  // a writer that changed its reference set cannot be authorized by the old snapshot.
+  await refreshLegacyDraftSource();
+  if (legacyReferenceError) throw legacyReferenceError;
+  if (legacySourceRaw !== validatedRaw) {
+    throw new Error(
+      "Legacy draft storage changed during attachment reference collection; preserving attachment bytes.",
+    );
+  }
+  return createLegacyReferenceSafetyAuthority(validatedRaw);
+}
+
+/**
+ * The legacy source is not part of the candidate persistence generation, so its own deletion
+ * recheck is required. Web reads the origin-shared raw bytes synchronously at the delete site; a
+ * writer that adds an attachment after collection must fail the pass instead of losing it.
+ */
+function createLegacyReferenceSafetyAuthority(
+  validatedRaw: string | null,
+): DraftReferenceSafetyAuthority {
+  return {
+    assertCurrent: () => {
+      if (isWeb && typeof window !== "undefined") {
+        let currentRaw: string | null;
+        try {
+          currentRaw = readCurrentWebDraftRaw(LEGACY_DRAFT_PERSISTENCE_KEY);
+        } catch (error) {
+          throw new Error(
+            `Legacy draft storage could not be re-read; preserving attachment bytes (${error instanceof Error ? error.message : String(error)}).`,
+            { cause: error },
+          );
+        }
+        if (currentRaw !== validatedRaw) {
+          throw new Error(
+            "Legacy draft storage changed; preserving attachment bytes until its references are recollected.",
+          );
+        }
+        return;
+      }
+      if (legacyReferenceError) throw legacyReferenceError;
+      if (legacySourceRaw !== validatedRaw) {
+        throw new Error(
+          "Legacy draft storage changed; preserving attachment bytes until its references are recollected.",
+        );
+      }
     },
-  }),
-);
+  };
+}
+
+/**
+ * Initialize the candidate key only when it is still absent. The web path runs both the
+ * re-read and the conditional write synchronously in one task while the raw-write lock is
+ * held; native uses the same lock's serialized fallback. Legacy bytes are never touched.
+ */
+async function initializeCandidateDraftIfAbsent(
+  name: string,
+  envelope: string,
+): Promise<"initialized" | "already-present"> {
+  if (isWeb && typeof window !== "undefined") {
+    const storage = (
+      globalThis as {
+        localStorage?: {
+          getItem: (key: string) => string | null;
+          setItem: (key: string, value: string) => void;
+        };
+      }
+    ).localStorage;
+    if (storage) {
+      if (storage.getItem(name) !== null) return "already-present";
+      storage.setItem(name, envelope);
+      return "initialized";
+    }
+  }
+  if ((await AsyncStorage.getItem(name)) !== null) return "already-present";
+  await AsyncStorage.setItem(name, envelope);
+  return "initialized";
+}
+
+const bridgedDraftStorage: typeof candidateDraftStorage = {
+  async getItem(name) {
+    const current = await candidateDraftStorage.getItem(name);
+    if (current || candidateDraftStorage.getWriteBlockError()) {
+      if (current) candidateDraftInitialized = true;
+      if (current && !candidateDraftStorage.getWriteBlockError()) {
+        // A peer completed the one-time bootstrap. This tab's earlier transient read failure
+        // no longer needs to keep ordinary candidate writes closed.
+        legacyBootstrapError = null;
+        legacySourceFatalError = null;
+      }
+      // Never put a legacy read on the hydration finalizer's critical path. GC awaits the
+      // source before admitting deletion.
+      void refreshLegacyDraftSource().finally(scheduleAttachmentGc);
+      return current;
+    }
+
+    // The candidate key is absent here. A fatal legacy source now belongs to the pending
+    // bootstrap and must close the barrier; an initialized candidate ignores it for writes.
+    candidateDraftInitialized = false;
+    // Read and migrate legacy bytes before taking the raw-write lock so a slow or failing
+    // legacy read never blocks an actual candidate save. The lock then covers only the final
+    // re-read and conditional first write.
+    await refreshLegacyDraftSource();
+    return withCandidateDraftRawWriteLock(async () => {
+      // A peer may have initialized or saved while this tab was reading legacy bytes.
+      const lockedCurrent = await candidateDraftStorage.getItem(name);
+      if (lockedCurrent || candidateDraftStorage.getWriteBlockError()) {
+        if (lockedCurrent) candidateDraftInitialized = true;
+        if (lockedCurrent && !candidateDraftStorage.getWriteBlockError()) {
+          legacyBootstrapError = null;
+          legacySourceFatalError = null;
+        }
+        return lockedCurrent;
+      }
+      const bootstrapped = currentLegacyDraftSource();
+      if (!bootstrapped) {
+        if (legacyReferenceError) legacyBootstrapError = legacyReferenceError;
+        return null;
+      }
+      const envelope = JSON.stringify({ state: bootstrapped, version: DRAFT_STORE_VERSION });
+      try {
+        await initializeCandidateDraftIfAbsent(name, envelope);
+        legacyBootstrapError = null;
+      } catch (error) {
+        legacyBootstrapError = bootstrapFailure(
+          `Legacy draft bootstrap could not be saved; preserving legacy bytes without replacement (${error instanceof Error ? error.message : String(error)}).`,
+        );
+        return null;
+      }
+      const result = await candidateDraftStorage.getItem(name);
+      if (result) candidateDraftInitialized = true;
+      return result;
+    });
+  },
+  setItem(name, value) {
+    const blocked = candidateDraftInitialized
+      ? null
+      : (legacyBootstrapError ?? legacySourceFatalError);
+    if (blocked) return Promise.reject(blocked);
+    return Promise.resolve(candidateDraftStorage.setItem(name, value)).then(() => {
+      candidateDraftInitialized = true;
+      return undefined;
+    });
+  },
+  removeItem(name) {
+    const blocked = candidateDraftInitialized
+      ? null
+      : (legacyBootstrapError ?? legacySourceFatalError);
+    if (blocked) return Promise.reject(blocked);
+    return Promise.resolve(candidateDraftStorage.removeItem(name)).then(() => {
+      candidateDraftInitialized = false;
+      return undefined;
+    });
+  },
+  // Keep a transient legacy-read/bootstrap write failure out of the candidate hydration durability
+  // barrier so a later unchanged-source refresh can revalidate and recover in the same session.
+  // A malformed/future/unmigratable legacy source stays fatal while the candidate key is absent:
+  // its bytes may hide attachment references, so the barrier and ordinary writes remain closed.
+  // Once the candidate key is initialized it is authoritative; the legacy fatality still keeps
+  // blob GC closed through legacyReferenceError, but must not block fresh candidate text.
+  getWriteBlockError: () => {
+    const candidateError = candidateDraftStorage.getWriteBlockError();
+    if (candidateDraftInitialized) return candidateError;
+    return legacySourceFatalError ?? candidateError;
+  },
+  getReferenceSafetyError: (name) => candidateDraftStorage.getReferenceSafetyError(name),
+  getReferenceSafetyAuthority: (name) => candidateDraftStorage.getReferenceSafetyAuthority(name),
+  markReferenceHydrationComplete: (name) =>
+    candidateDraftStorage.markReferenceHydrationComplete(name),
+  markReferenceHydrationFailed: (name, error) =>
+    candidateDraftStorage.markReferenceHydrationFailed(name, error),
+};
+const draftPersistStorage = createDraftPersistStorage(bridgedDraftStorage);
 
 export function flushDraftPersistStorage(): Promise<void> {
   return draftPersistStorage?.flush() ?? Promise.resolve();
@@ -446,15 +778,44 @@ async function runAttachmentGc(): Promise<void> {
   }
 }
 
+async function collectRecoveryAttachmentReferences(): Promise<Set<string>> {
+  const recoveryStore = getSubmissionRecoveryStore();
+  // Unknown records may still own attachment references. Fetching all of them
+  // is the only safe reference view when one is unreadable, so fail closed and
+  // preserve every blob instead of guessing which reference disappeared.
+  const unreadableRecoveryRecords = await recoveryStore.listUnreadable();
+  if (unreadableRecoveryRecords.length > 0) {
+    throw new Error(
+      `Submission recovery has ${unreadableRecoveryRecords.length} unreadable record(s); attachment deletion stays closed.`,
+    );
+  }
+  const referencedIds = new Set<string>();
+  let afterId: string | undefined;
+  do {
+    const page = await recoveryStore.listRetainedPage({ afterId, limit: 200 });
+    for (const id of collectRecoveryAttachmentIds(page.records)) {
+      referencedIds.add(id);
+    }
+    afterId = page.nextAfterId ?? undefined;
+  } while (afterId !== undefined);
+  return referencedIds;
+}
+
 async function collectLifecycleAttachmentReferences(): Promise<AttachmentReferenceSnapshot> {
   if (!draftPersistStorage) {
     throw new Error(
       "Draft persistence is unavailable; preserving attachment bytes until references can be proven.",
     );
   }
+  await refreshLegacyDraftSource();
+  if (legacyReferenceError) throw legacyReferenceError;
   const authority = draftPersistStorage.getReferenceSafetyAuthority(DRAFT_PERSISTENCE_KEY);
+  const legacyRawAtStart = legacySourceRaw ?? null;
   const referencedIds = new Set<string>();
   for (const id of useDraftStore.getState().collectActiveAttachmentIds()) {
+    referencedIds.add(id);
+  }
+  for (const id of legacySource?.references ?? []) {
     referencedIds.add(id);
   }
   for (const id of collectRetainedAttachmentIds()) {
@@ -489,30 +850,23 @@ async function collectLifecycleAttachmentReferences(): Promise<AttachmentReferen
     }
   }
 
-  const recoveryStore = getSubmissionRecoveryStore();
-  // Unknown records may still own attachment references. Fetching all of them
-  // is the only safe reference view when one is unreadable, so fail closed and
-  // preserve every blob instead of guessing which reference disappeared.
-  const unreadableRecoveryRecords = await recoveryStore.listUnreadable();
-  if (unreadableRecoveryRecords.length > 0) {
-    throw new Error(
-      `Submission recovery has ${unreadableRecoveryRecords.length} unreadable record(s); attachment deletion stays closed.`,
-    );
+  for (const id of await collectRecoveryAttachmentReferences()) {
+    referencedIds.add(id);
   }
-  let afterId: string | undefined;
-  do {
-    const page = await recoveryStore.listRetainedPage({ afterId, limit: 200 });
-    for (const id of collectRecoveryAttachmentIds(page.records)) {
-      referencedIds.add(id);
-    }
-    afterId = page.nextAfterId ?? undefined;
-  } while (afterId !== undefined);
   // `listUnreadable()` and the paged reads are external durable-store awaits.
   // A new hydrate may have started (or even completed) while they ran, so this
   // exact snapshot cannot authorize deletion until its original generation
-  // still proves current.
+  // still proves current. The legacy source is outside that generation: if its
+  // bytes changed while pages were read, its old reference set is incomplete.
+  const legacyAuthority = await revalidateLegacyReferencesForDeletion(legacyRawAtStart);
   authority.assertCurrent();
-  return { referencedIds, assertCurrent: authority.assertCurrent };
+  return {
+    referencedIds,
+    assertCurrent: () => {
+      authority.assertCurrent();
+      legacyAuthority.assertCurrent();
+    },
+  };
 }
 
 function collectStreamUserImageIds(
@@ -1209,7 +1563,9 @@ export const useDraftStore = create<DraftStore>()(
       },
 
       collectActiveAttachmentIds: () => {
-        return Array.from(collectReferencedAttachmentIdsFromState(get()).values());
+        const ids = collectReferencedAttachmentIdsFromState(get());
+        for (const id of legacySource?.references ?? []) ids.add(id);
+        return Array.from(ids.values());
       },
     }),
     {
@@ -1261,9 +1617,10 @@ function parsePersistedDraftEnvelope(rawValue: string | null): DraftStoreState |
 }
 
 /**
- * Merges a serialized `paseo-drafts` payload written by another window/tab into
- * this window's draft store so drafts and their active attachment references stay
- * intact even if the originating window closes.
+ * Merges a serialized candidate-envelope payload written by another window/tab
+ * into this window's draft store so drafts and their active attachment references
+ * stay intact even if the originating window closes. Legacy-key writes are not
+ * merged after bootstrap; see the one-way import contract above.
  */
 export function applyPersistedDraftStorageUpdate(rawValue: string | null): boolean {
   const incoming = parsePersistedDraftEnvelope(rawValue);
@@ -1321,9 +1678,13 @@ export function applyPersistedDraftStorageUpdate(rawValue: string | null): boole
 
 if (isWeb && typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("storage", (event) => {
-    if (event.key !== DRAFT_STORE_STORAGE_KEY) {
+    if (event.key === LEGACY_DRAFT_PERSISTENCE_KEY) {
+      // Do not merge legacy state into the candidate key. Refresh its attachment references so an
+      // old editor that keeps writing cannot have those bytes collected.
+      void refreshLegacyDraftSource().finally(scheduleAttachmentGc);
       return;
     }
+    if (event.key !== DRAFT_STORE_STORAGE_KEY) return;
     applyPersistedDraftStorageUpdate(event.newValue);
   });
   window.addEventListener("pagehide", () => {

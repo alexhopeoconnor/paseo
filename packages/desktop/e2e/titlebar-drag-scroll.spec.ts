@@ -106,10 +106,7 @@ function measureParkedBrowserAppRegions(): string[] {
 test("scrolled panes, settings, and parked browser surfaces emit no window regions while titlebar controls stay clickable", async ({
   page,
 }) => {
-  const workspace = await seedWorkspace({
-    repoPrefix: "titlebar-drag-wide-",
-    repo: { files: [{ path: "src/index.ts", content: "export const value = 1;\n" }] },
-  });
+  const workspace = await seedWorkspace({ repoPrefix: "titlebar-drag-wide-" });
   try {
     writeFileSync(path.join(workspace.repoPath, "changed.txt"), "changed\n");
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -129,9 +126,11 @@ test("scrolled panes, settings, and parked browser surfaces emit no window regio
       await expectNoWindowRegions(
         page.getByTestId("file-explorer-tree-scroll").filter({ visible: true }).first(),
       );
-      await page.getByPlaceholder("Search files").filter({ visible: true }).first().fill("index");
+      await page.getByPlaceholder("Search files").filter({ visible: true }).first().fill("README");
       const results = page.getByTestId("file-filter-results").filter({ visible: true }).first();
-      await expect(results.getByText("index.ts", { exact: true })).toBeVisible({ timeout: 30_000 });
+      await expect(results.getByText("README.md", { exact: true })).toBeVisible({
+        timeout: 30_000,
+      });
       await expectNoWindowRegions(results);
 
       await openChangesPanel(page);

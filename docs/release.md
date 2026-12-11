@@ -325,6 +325,16 @@ checks must be repeated with the final artifact. The plugin builder can archive 
 checkout at the exact signed lock commit, so accepted artifacts never depend on dirty
 or untracked source and a reviewed plugin commit need not be pushed merely to build it.
 
+### v0.21.1 workstation draft migration
+
+The first candidate startup imports supported drafts into `paseo-drafts-owned`.
+Keep the legacy `paseo-drafts` key, the new key, the recovery database and the
+attachment store together in each origin backup. A legacy window can continue
+editing its own copy after the import. Compare both copies before restoring
+post-upgrade work. The older reader needs a compatible recovery database. Rehearse
+the import and verify attempt IDs, queued work and attachment availability from a
+copy before switching any host back.
+
 ### v0.19 state transition
 
 The workstation v0.19 daemon owns timelines and queued messages in `paseo.db`.

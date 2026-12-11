@@ -9,6 +9,7 @@ import {
   hydrateStreamState,
   mergeToolCallDetail,
   reduceStreamUpdate,
+  replaceWithCanonicalStream,
   streamTimelineItemIdentity,
   type AgentToolCallItem,
   type StreamItem,
@@ -1037,6 +1038,73 @@ describe("stream reducer canonical tool calls", () => {
     ]);
     expect(messages.map((message) => message.messageId)).toEqual([messageId, messageId]);
     expect(new Set(messages.map((message) => message.id)).size).toBe(2);
+  });
+
+  it("keeps replacement assistant row ids unique when history ends before a live continuation", () => {
+    const messageId = "msg-replacement-resumed";
+    const canonical = hydrateStreamState(
+      [
+        {
+          event: assistantTimeline("Before the tool.", "codex", messageId),
+          timestamp: new Date("2025-01-01T10:03:00Z"),
+          timelineCursor: { epoch: "epoch-1", seq: 10, anchorSeq: 2 },
+        },
+        {
+          event: canonicalToolTimeline({
+            provider: "codex",
+            callId: "tool-after-replacement-prefix",
+            name: "shell",
+            status: "completed",
+          }),
+          timestamp: new Date("2025-01-01T10:03:01Z"),
+          timelineCursor: { epoch: "epoch-1", seq: 12, anchorSeq: 11 },
+        },
+      ],
+      { source: "canonical" },
+    );
+    const live = hydrateStreamState(
+      [
+        {
+          event: assistantTimeline("After the tool.", "codex", messageId),
+          timestamp: new Date("2025-01-01T10:03:02Z"),
+          timelineCursor: { epoch: "epoch-1", seq: 30, anchorSeq: 20 },
+        },
+      ],
+      { source: "live" },
+    );
+
+    const replacement = replaceWithCanonicalStream({
+      canonical,
+      previousTail: canonical,
+      previousHead: live,
+      sendingClientMessageIds: [],
+      preserveContinuity: true,
+      canonicalCoverage: { epoch: "epoch-1", endSeq: 15 },
+    });
+
+    const tailAssistant = replacement.tail.find(
+      (item): item is Extract<StreamItem, { kind: "assistant_message" }> =>
+        item.kind === "assistant_message",
+    );
+    const headAssistant = replacement.head[0];
+    invariant(tailAssistant);
+    invariant(headAssistant?.kind === "assistant_message");
+    expect(tailAssistant).toMatchObject({
+      id: messageId,
+      messageId,
+      text: "Before the tool.",
+    });
+    expect(headAssistant).toMatchObject({
+      messageId,
+      text: "After the tool.",
+    });
+    expect(headAssistant.id).not.toBe(messageId);
+    expect(headAssistant.id).toMatch(new RegExp(`^${messageId}:segment:`));
+    expect(headAssistant.timelineCursor).toEqual({ epoch: "epoch-1", seq: 30, anchorSeq: 20 });
+    expect(replacement.tail.map((item) => item.kind)).toEqual(["assistant_message", "tool_call"]);
+    expect(new Set([...replacement.tail, ...replacement.head].map((item) => item.id)).size).toBe(
+      replacement.tail.length + replacement.head.length,
+    );
   });
 
   it("keeps resumed live assistant rows when the turn completes", () => {

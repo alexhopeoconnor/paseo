@@ -1033,7 +1033,16 @@ function settleFromReceipt(
   ) {
     return { status: "mismatch", record };
   }
-  if (record.state === "settled") return { status: "settled", record };
+  // Two windows can receive queue admission and delivery in either order.
+  // Preserve the first acceptance time and keep the strongest observed receipt.
+  if (
+    record.state === "settled" &&
+    (!record.dispatchLease ||
+      record.acceptanceLevel === "delivery-completed" ||
+      record.acceptanceLevel === input.acceptanceLevel)
+  ) {
+    return { status: "settled", record };
+  }
   if (record.state === "retired" || !record.dispatchLease) {
     return { status: "not-dispatched", record };
   }
@@ -1048,8 +1057,8 @@ function settleFromReceipt(
       // Only the daemon receipt proves this level. A local dispatch claim never
       // upgrades queued admission into provider completion.
       acceptanceLevel: input.acceptanceLevel,
-      acceptedAt: input.now,
-      updatedAt: input.now,
+      acceptedAt: record.acceptedAt ?? input.now,
+      updatedAt: Math.max(record.updatedAt, input.now),
     },
   };
 }

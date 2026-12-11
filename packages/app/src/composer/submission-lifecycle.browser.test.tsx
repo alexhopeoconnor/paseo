@@ -171,7 +171,12 @@ import { ComposerEditingSession } from "./editing-session";
 import { useStagedProviderSwitchStore } from "./provider-switch/store";
 import { persistPastedTextAttachment } from "./pasted-text-attachment";
 import { useAgentInputDraft } from "./draft/input-draft";
-import { __setDraftPersistFlushForTests, useDraftStore } from "@/stores/draft-store";
+import {
+  __setDraftPersistFlushForTests,
+  CANDIDATE_DRAFT_PERSISTENCE_KEY,
+  LEGACY_DRAFT_PERSISTENCE_KEY,
+  useDraftStore,
+} from "@/stores/draft-store";
 import { DRAFT_STORE_VERSION } from "@/stores/draft-store/state";
 import { selectAgentTurnPresentation, useSessionStore, type Agent } from "@/stores/session-store";
 import { useWorkspaceAttachmentsStore } from "@/attachments/workspace-attachments-store";
@@ -955,7 +960,7 @@ async function settleReact(): Promise<void> {
 async function syncDraftPersistenceSnapshot(): Promise<void> {
   const state = useDraftStore.getState();
   localStorage.setItem(
-    "paseo-drafts",
+    CANDIDATE_DRAFT_PERSISTENCE_KEY,
     JSON.stringify({
       version: DRAFT_STORE_VERSION,
       state: { drafts: state.drafts, createModalDraft: state.createModalDraft },
@@ -1016,10 +1021,13 @@ function pasteFile(container: HTMLElement, file: File): ClipboardEvent {
   const clipboardData = new DataTransfer();
   clipboardData.items.add(file);
   const event = new ClipboardEvent("paste", {
-    clipboardData,
     bubbles: true,
     cancelable: true,
   });
+  // Firefox ignores ClipboardEventInit.clipboardData; Chromium honors it.
+  // Attach the same real DataTransfer explicitly so both browsers exercise
+  // the product's actual paste listener and file classification.
+  Object.defineProperty(event, "clipboardData", { value: clipboardData });
   act(() => textarea.dispatchEvent(event));
   return event;
 }
@@ -1030,10 +1038,11 @@ function pasteText(container: HTMLElement, text: string): ClipboardEvent {
   const clipboardData = new DataTransfer();
   clipboardData.setData("text/plain", text);
   const event = new ClipboardEvent("paste", {
-    clipboardData,
     bubbles: true,
     cancelable: true,
   });
+  // See pasteFile(): Firefox needs the real DataTransfer attached explicitly.
+  Object.defineProperty(event, "clipboardData", { value: clipboardData });
   act(() => textarea.dispatchEvent(event));
   return event;
 }
@@ -1067,7 +1076,8 @@ beforeEach(() => {
     textReplacementRequestByDraftKey: {},
     attachmentFocusRequestByDraftKey: {},
   });
-  localStorage.removeItem("paseo-drafts");
+  localStorage.removeItem(CANDIDATE_DRAFT_PERSISTENCE_KEY);
+  localStorage.removeItem(LEGACY_DRAFT_PERSISTENCE_KEY);
   useSessionStore.getState().clearSession("server");
   useWorkspaceAttachmentsStore.setState({ attachmentsByScope: {} });
 });

@@ -70,11 +70,17 @@ function runSequence(invocations) {
   return exitCode;
 }
 
-async function runBrowserShards() {
+function shardReportArgs(directory, name) {
+  if (!directory) return [];
+  return ["--reporter=default", "--reporter=blob", "--outputFile", join(directory, name)];
+}
+
+async function runBrowserShards(reportDirectory) {
   const invocations = Array.from({ length: BROWSER_SHARDS }, (_, index) => [
     "--project",
     "browser",
     `--shard=${index + 1}/${BROWSER_SHARDS}`,
+    ...shardReportArgs(reportDirectory, `browser-${index + 1}.json`),
   ]);
 
   if (!process.env.CI) {
@@ -113,9 +119,22 @@ const args = process.argv.slice(2);
 let exitCode = 0;
 
 if (args.length === 0) {
-  const unitExit = runVitestSync(["--project", "unit"]);
-  const browserExit = await runBrowserShards();
-  exitCode = unitExit !== 0 ? unitExit : browserExit;
+  const outputFile = process.env.PASEO_APP_TEST_REPORT;
+  const directory = outputFile && mkdtempSync(join(tmpdir(), "paseo-app-test-reports-"));
+  try {
+    const unitExit = runVitestSync([
+      "--project",
+      "unit",
+      ...shardReportArgs(directory, "unit.json"),
+    ]);
+    const browserExit = await runBrowserShards(directory);
+    const reportExit = directory
+      ? runVitestSync(["--mergeReports", directory, "--reporter=json", "--outputFile", outputFile])
+      : 0;
+    exitCode = unitExit || browserExit || reportExit;
+  } finally {
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  }
 } else if (args.length === 2 && args[0] === "--project" && args[1] === "browser") {
   exitCode = await runBrowserShards();
 } else {

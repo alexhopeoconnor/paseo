@@ -120,7 +120,7 @@ export async function installDurableCreationProbe(
 }
 
 export const CREATION_ATTEMPTS_STORAGE_KEY = "@paseo:creation-attempts";
-export const DRAFT_STORAGE_KEY = "paseo-drafts";
+export const DRAFT_STORAGE_KEY = "paseo-drafts-owned";
 
 export interface PersistedCreationAttempt {
   id: string;

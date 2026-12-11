@@ -522,6 +522,7 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
         clientRequests.set(request.type, requests);
       }
       if (request?.type === heldClientRequestType) {
+        heldClientRequestType = null;
         heldClientRequest = { server, frames: assembled.frames };
         resolveHeldClientRequest?.();
         resolveHeldClientRequest = null;

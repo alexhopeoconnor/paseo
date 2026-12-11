@@ -1654,10 +1654,22 @@ async function smokeComposerRepeatAcceptance({
       ).length === 2,
   });
 
-  // Create the broken binding in this smoke origin only, using the active draft
-  // written by the production editor. Preserve the two confirmed message IDs.
+  // Let the editor flush on navigation before writing the isolated missing-record fixture.
+  // Its pagehide handler can otherwise overwrite a raw localStorage edit during reload.
+  const composerUrl = page.url();
+  const fixtureUrl = new URL("/__paseo_smoke__/seed-draft", composerUrl).href;
+  await page.route(
+    fixtureUrl,
+    (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><title>Draft fixture</title>",
+      }),
+    { times: 1 },
+  );
+  await page.goto(fixtureUrl);
   const broken = await page.evaluate((targetAgentId) => {
-    const key = "paseo-drafts";
+    const key = "paseo-drafts-owned";
     const envelope = JSON.parse(localStorage.getItem(key));
     const target = Object.entries(envelope.state.drafts).find(
       ([name, draft]) =>
@@ -1673,17 +1685,17 @@ async function smokeComposerRepeatAcceptance({
     draft.version += 1;
     draft.updatedAt = Date.now();
     localStorage.setItem(key, JSON.stringify(envelope));
-    return { draftKey, occurrence: draft.draftOccurrenceKey, missingId: id };
+    return { key, draftKey, occurrence: draft.draftOccurrenceKey, missingId: id };
   }, agentId);
 
-  await page.reload();
+  await page.goto(composerUrl);
   await page.getByTestId("composer-submission-checkpoint-unresolved").waitFor();
   await page.getByRole("button", { name: "Start a fresh draft", exact: true }).click();
   await waitForCondition({
     label: "fresh draft occurrence durably detached",
     condition: () =>
-      page.evaluate(({ draftKey, occurrence }) => {
-        const draft = JSON.parse(localStorage.getItem("paseo-drafts")).state.drafts[draftKey];
+      page.evaluate(({ key, draftKey, occurrence }) => {
+        const draft = JSON.parse(localStorage.getItem(key)).state.drafts[draftKey];
         return (
           draft.lifecycle === "active" &&
           !!draft.draftOccurrenceKey &&
@@ -1697,8 +1709,8 @@ async function smokeComposerRepeatAcceptance({
     label: "replacement draft text persisted",
     condition: () =>
       page.evaluate(
-        ({ draftKey }) =>
-          JSON.parse(localStorage.getItem("paseo-drafts")).state.drafts[draftKey].input.text ===
+        ({ key, draftKey }) =>
+          JSON.parse(localStorage.getItem(key)).state.drafts[draftKey].input.text ===
           "Fresh input after clearing a broken checkpoint",
         broken,
       ),

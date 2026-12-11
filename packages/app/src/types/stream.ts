@@ -685,6 +685,44 @@ function reconcileReplacementHeadAgainstTail(
   };
 }
 
+/**
+ * A live assistant can be a newer continuation of a message that canonical
+ * history already placed before an intervening tool call. Both rows are real
+ * and must stay ordered, but they may not share a row id: React keys and row
+ * addressability are keyed by id. Give the live continuation the same segment
+ * identity the incremental reducer already uses for a resumed assistant.
+ */
+function disambiguateReplacementHeadIds(
+  tail: readonly StreamItem[],
+  head: StreamItem[],
+): StreamItem[] {
+  if (head.length === 0) return head;
+  if (!head.some((item) => item.kind === "assistant_message")) return head;
+  const tailIds = new Set(tail.map((item) => item.id));
+  if (!head.some((item) => item.kind === "assistant_message" && tailIds.has(item.id))) {
+    return head;
+  }
+  const state = [...tail, ...head];
+  const reservedIds = new Set(head.map((item) => item.id));
+  return head.map((item) => {
+    if (item.kind !== "assistant_message" || !tailIds.has(item.id)) return item;
+    let id = createAssistantItemId(
+      state,
+      item.messageId,
+      item.text.trim() || item.text,
+      item.timestamp,
+      reservedIds,
+    );
+    let suffix = 1;
+    while (reservedIds.has(id)) {
+      id = `${id}:${suffix.toString(36)}`;
+      suffix += 1;
+    }
+    reservedIds.add(id);
+    return id === item.id ? item : { ...item, id };
+  });
+}
+
 function preserveReplacementHead(
   tail: StreamItem[],
   currentHead: StreamItem[],
@@ -904,6 +942,7 @@ export function replaceWithCanonicalStream(
   );
   return {
     ...replacement,
+    head: disambiguateReplacementHeadIds(replacement.tail, replacement.head),
     acknowledgedClientMessageIds: [...acknowledgedClientMessageIds],
     ...(deferredCanonicalItems.length > 0 ? { deferredCanonicalItems } : {}),
   };

@@ -6,6 +6,19 @@ import type {
   SaveAttachmentInput,
 } from "@/attachments/types";
 
+const CANDIDATE_KEY = "paseo-drafts-owned";
+const LEGACY_KEY = "paseo-drafts";
+
+const lateLegacyAttachment: AttachmentMetadata = {
+  id: "late-legacy-draft-attachment",
+  mimeType: "text/plain",
+  storageType: "web-indexeddb",
+  storageKey: "attachments/late-legacy-draft-attachment",
+  createdAt: 0,
+  fileName: null,
+  byteSize: 24,
+};
+
 const agedAttachment: AttachmentMetadata = {
   id: "aged-future-draft-paste",
   mimeType: "text/plain",
@@ -161,6 +174,26 @@ function currentEnvelopeWithAttachment(): string {
   });
 }
 
+function legacyEnvelopeWithAttachments(attachments: readonly AttachmentMetadata[]): string {
+  return JSON.stringify({
+    state: {
+      drafts: {
+        "agent:legacy:owner": {
+          input: {
+            text: "",
+            attachments: attachments.map((metadata) => ({ kind: "image", metadata })),
+          },
+          lifecycle: "active",
+          updatedAt: 1,
+          version: 1,
+        },
+      },
+      createModalDraft: null,
+    },
+    version: 9,
+  });
+}
+
 function supportedEmptyEnvelope(): string {
   return JSON.stringify({
     state: {
@@ -196,13 +229,18 @@ function legacyModalEnvelope(version = 9): string {
 }
 
 function createAgedAttachmentStore(
-  input: { failSave?: boolean; deferSave?: boolean } = {},
+  input: {
+    failSave?: boolean;
+    deferSave?: boolean;
+    trackedAttachments?: readonly AttachmentMetadata[];
+  } = {},
 ): AttachmentStore & {
   deletedIds: string[];
   garbageCollectionReferenceSnapshots: string[][];
   saveSources: SaveAttachmentInput["source"]["kind"][];
   saveStarted: Promise<void>;
   releaseSave: () => void;
+  setOnGarbageCollect: (hook: (() => void) | null) => void;
 } {
   const deletedIds: string[] = [];
   const garbageCollectionReferenceSnapshots: string[][] = [];
@@ -216,6 +254,8 @@ function createAgedAttachmentStore(
     releaseSave = resolve;
   });
   let didStartSave = false;
+  let onGarbageCollect: (() => void) | null = null;
+  const trackedAttachments = input.trackedAttachments ?? [agedAttachment];
 
   return {
     storageType: "web-indexeddb",
@@ -224,6 +264,9 @@ function createAgedAttachmentStore(
     saveSources,
     saveStarted,
     releaseSave,
+    setOnGarbageCollect(hook) {
+      onGarbageCollect = hook;
+    },
     async save(value) {
       saveSources.push(value.source.kind);
       if (!didStartSave) {
@@ -250,10 +293,17 @@ function createAgedAttachmentStore(
     async delete({ attachment }) {
       deletedIds.push(attachment.id);
     },
-    async garbageCollect({ referencedIds }) {
+    async garbageCollect({ referencedIds, assertCurrent }) {
+      if (onGarbageCollect) {
+        // Emulate the real store's delete-site recheck after a writer changes the source.
+        onGarbageCollect();
+        assertCurrent?.();
+      }
       garbageCollectionReferenceSnapshots.push([...referencedIds]);
-      if (!referencedIds.has(agedAttachment.id)) {
-        deletedIds.push(agedAttachment.id);
+      for (const attachment of trackedAttachments) {
+        if (!referencedIds.has(attachment.id)) {
+          deletedIds.push(attachment.id);
+        }
       }
     },
   };
@@ -261,7 +311,11 @@ function createAgedAttachmentStore(
 
 let clearAttachmentStore: (() => void) | null = null;
 
-async function createHarness(input?: { failSave?: boolean; deferSave?: boolean }) {
+async function createHarness(input?: {
+  failSave?: boolean;
+  deferSave?: boolean;
+  trackedAttachments?: readonly AttachmentMetadata[];
+}) {
   // Each case needs its own Zustand/persistence module state: a future or
   // failed migration deliberately latches that state for its whole session.
   installWebRawStorage();
@@ -385,7 +439,7 @@ describe("draft attachment retention when persisted references are unknown", () 
 
     beforeEach(async () => {
       asyncStorage.set(
-        "paseo-drafts",
+        LEGACY_KEY,
         JSON.stringify({
           state: {
             drafts: {
@@ -420,7 +474,7 @@ describe("draft attachment retention when persisted references are unknown", () 
         submissionCheckpointId: checkpointId,
         draftOccurrenceKey: expect.any(String),
       });
-      const persisted = JSON.parse(asyncStorage.get("paseo-drafts") ?? "{}");
+      const persisted = JSON.parse(asyncStorage.get(CANDIDATE_KEY) ?? "{}");
       expect(persisted.version).toBe(9);
       expect(persisted.state.drafts[draftKey]).toEqual(migrated);
       expect(attachmentStore.deletedIds).toEqual([]);
@@ -440,7 +494,7 @@ describe("draft attachment retention when persisted references are unknown", () 
       expect(bound?.submissionCheckpointId).toBe("next-checkpoint");
       await flushDraftPersistStorageOrThrow();
 
-      const afterBinding = JSON.parse(asyncStorage.get("paseo-drafts") ?? "{}");
+      const afterBinding = JSON.parse(asyncStorage.get(CANDIDATE_KEY) ?? "{}");
       expect(afterBinding.state.drafts[nextDraftKey].submissionCheckpointId).toBe(
         "next-checkpoint",
       );
@@ -457,7 +511,7 @@ describe("draft attachment retention when persisted references are unknown", () 
       // The import starts automatic hydration, so seed the exact source before
       // creating the session-latched harness. Its finite hook budget keeps
       // dynamic module setup outside the retention assertion budget.
-      asyncStorage.set("paseo-drafts", raw);
+      asyncStorage.set(CANDIDATE_KEY, raw);
       harness = await createHarness();
     }, 10_000);
 
@@ -490,7 +544,7 @@ describe("draft attachment retention when persisted references are unknown", () 
       // empty set would erase this old attachment in the recording store.
       expect(attachmentStore.garbageCollectionReferenceSnapshots).toEqual([]);
       expect(attachmentStore.deletedIds).toEqual([]);
-      expect(asyncStorage.get("paseo-drafts")).toBe(raw);
+      expect(asyncStorage.get(CANDIDATE_KEY)).toBe(raw);
 
       // The same reference uncertainty must fail closed in the legacy direct
       // delete path, which is still used by Composer Discard/pill removal.
@@ -501,7 +555,7 @@ describe("draft attachment retention when persisted references are unknown", () 
   });
 
   it("aborts automatic GC when a delayed recovery read overlaps a future rehydrate", async () => {
-    asyncStorage.set("paseo-drafts", supportedEmptyEnvelope());
+    asyncStorage.set(CANDIDATE_KEY, supportedEmptyEnvelope());
     const { attachmentStore, scheduleAttachmentGarbageCollection, useDraftStore } =
       await createHarness();
     await establishSafeHydration({ attachmentStore });
@@ -522,7 +576,7 @@ describe("draft attachment retention when persisted references are unknown", () 
     await recoveryStarted.promise;
 
     const raw = futureEnvelope();
-    asyncStorage.set("paseo-drafts", raw);
+    asyncStorage.set(CANDIDATE_KEY, raw);
     const futureReadStarted = deferred<void>();
     const releaseFutureRead = deferred<string | null>();
     controls.read = async () => {
@@ -548,12 +602,123 @@ describe("draft attachment retention when persisted references are unknown", () 
 
     expect(attachmentStore.garbageCollectionReferenceSnapshots).toEqual([]);
     expect(attachmentStore.deletedIds).toEqual([]);
-    expect(asyncStorage.get("paseo-drafts")).toBe(raw);
+    expect(asyncStorage.get(CANDIDATE_KEY)).toBe(raw);
+  });
+
+  it("rejects deletion when a legacy writer adds an attachment while recovery pages are held", async () => {
+    const legacyRaw = legacyEnvelopeWithAttachments([agedAttachment]);
+    asyncStorage.set(LEGACY_KEY, legacyRaw);
+    const { attachmentStore, scheduleAttachmentGarbageCollection } = await createHarness({
+      trackedAttachments: [agedAttachment, lateLegacyAttachment],
+    });
+    await establishSafeHydration({ attachmentStore });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const recoveryStarted = deferred<void>();
+    const releaseRecovery = deferred<unknown[]>();
+    let recoveryReads = 0;
+    controls.recoveryList = async () => {
+      recoveryReads += 1;
+      if (recoveryReads === 1) {
+        recoveryStarted.resolve();
+        return await releaseRecovery.promise;
+      }
+      return [];
+    };
+
+    scheduleAttachmentGarbageCollection();
+    await recoveryStarted.promise;
+
+    // The still-open 0.19 window adds a new attachment reference after the candidate already
+    // collected the old legacy reference set.
+    const updatedRaw = legacyEnvelopeWithAttachments([agedAttachment, lateLegacyAttachment]);
+    asyncStorage.set(LEGACY_KEY, updatedRaw);
+    releaseRecovery.resolve([]);
+    await waitForWarning(
+      warn,
+      "Attachment garbage collection reference retention failed",
+      "legacy attachment added during recovery pages",
+    );
+
+    expect(attachmentStore.deletedIds).toEqual([]);
+    expect(asyncStorage.get(LEGACY_KEY)).toBe(updatedRaw);
+
+    // The next pass must recollect the new legacy reference, not delete it for being absent from
+    // the stale snapshot.
+    controls.recoveryList = async () => [];
+    scheduleAttachmentGarbageCollection();
+    await waitForFinalization(
+      () =>
+        attachmentStore.garbageCollectionReferenceSnapshots
+          .flat()
+          .includes(lateLegacyAttachment.id),
+      "late legacy attachment recollected",
+    );
+    expect(attachmentStore.deletedIds).toEqual([]);
+  });
+
+  it("rejects the delete-site recheck when a legacy writer adds an attachment after collection", async () => {
+    asyncStorage.set(LEGACY_KEY, legacyEnvelopeWithAttachments([agedAttachment]));
+    const { attachmentStore, scheduleAttachmentGarbageCollection } = await createHarness({
+      trackedAttachments: [agedAttachment, lateLegacyAttachment],
+    });
+    await establishSafeHydration({ attachmentStore });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const updatedRaw = legacyEnvelopeWithAttachments([agedAttachment, lateLegacyAttachment]);
+    attachmentStore.setOnGarbageCollect(() => {
+      asyncStorage.set(LEGACY_KEY, updatedRaw);
+    });
+
+    scheduleAttachmentGarbageCollection();
+    await waitForWarning(
+      warn,
+      "Attachment garbage collection reference retention failed",
+      "legacy attachment added before delete-site recheck",
+    );
+
+    expect(attachmentStore.deletedIds).toEqual([]);
+    expect(asyncStorage.get(LEGACY_KEY)).toBe(updatedRaw);
+  });
+
+  it("persists candidate text while malformed legacy bytes keep blob GC closed", async () => {
+    asyncStorage.set(CANDIDATE_KEY, supportedEmptyEnvelope());
+    const malformedLegacy = "{malformed legacy";
+    asyncStorage.set(LEGACY_KEY, malformedLegacy);
+    const {
+      attachmentStore,
+      scheduleAttachmentGarbageCollection,
+      useDraftStore,
+      flushDraftPersistStorageOrThrow,
+    } = await createHarness();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    scheduleAttachmentGarbageCollection();
+    await waitForWarning(
+      warn,
+      "Attachment garbage collection reference retention failed",
+      "malformed legacy GC guard",
+    );
+
+    // The initialized candidate key is authoritative for draft text even though the malformed
+    // legacy source still keeps destructive attachment cleanup closed.
+    useDraftStore.getState().saveDraftInput({
+      draftKey: "agent:candidate:owner",
+      draft: { text: "fresh candidate text", attachments: [] },
+    });
+    await expect(flushDraftPersistStorageOrThrow()).resolves.toBeUndefined();
+    expect(useDraftStore.getState().getDraftInput("agent:candidate:owner")?.text).toBe(
+      "fresh candidate text",
+    );
+    expect(
+      JSON.parse(asyncStorage.get(CANDIDATE_KEY) ?? "{}").state.drafts["agent:candidate:owner"]
+        .input.text,
+    ).toBe("fresh candidate text");
+    expect(asyncStorage.get(LEGACY_KEY)).toBe(malformedLegacy);
+    expect(attachmentStore.deletedIds).toEqual([]);
   });
 
   it("does not reschedule source-driven GC when empty drafts need no pruning", async () => {
     const raw = supportedEmptyEnvelope();
-    asyncStorage.set("paseo-drafts", raw);
+    asyncStorage.set(CANDIDATE_KEY, raw);
     const { attachmentStore } = await createHarness();
 
     await waitForFinalization(
@@ -572,11 +737,11 @@ describe("draft attachment retention when persisted references are unknown", () 
 
     expect(attachmentStore.garbageCollectionReferenceSnapshots).toHaveLength(collectorsAtHandoff);
     expect(controls.writes).toBe(writesAtHandoff);
-    expect(asyncStorage.get("paseo-drafts")).toBe(raw);
+    expect(asyncStorage.get(CANDIDATE_KEY)).toBe(raw);
   });
 
   it("refuses direct deletion when a delayed recovery read overlaps a future rehydrate", async () => {
-    asyncStorage.set("paseo-drafts", supportedEmptyEnvelope());
+    asyncStorage.set(CANDIDATE_KEY, supportedEmptyEnvelope());
     const { attachmentStore, deleteAttachments, useDraftStore } = await createHarness();
     await establishSafeHydration({ attachmentStore });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -591,7 +756,7 @@ describe("draft attachment retention when persisted references are unknown", () 
     await recoveryStarted.promise;
 
     const raw = futureEnvelope();
-    asyncStorage.set("paseo-drafts", raw);
+    asyncStorage.set(CANDIDATE_KEY, raw);
     const futureReadStarted = deferred<void>();
     const releaseFutureRead = deferred<string | null>();
     controls.read = async () => {
@@ -612,11 +777,11 @@ describe("draft attachment retention when persisted references are unknown", () 
     await deletion;
 
     expect(attachmentStore.deletedIds).toEqual([]);
-    expect(asyncStorage.get("paseo-drafts")).toBe(raw);
+    expect(asyncStorage.get(CANDIDATE_KEY)).toBe(raw);
   });
 
   it("invalidates an old collector after a newer valid hydration completes", async () => {
-    asyncStorage.set("paseo-drafts", supportedEmptyEnvelope());
+    asyncStorage.set(CANDIDATE_KEY, supportedEmptyEnvelope());
     const { attachmentStore, scheduleAttachmentGarbageCollection, useDraftStore } =
       await createHarness();
     await establishSafeHydration({ attachmentStore });
@@ -638,7 +803,7 @@ describe("draft attachment retention when persisted references are unknown", () 
     // currently-safe boolean.
     scheduleAttachmentGarbageCollection();
     await recoveryStarted.promise;
-    asyncStorage.set("paseo-drafts", currentEnvelopeWithAttachment());
+    asyncStorage.set(CANDIDATE_KEY, currentEnvelopeWithAttachment());
     await useDraftStore.persist.rehydrate();
     await waitForFinalization(
       () => useDraftStore.getState().collectActiveAttachmentIds().includes(agedAttachment.id),
@@ -660,7 +825,7 @@ describe("draft attachment retention when persisted references are unknown", () 
   });
 
   it("refuses automatic GC when another web tab writes future raw bytes before admission", async () => {
-    asyncStorage.set("paseo-drafts", supportedEmptyEnvelope());
+    asyncStorage.set(CANDIDATE_KEY, supportedEmptyEnvelope());
     const { attachmentStore, scheduleAttachmentGarbageCollection } = await createHarness();
     await establishSafeHydration({ attachmentStore });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -677,7 +842,7 @@ describe("draft attachment retention when persisted references are unknown", () 
     scheduleAttachmentGarbageCollection();
     await recoveryStarted.promise;
     const raw = futureEnvelope();
-    asyncStorage.set("paseo-drafts", raw);
+    asyncStorage.set(CANDIDATE_KEY, raw);
     releaseRecovery.resolve([]);
     await waitForWarning(
       warn,
@@ -687,11 +852,11 @@ describe("draft attachment retention when persisted references are unknown", () 
 
     expect(attachmentStore.garbageCollectionReferenceSnapshots).toEqual([]);
     expect(attachmentStore.deletedIds).toEqual([]);
-    expect(asyncStorage.get("paseo-drafts")).toBe(raw);
+    expect(asyncStorage.get(CANDIDATE_KEY)).toBe(raw);
   });
 
   it("does not accept a different but valid other-tab envelope for an old collector", async () => {
-    asyncStorage.set("paseo-drafts", supportedEmptyEnvelope());
+    asyncStorage.set(CANDIDATE_KEY, supportedEmptyEnvelope());
     const { attachmentStore, scheduleAttachmentGarbageCollection } = await createHarness();
     await establishSafeHydration({ attachmentStore });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -706,7 +871,7 @@ describe("draft attachment retention when persisted references are unknown", () 
     await recoveryStarted.promise;
     // This is syntactically/current-version valid, but only B has hydrated
     // it. It cannot bless A's old empty reference set.
-    asyncStorage.set("paseo-drafts", currentEnvelopeWithAttachment());
+    asyncStorage.set(CANDIDATE_KEY, currentEnvelopeWithAttachment());
     releaseRecovery.resolve([]);
     await waitForWarning(
       warn,
@@ -719,7 +884,7 @@ describe("draft attachment retention when persisted references are unknown", () 
   });
 
   it("invalidates an old collector after its own durable draft write", async () => {
-    asyncStorage.set("paseo-drafts", supportedEmptyEnvelope());
+    asyncStorage.set(CANDIDATE_KEY, supportedEmptyEnvelope());
     const {
       attachmentStore,
       flushDraftPersistStorageOrThrow,
@@ -775,7 +940,7 @@ describe("draft attachment retention when persisted references are unknown", () 
   it.each([8, 9])(
     "canonicalizes a v%s legacy modal image before GC and keeps it visible",
     async (version) => {
-      asyncStorage.set("paseo-drafts", legacyModalEnvelope(version));
+      asyncStorage.set(LEGACY_KEY, legacyModalEnvelope(version));
       const { attachmentStore, useDraftStore } = await createHarness();
 
       await useDraftStore.persist.rehydrate();
@@ -802,7 +967,7 @@ describe("draft attachment retention when persisted references are unknown", () 
       ]);
       expect(attachmentStore.deletedIds).toEqual([]);
 
-      const persisted = JSON.parse(asyncStorage.get("paseo-drafts") ?? "{}");
+      const persisted = JSON.parse(asyncStorage.get(CANDIDATE_KEY) ?? "{}");
       expect(persisted.state.createModalDraft).toMatchObject({
         draftOccurrenceKey: "modal-occurrence",
         input: {
@@ -817,7 +982,7 @@ describe("draft attachment retention when persisted references are unknown", () 
     "preserves v%s legacy modal bytes and blocks GC when attachment migration fails",
     async (version) => {
       const raw = legacyModalEnvelope(version);
-      asyncStorage.set("paseo-drafts", raw);
+      asyncStorage.set(LEGACY_KEY, raw);
       const {
         attachmentStore,
         scheduleAttachmentGarbageCollection,
@@ -838,7 +1003,7 @@ describe("draft attachment retention when persisted references are unknown", () 
       );
 
       expect(useDraftStore.getState().getCreateModalDraft()).toBeNull();
-      expect(asyncStorage.get("paseo-drafts")).toBe(raw);
+      expect(asyncStorage.get(LEGACY_KEY)).toBe(raw);
       expect(attachmentStore.garbageCollectionReferenceSnapshots).toEqual([]);
       expect(attachmentStore.deletedIds).toEqual([]);
       expect(warn).toHaveBeenCalled();
@@ -846,7 +1011,7 @@ describe("draft attachment retention when persisted references are unknown", () 
   );
 
   it("does not overwrite a modal prompt edited while legacy attachment migration awaits", async () => {
-    asyncStorage.set("paseo-drafts", legacyModalEnvelope());
+    asyncStorage.set(LEGACY_KEY, legacyModalEnvelope());
     const { attachmentStore, useDraftStore } = await createHarness({ deferSave: true });
 
     const rehydrate = useDraftStore.persist.rehydrate();

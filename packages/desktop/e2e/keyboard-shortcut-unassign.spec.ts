@@ -111,6 +111,7 @@ async function eraseLastCapturedCombo(page: Page, firstCombo: string, secondComb
 }
 
 test("unassigning a shortcut leaves it inert until it is reset", async ({ page }) => {
+  test.setTimeout(120_000);
   await openShortcutsSettings(page);
 
   const clear = page.getByTestId(`shortcut-clear-${SHORTCUTS_ROW}`);

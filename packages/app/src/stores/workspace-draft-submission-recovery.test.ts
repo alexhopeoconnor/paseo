@@ -901,6 +901,27 @@ describe("submission recovery store", () => {
       },
     });
 
+    const completed = await store.markSettledFromReceipt({
+      id: record.id,
+      clientMessageId: record.clientMessageId,
+      draftOccurrenceKey: record.draftOccurrenceKey,
+      acceptanceLevel: "delivery-completed",
+      now: 42,
+    });
+    expect(completed).toMatchObject({
+      status: "settled",
+      record: { acceptedAt: 32, updatedAt: 42, acceptanceLevel: "delivery-completed" },
+    });
+    await expect(
+      store.markSettledFromReceipt({
+        id: record.id,
+        clientMessageId: record.clientMessageId,
+        draftOccurrenceKey: record.draftOccurrenceKey,
+        acceptanceLevel: "queue-admitted",
+        now: 43,
+      }),
+    ).resolves.toEqual(completed);
+
     const queued = createRecord();
     await store.putIfAbsent(queued);
     await expect(

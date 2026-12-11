@@ -1335,6 +1335,48 @@ test.describe("Agent message submission", () => {
     }
   });
 
+  test("allows Stop again while the first cancellation is outstanding", async ({ page }) => {
+    const title = "Pending cancellation";
+    const agent = await seedMockAgentWorkspace({
+      repoPrefix: "submission-second-stop-",
+      title,
+      git: false,
+      model: "one-minute-stream",
+    });
+    const gate = await installDaemonWebSocketGate(page);
+    try {
+      await openAgentRoute(page, agent);
+      await expectComposerVisible(page);
+      await expect(page.getByTestId("composer-root")).toHaveAttribute(
+        "data-submission-recovery-state",
+        "ready",
+      );
+      await agent.client.sendAgentMessage(agent.agentId, "Wait for the second Stop.");
+      await expect(page.getByRole("button", { name: "Stop agent", exact: true })).toBeVisible();
+      gate.holdNextClientRequest("cancel_agent_request");
+      await page.getByRole("button", { name: "Stop agent", exact: true }).click();
+      await gate.waitForHeldClientRequest();
+      await page.getByRole("button", { name: "Canceling agent", exact: true }).click();
+      await expect.poll(() => gate.getClientRequestCount("cancel_agent_request")).toBe(2);
+      const cancellations = gate.getClientRequests("cancel_agent_request");
+      expect(cancellations.map((request) => request.agentId)).toEqual([
+        agent.agentId,
+        agent.agentId,
+      ]);
+      gate.releaseHeldClientRequest();
+      await expect
+        .poll(async () => (await agent.client.fetchAgent({ agentId: agent.agentId }))?.agent.status)
+        .toBe("idle");
+      await expect(page.getByRole("button", { name: /stop agent|canceling agent/i })).toHaveCount(
+        0,
+      );
+      expect(gate.getClientRequestCount("send_agent_message_request")).toBe(0);
+    } finally {
+      gate.restore();
+      await agent.cleanup();
+    }
+  });
+
   test("shows every agent surface idle after interrupting a submitted turn", async ({ page }) => {
     const title = "Interrupted submission";
     const agent = await seedMockAgentWorkspace({

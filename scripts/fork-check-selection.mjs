@@ -580,6 +580,11 @@ const reportFormats = new Map([
 
 function withTestReport(check, format, reportDirectory) {
   const path = join(reportDirectory, `${check.id}.json`);
+  // The app owns its unit run and browser shards. Passing selection arguments
+  // here would collapse that full suite into a single long-lived renderer.
+  if (check.id === "app-tests") {
+    return { ...check, env: { PASEO_APP_TEST_REPORT: path }, report: { format, path } };
+  }
   // Vitest's JSON totals can all pass even when an unhandled error exits the process.
   // Keep the error diagnostic in the build log alongside the machine-readable receipt.
   const reportArgs =

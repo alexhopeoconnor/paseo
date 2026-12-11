@@ -698,7 +698,12 @@ can't read, and write them back on every save. A value that isn't a JSON array i
 
 ### Draft Store
 
-**AsyncStorage key:** `paseo-drafts` (envelope version 9)
+The workstation app writes draft envelope version 9 to `paseo-drafts-owned`.
+On first use, it reads the existing `paseo-drafts` envelope and imports supported
+records. Both keys remain in the profile. A still-open 0.19 editor writes to the
+legacy key. Its later edits remain available there for explicit reconciliation.
+Candidate windows share the new key. Back up both keys and their attachment bytes
+before reverting to an older app.
 
 ```typescript
 {
@@ -811,16 +816,22 @@ merely because one UI pill is removed. Temporary consumer holds are local to one
 durable recovery records, they do not advertise ownership to another browser tab. The raw
 draft-byte admission check does not cover that separate cross-tab ownership boundary.
 
-Discard compares the inspected record's revision and state atomically. Only a
-queued record that has never acquired dispatch ownership can be deleted. Records
-with dispatch provenance remain durable even after a claim expires, so a late
-acknowledgement can still record acceptance. A stale inspector cannot detach the
-draft or erase a newer accepted or uncertain outcome. Recovery records are not
-automatically replayed or compacted.
+**Start a fresh draft** persists an empty, editable occurrence after checking the
+current owner, revision, occurrence and checkpoint binding. It works when the
+checkpoint is missing and when delivery is uncertain. An existing attempt keeps
+its message ID, payload and attachment references. An exact later receipt settles
+that attempt independently of newer typing. **Previous submissions** opens the
+retained history.
 
-Inspection does not release a draft occurrence with dispatch provenance. A user can deliberately
-edit the draft to start a new occurrence and attempt; the prior review record and its attachment
-references remain available for a late outcome. Discarding that prior record is not a retry path.
+Discarding a known-unsent checkpoint checks the inspected revision and state and
+persists a retirement record. A proven pre-write failure can also retire its exact
+claim. The pre-send lease alone gives no evidence that a frame reached the daemon.
+Receipts distinguish host queue admission from delivery completion.
+
+IndexedDB version 4 adds indexes for owner-scoped reads, retained attachment
+references and unreadable records. The recovery payload keeps its own schema
+version. Legacy settled rows can still fence an old occurrence against duplicate
+dispatch. Keep their identities and payloads during migration and rollback.
 
 ### AttachmentMetadata
 

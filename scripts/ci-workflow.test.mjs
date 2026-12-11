@@ -1529,8 +1529,8 @@ test("selected metadata makes unknown checks uncached and completes reusable pre
   assert.equal(byId.get("app-browser").report.format, "playwright");
   assert.ok(byId.get("app-browser").argv.includes("--reporter=json"));
   assert.equal(byId.get("app-tests").report.format, "vitest");
-  assert.ok(byId.get("app-tests").argv.includes("--"));
-  assert.ok(byId.get("app-tests").argv.includes("--reporter=json"));
+  assert.deepEqual(byId.get("app-tests").argv, ["npm", "run", "test", "--workspace=@getpaseo/app"]);
+  assert.equal(byId.get("app-tests").env.PASEO_APP_TEST_REPORT, byId.get("app-tests").report.path);
   assert.equal(byId.get("relay-tests").report.format, "vitest");
   assert.equal(byId.get("server-tests").report, undefined);
 });
