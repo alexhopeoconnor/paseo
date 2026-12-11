@@ -1,55 +1,96 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import type { Agent } from "@/stores/session-store";
-import type { WorkspaceTab } from "@/workspace-tabs/model";
 import { shallow } from "zustand/shallow";
-import { getAgentTabsNeedingOpenLabel, selectOpenTabAgents } from "./open-tab-labels";
+import { observeOpenAgentTabs, selectOpenTabAgents, writeAgentTabLabel } from "./open-tab-labels";
 
-const label = "paseo.open-agent-tab.client-1";
-
-function tab(agentId: string, createdAt: number): WorkspaceTab {
-  return { tabId: `agent_${agentId}`, target: { kind: "agent", agentId }, createdAt };
-}
+const label = getOpenAgentTabLabel("client-1");
 
 function agent(input: { id: string; parentAgentId?: string | null; open?: boolean }): Agent {
   return {
     id: input.id,
     parentAgentId: input.parentAgentId ?? null,
-    labels: input.open ? { [label]: "true" } : {},
+    labels: input.open !== undefined ? { [label]: String(input.open) } : {},
   } as Agent;
 }
 
-describe("getAgentTabsNeedingOpenLabel", () => {
-  it("marks every present parented tab, regardless of tab order or focus", () => {
-    const agents = new Map([
-      ["background-child", agent({ id: "background-child", parentAgentId: "parent" })],
-      ["focused-child", agent({ id: "focused-child", parentAgentId: "parent" })],
-      ["root", agent({ id: "root" })],
-    ]);
-
+describe("open agent tab labels", () => {
+  it("publishes each open once and respects a close on another page until manually reopened", () => {
+    const observed = new Set<string>();
+    const child = agent({ id: "child", parentAgentId: "parent" });
+    const marked = agent({ id: "marked", parentAgentId: "parent", open: true });
+    const root = agent({ id: "root" });
+    const archived = { ...child, id: "archived", archivedAt: new Date() };
+    const observe = (agents: Agent[]) =>
+      observeOpenAgentTabs({ agentIds: agents.map((entry) => entry.id), agents, label, observed });
+    expect(observe([root, child, marked, archived])).toEqual(["child"]);
     expect(
-      getAgentTabsNeedingOpenLabel({
-        tabs: [tab("background-child", 1), tab("root", 2), tab("focused-child", 3)],
-        getAgent: (agentId) => agents.get(agentId),
+      observeOpenAgentTabs({
+        agentIds: ["child", "marked"],
+        agents: [null, null],
         label,
-        pendingAgentIds: new Set(),
-      }),
-    ).toEqual(["background-child", "focused-child"]);
-  });
-
-  it("skips tabs already marked or currently being marked", () => {
-    const agents = new Map([
-      ["marked", agent({ id: "marked", parentAgentId: "parent", open: true })],
-      ["pending", agent({ id: "pending", parentAgentId: "parent" })],
-    ]);
-
-    expect(
-      getAgentTabsNeedingOpenLabel({
-        tabs: [tab("marked", 1), tab("pending", 2)],
-        getAgent: (agentId) => agents.get(agentId),
-        label,
-        pendingAgentIds: new Set(["pending"]),
+        observed,
       }),
     ).toEqual([]);
+    const closed = { ...child, labels: { [label]: "false" } };
+    expect(observe([closed, { ...marked, labels: {} }])).toEqual([]);
+    expect(observe([])).toEqual([]);
+    expect(observe([closed])).toEqual(["child"]);
+  });
+
+  it("orders close after an outstanding open and rechecks queued opens before sending", async () => {
+    let finishOpen!: () => void;
+    const client = {
+      clientId: "client-1",
+      updateAgent: vi
+        .fn(async () => {})
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              finishOpen = resolve;
+            }),
+        ),
+    };
+    const target = { client, agentId: "child", serverId: "server" };
+    const opening = writeAgentTabLabel({ ...target, open: true });
+    const closing = writeAgentTabLabel({ ...target, open: false });
+    let stillOpen = true;
+    const stale = writeAgentTabLabel({ ...target, open: true, isCurrent: () => stillOpen });
+    expect(client.updateAgent.mock.calls).toEqual([["child", { labels: { [label]: "true" } }]]);
+    stillOpen = false;
+    finishOpen();
+    await Promise.all([opening, closing, stale]);
+    expect(client.updateAgent.mock.calls).toEqual([
+      ["child", { labels: { [label]: "true" } }],
+      ["child", { labels: { [label]: "false" } }],
+    ]);
+  });
+
+  it("keeps distinct browser labels independent and can close after a failed open", async () => {
+    let failOpen!: (error: Error) => void;
+    const client = {
+      clientId: "client-1",
+      updateAgent: vi
+        .fn(async () => {})
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              failOpen = reject;
+            }),
+        ),
+    };
+    const other = { clientId: "client-2", updateAgent: vi.fn(async () => {}) };
+    const target = { agentId: "child", serverId: "server" };
+    const failed = writeAgentTabLabel({ ...target, client, open: true });
+    const close = writeAgentTabLabel({ ...target, client, open: false });
+    await writeAgentTabLabel({ ...target, client: other, open: true });
+    expect(other.updateAgent).toHaveBeenCalledWith("child", {
+      labels: { [getOpenAgentTabLabel("client-2")]: "true" },
+    });
+    failOpen(new Error("disconnected"));
+    await expect(failed).rejects.toThrow("disconnected");
+    await close;
+    expect(client.updateAgent).toHaveBeenLastCalledWith("child", { labels: { [label]: "false" } });
   });
 });
 

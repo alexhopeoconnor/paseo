@@ -1,5 +1,10 @@
 import { test, expect } from "../support/fixtures";
-import { expectWorkspaceTabVisible } from "../support/helpers/archive-tab";
+import {
+  closeWorkspaceAgentTab,
+  createMockIdleAgent,
+  expectWorkspaceTabHidden,
+  expectWorkspaceTabVisible,
+} from "../support/helpers/archive-tab";
 import {
   expectComposerEditable,
   expectComposerVisible,
@@ -542,7 +547,7 @@ test.describe("Workspace model regressions", () => {
     page,
   }) => {
     const serverId = getServerId();
-    const seeded = await seedWorkspace({ repoPrefix: "workspace-cross-subagent-" });
+    const seeded = await seedWorkspace({ repoPrefix: "workspace-cross-subagent-", git: false });
 
     try {
       const agents = await seedParentWithCrossWorkspaceSubagent(seeded, {
@@ -565,9 +570,23 @@ test.describe("Workspace model regressions", () => {
         indicator: "done",
       });
 
+      await page.getByTestId(`workspace-tab-agent_${agents.child.id}`).hover();
+      await closeWorkspaceAgentTab(page, agents.child.id);
+      await page.reload();
+      // A newly discovered root proves tab reconciliation has run after the reload.
+      const sibling = await createMockIdleAgent(seeded.client, {
+        cwd: seeded.repoPath,
+        workspaceId: agents.child.workspaceId,
+        title: "Another agent in the child workspace",
+      });
+      await expectWorkspaceTabVisible(page, sibling.id);
+      await expectWorkspaceTabHidden(page, agents.child.id);
+
       await gotoWorkspace(page, agents.parent.workspaceId);
       await openSubagentsTrack(page);
       await expectSubagentRowVisible(page, agents.child.id);
+      await page.getByTestId(`subagents-track-row-${agents.child.id}`).click();
+      await expectWorkspaceTabVisible(page, agents.child.id);
     } finally {
       await seeded.cleanup();
     }

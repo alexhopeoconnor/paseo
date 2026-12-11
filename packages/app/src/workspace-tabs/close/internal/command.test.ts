@@ -26,6 +26,7 @@ function createFakeDaemon() {
   const requests: unknown[][] = [];
   const daemon = {
     requests,
+    clientId: "browser-close",
     killSucceeds: true,
     async killTerminal(terminalId: string) {
       requests.push(["killTerminal", terminalId]);

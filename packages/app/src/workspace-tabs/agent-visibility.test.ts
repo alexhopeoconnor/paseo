@@ -1,4 +1,5 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import { afterEach, describe, expect, it } from "vitest";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import { createWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
@@ -288,6 +289,7 @@ describe("workspace agent visibility", () => {
     });
 
     const result = deriveWorkspaceAgentVisibility({
+      clientId: "desktop",
       sessionAgents: new Map<string, Agent>([
         [parent.id, parent],
         [child.id, child],
@@ -297,6 +299,36 @@ describe("workspace agent visibility", () => {
 
     expect(result.activeAgentIds).toEqual(new Set(["child-agent"]));
     expect(result.autoOpenAgentIds).toEqual(new Set(["child-agent"]));
+  });
+
+  it("keeps a dismissed cross-workspace child available to open explicitly", () => {
+    const parent = makeAgent({ id: "parent", cwd: "/repo", workspaceId: "ws-parent" });
+    const child = makeAgent({
+      id: "child",
+      cwd: "/repo/worktree",
+      workspaceId: WORKSPACE_ID,
+      parentAgentId: parent.id,
+    });
+    const desktopLabel = getOpenAgentTabLabel("desktop");
+    child.labels[desktopLabel] = "false";
+    child.labels[getOpenAgentTabLabel("mobile")] = "true";
+    const state = {
+      workspaceId: WORKSPACE_ID,
+      sessionAgents: new Map([
+        [parent.id, parent],
+        [child.id, child],
+      ]),
+    };
+    const visible = (clientId?: string) => deriveWorkspaceAgentVisibility({ ...state, clientId });
+
+    expect(visible().autoOpenAgentIds).toEqual(new Set());
+    expect(visible("desktop").activeAgentIds).toEqual(new Set([child.id]));
+    expect(visible("desktop").autoOpenAgentIds).toEqual(new Set());
+    expect(visible("mobile").autoOpenAgentIds).toEqual(new Set([child.id]));
+    expect(visible("new-client").autoOpenAgentIds).toEqual(new Set([child.id]));
+
+    child.parentAgentId = null;
+    expect(visible("desktop").autoOpenAgentIds).toEqual(new Set([child.id]));
   });
 
   it("excludes archived agents from the active directory", () => {
@@ -602,6 +634,7 @@ describe("workspace agent visibility", () => {
       const select = createWorkspaceAgentVisibilitySelector({
         serverId: SERVER_ID,
         workspaceId: WORKSPACE_ID,
+        clientId: "desktop",
       });
       expect(select(useSessionStore.getState()).autoOpenAgentIds).toEqual(new Set<string>());
 

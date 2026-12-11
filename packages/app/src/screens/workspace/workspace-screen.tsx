@@ -10,6 +10,7 @@ import {
 import { FilePanelPicker } from "@/file-panels";
 import { planTimelineTailFetch } from "@/timeline/timeline-sync-plan";
 import { useHostFeature } from "@/runtime/host-features";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import {
   AssistantFileLinkResolverProvider,
   createInlinePathOpener,
@@ -1045,6 +1046,41 @@ function DesktopCenterColumnChrome({
   );
 }
 
+function useWorkspaceAgentTabs(input: {
+  serverId: string;
+  workspaceId: string;
+  workspaceKey: string | null;
+  client: DaemonClient | null;
+  tabs: WorkspaceTab[];
+  layoutHydrated: boolean;
+}) {
+  const { serverId, workspaceId, workspaceKey, client } = input;
+  const hasHydratedAgents = useSessionStore(
+    (state) => state.sessions[serverId]?.hasHydratedAgents ?? false,
+  );
+  // A cached directory can still carry this client's previous open-tab label after a close.
+  const clientId = hasHydratedAgents ? client?.clientId : undefined;
+  const selectVisibility = useMemo(
+    () => createWorkspaceAgentVisibilitySelector({ serverId, workspaceId, clientId }),
+    [serverId, workspaceId, clientId],
+  );
+  const workspaceAgentVisibility = useStoreWithEqualityFn(
+    useSessionStore,
+    selectVisibility,
+    workspaceAgentVisibilityEqual,
+  );
+  const closingTabIds = useClosingWorkspaceTabIds(workspaceKey);
+  useOpenAgentTabLabels({
+    workspaceKey,
+    closingTabIds,
+    client,
+    serverId,
+    tabs: input.tabs,
+    enabled: input.layoutHydrated && hasHydratedAgents,
+  });
+  return { workspaceAgentVisibility, hasHydratedAgents, closingTabIds };
+}
+
 function WorkspaceScreenContent({
   serverId,
   workspaceId,
@@ -1219,20 +1255,6 @@ function WorkspaceScreenContent({
     ),
   });
 
-  const selectWorkspaceAgentVisibility = useMemo(
-    () =>
-      createWorkspaceAgentVisibilitySelector({
-        serverId: normalizedServerId,
-        workspaceId: normalizedWorkspaceId,
-      }),
-    [normalizedServerId, normalizedWorkspaceId],
-  );
-  const workspaceAgentVisibility = useStoreWithEqualityFn(
-    useSessionStore,
-    selectWorkspaceAgentVisibility,
-    workspaceAgentVisibilityEqual,
-  );
-
   const {
     handleTerminalCreated,
     handleScriptTerminalSelected,
@@ -1293,9 +1315,6 @@ function WorkspaceScreenContent({
     normalizedWorkspaceId,
     workspaceDirectory,
   });
-  const hasHydratedAgents = useSessionStore(
-    (state) => state.sessions[normalizedServerId]?.hasHydratedAgents ?? false,
-  );
   // An undo puts the row back before the host restores its agents. Their tabs stay until it settles.
   const isArchiveUndoRunning = useWorkspaceArchiveUndoRunning({
     serverId: normalizedServerId,
@@ -1387,11 +1406,13 @@ function WorkspaceScreenContent({
     () => (workspaceLayout ? collectAllTabs(workspaceLayout.root) : EMPTY_UI_TABS),
     [workspaceLayout],
   );
-  useOpenAgentTabLabels({
+  const { workspaceAgentVisibility, hasHydratedAgents, closingTabIds } = useWorkspaceAgentTabs({
+    workspaceKey: persistenceKey,
+    workspaceId: normalizedWorkspaceId,
     client,
     serverId: normalizedServerId,
     tabs: uiTabs,
-    enabled: hasHydratedWorkspaceLayoutStore,
+    layoutHydrated: hasHydratedWorkspaceLayoutStore,
   });
   useSyncWorkspaceActiveBrowser({
     workspaceLayout,
@@ -1432,7 +1453,6 @@ function WorkspaceScreenContent({
     persistenceKey ? (state.hiddenAgentIdsByWorkspace[persistenceKey] ?? EMPTY_SET) : EMPTY_SET,
   );
   const pendingByDraftId = useCreateFlowStore((state) => state.pendingByDraftId);
-  const closingTabIds = useClosingWorkspaceTabIds(persistenceKey);
 
   const focusedPaneTabState = useMemo(
     () =>

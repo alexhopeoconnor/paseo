@@ -101,6 +101,7 @@ function deriveVisibilityFromSession(): WorkspaceAgentVisibility {
   return deriveWorkspaceAgentVisibility({
     sessionAgents,
     workspaceId: WORKSPACE_ID,
+    clientId: "client-1",
   });
 }
 

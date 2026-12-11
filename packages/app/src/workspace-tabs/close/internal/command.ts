@@ -1,6 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import { createStore } from "zustand/vanilla";
 import { getDesktopHost } from "@/desktop/host";
 import { removeResidentBrowserWebview } from "@/desktop/browser/resident-webviews";
@@ -26,7 +25,7 @@ import {
   useWorkspaceLayoutStore,
 } from "@/stores/workspace-layout-store";
 import { resolveCloseAgentTabPolicy } from "@/subagents/policies";
-import { getOrCreateClientId } from "@/utils/client-id";
+import { writeAgentTabLabel } from "@/subagents/open-tab-labels";
 import type { ConfirmDialogInput } from "@/utils/confirm-dialog";
 import { parseWorkspaceTabPersistenceKey, type WorkspaceTabTarget } from "@/workspace-tabs/model";
 import {
@@ -42,7 +41,7 @@ export interface WorkspaceTabClosePorts {
   reportError: (message: string) => void;
   getClient: (
     serverId: string,
-  ) => Pick<DaemonClient, "killTerminal" | "updateAgent" | "closeItems"> | null;
+  ) => Pick<DaemonClient, "clientId" | "killTerminal" | "updateAgent" | "closeItems"> | null;
   queryClient: QueryClient;
 }
 
@@ -271,10 +270,7 @@ export function createWorkspaceTabClose(ports: WorkspaceTabClosePorts) {
         return false;
       }
       try {
-        const clientId = await getOrCreateClientId();
-        await client.updateAgent(agentId, {
-          labels: { [getOpenAgentTabLabel(clientId)]: "false" },
-        });
+        await writeAgentTabLabel({ client, serverId, agentId, open: false });
         // The agent may have been detached while the label was being written.
         closePolicy = resolveCloseAgentTabPolicy(getAgent(serverId, agentId));
       } catch (error) {
@@ -438,10 +434,7 @@ export function createWorkspaceTabClose(ports: WorkspaceTabClosePorts) {
           },
           closeLayoutOnlyAgent: async (agentId) => {
             if (!client) throw new Error(i18n.t("common.errors.daemonClientUnavailable"));
-            const clientId = await getOrCreateClientId();
-            await client.updateAgent(agentId, {
-              labels: { [getOpenAgentTabLabel(clientId)]: "false" },
-            });
+            await writeAgentTabLabel({ client, serverId, agentId, open: false });
             if (
               resolveCloseAgentTabPolicy(getAgent(serverId, agentId)).kind === "archive-on-close"
             ) {

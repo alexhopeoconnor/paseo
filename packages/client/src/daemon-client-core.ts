@@ -2203,6 +2203,10 @@ export class DaemonClientCore {
     return this.connectionState;
   }
 
+  get clientId(): string {
+    return this.config.clientId;
+  }
+
   subscribeConnectionStatus(listener: (status: ConnectionState) => void): () => void {
     this.connectionListeners.add(listener);
     listener(this.connectionState);

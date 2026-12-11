@@ -1,3 +1,4 @@
+import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import type { Agent } from "@/stores/session-store";
 import type { WorkspaceTabSnapshot } from "@/stores/workspace-layout-actions";
 import { isWorkspaceRootAgent } from "@/subagents/policies";
@@ -13,6 +14,7 @@ export function deriveWorkspaceAgentVisibility(input: {
   sessionAgents: Map<string, Agent> | undefined;
   agentDetails?: Map<string, Agent> | undefined;
   workspaceId: string | null | undefined;
+  clientId?: string;
 }): WorkspaceAgentVisibility {
   const { sessionAgents, agentDetails } = input;
   const workspaceId = normalizeWorkspaceOpaqueId(input.workspaceId);
@@ -27,6 +29,7 @@ export function deriveWorkspaceAgentVisibility(input: {
   const activeAgentIds = new Set<string>();
   const autoOpenAgentIds = new Set<string>();
   const foreignAgentIds = new Set<string>();
+  const openTabLabel = input.clientId ? getOpenAgentTabLabel(input.clientId) : undefined;
   for (const agent of sessionAgents?.values() ?? []) {
     const ownerId = normalizeWorkspaceOpaqueId(agent.workspaceId);
     if (ownerId !== workspaceId) {
@@ -38,7 +41,7 @@ export function deriveWorkspaceAgentVisibility(input: {
     if (!agent.archivedAt) {
       // A background agent stays active so a tab opened by id isn't pruned, but never auto-opens.
       activeAgentIds.add(agent.id);
-      if (shouldAutoOpenAgent({ agent, sessionAgents, agentDetails })) {
+      if (shouldAutoOpenAgent({ agent, sessionAgents, agentDetails, openTabLabel })) {
         autoOpenAgentIds.add(agent.id);
       }
     }
@@ -59,9 +62,14 @@ function shouldAutoOpenAgent(input: {
   agent: Agent;
   sessionAgents: Map<string, Agent> | undefined;
   agentDetails: Map<string, Agent> | undefined;
+  openTabLabel: string | undefined;
 }): boolean {
-  const { agent, sessionAgents, agentDetails } = input;
+  const { agent, sessionAgents, agentDetails, openTabLabel } = input;
   if (agent.background) {
+    return false;
+  }
+  // Wait for the client identity so a reload cannot auto-open a child this client closed.
+  if (agent.parentAgentId && (!openTabLabel || agent.labels[openTabLabel] === "false")) {
     return false;
   }
   const parentAgent = agent.parentAgentId
@@ -83,6 +91,7 @@ interface AgentMapsSnapshot {
 export function createWorkspaceAgentVisibilitySelector(input: {
   serverId: string;
   workspaceId: string | null | undefined;
+  clientId?: string;
 }): (state: AgentMapsSnapshot) => WorkspaceAgentVisibility {
   let previousAgents: Map<string, Agent> | undefined;
   let previousAgentDetails: Map<string, Agent> | undefined;
@@ -100,6 +109,7 @@ export function createWorkspaceAgentVisibilitySelector(input: {
       sessionAgents: agents,
       agentDetails,
       workspaceId: input.workspaceId,
+      clientId: input.clientId,
     });
     previousAgents = agents;
     previousAgentDetails = agentDetails;
