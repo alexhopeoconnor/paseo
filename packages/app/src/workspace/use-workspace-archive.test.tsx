@@ -25,7 +25,7 @@ const shortcut = vi.hoisted(() => ({
   workspace: null as import("@/stores/session-store").WorkspaceDescriptor | null,
   route: null as { serverId: string; workspaceId: string } | null,
   focused: null as { serverId: string; workspaceId: string } | null,
-  handle: null as (() => boolean) | null,
+  handle: null as (() => void | { handled: false }) | null,
   redirect: vi.fn(),
 }));
 
@@ -61,9 +61,14 @@ vi.mock("@/navigation/workspace-route-navigation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/navigation/workspace-route-navigation")>()),
   getFocusedWorkspaceSelection: () => shortcut.focused,
 }));
-vi.mock("@/hooks/use-keyboard-action-handler", () => ({
-  useKeyboardActionHandler: (input: { handle: () => boolean }) => {
-    shortcut.handle = input.handle;
+vi.mock("@/actions", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/actions")>()),
+  useActionHandler: (
+    id: string,
+    handle: NonNullable<typeof shortcut.handle>,
+    options: { enabled: boolean },
+  ) => {
+    if (id === "paseo/workspace.archive") shortcut.handle = options.enabled ? handle : null;
   },
 }));
 vi.mock("@/utils/sidebar-workspace-archive-redirect", () => ({
@@ -177,7 +182,8 @@ describe("useWorkspaceArchive", () => {
       );
       const { rerender } = renderHook(() => useGlobalWorkspaceArchiveAction(), { wrapper });
 
-      act(() => expect(shortcut.handle?.()).toBe(true));
+      expect(shortcut.handle).toBeTypeOf("function");
+      act(() => expect(shortcut.handle?.()).toBeUndefined());
       expect(archiveWorkspaceWithUndo).toHaveBeenCalledTimes(1);
       // Simulate the optimistic removal and its hook rerender, before RPC completion.
       shortcut.workspace = null;

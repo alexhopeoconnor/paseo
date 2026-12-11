@@ -90,6 +90,8 @@ export interface Agent {
   provider: AgentProvider;
   status: AgentLifecycleStatus;
   backgroundWork?: AgentBackgroundWorkSummary;
+  /** Everything the agent waits on once its turn ends. Absent from older daemons. */
+  waitingOn?: number;
   turn: TurnLiveness;
   createdAt: Date;
   updatedAt: Date;
@@ -152,6 +154,10 @@ export interface WorkspaceDescriptor {
   metadata?: Record<string, JsonValue>;
   status: WorkspaceDescriptorPayload["status"];
   statusEnteredAt: Date | null;
+  /** What the workspace's agents wait on in total. Absent from older daemons. */
+  waitingOn?: number;
+  /** The active heartbeats on the workspace's agents. Absent from older daemons. */
+  heartbeatCount?: number;
   archivingAt: string | null;
   diffStat: { additions: number; deletions: number } | null;
   scripts: WorkspaceDescriptorPayload["scripts"];
@@ -199,6 +205,8 @@ export function normalizeWorkspaceDescriptor(
     metadata: payload.metadata ?? {},
     status: payload.status,
     statusEnteredAt,
+    waitingOn: payload.waitingOn,
+    heartbeatCount: payload.heartbeatCount,
     archivingAt: payload.archivingAt ?? null,
     diffStat: payload.diffStat ?? null,
     scripts: (payload.scripts ?? []).map((s) => Object.assign({}, s)),
@@ -412,6 +420,9 @@ export interface DaemonServerInfo {
   version: string | null;
   machineKind?: string | null;
   desktopManaged?: boolean;
+  passwordConfigured?: boolean;
+  passwordManagedByEnv?: boolean;
+  localCredentialAuth?: boolean;
   permissions?: ServerInfoStatusPayload["permissions"];
   capabilities?: ServerCapabilities;
   features?: ServerInfoStatusPayload["features"];
@@ -425,6 +436,15 @@ export function toDaemonServerInfo(serverInfo: ServerInfoStatusPayload): DaemonS
     ...(serverInfo.machineKind !== undefined ? { machineKind: serverInfo.machineKind } : {}),
     ...(serverInfo.desktopManaged !== undefined
       ? { desktopManaged: serverInfo.desktopManaged }
+      : {}),
+    ...(serverInfo.passwordConfigured !== undefined
+      ? { passwordConfigured: serverInfo.passwordConfigured }
+      : {}),
+    ...(serverInfo.passwordManagedByEnv !== undefined
+      ? { passwordManagedByEnv: serverInfo.passwordManagedByEnv }
+      : {}),
+    ...(serverInfo.localCredentialAuth !== undefined
+      ? { localCredentialAuth: serverInfo.localCredentialAuth }
       : {}),
     ...(serverInfo.permissions ? { permissions: serverInfo.permissions } : {}),
     ...(serverInfo.capabilities ? { capabilities: serverInfo.capabilities } : {}),
@@ -705,6 +725,40 @@ function admitDeferredCanonicalAdmissions(input: {
   };
 }
 
+// Must exceed the host queue's 100-item cap so a full-batch dispatch never evicts earlier IDs
+// before the server removes the batch from the queue.
+const MAX_OBSERVED_DELIVERED_QUEUE_IDS = 256;
+
+function mergeObservedDeliveredQueueIds(
+  current: Map<string, ReadonlySet<string>>,
+  agentId: string,
+  incoming: readonly string[] | undefined,
+): Map<string, ReadonlySet<string>> {
+  if (!incoming || incoming.length === 0) return current;
+  const existing = current.get(agentId);
+  let hasNew = false;
+  for (const id of incoming) {
+    if (!existing?.has(id)) {
+      hasNew = true;
+      break;
+    }
+  }
+  if (!hasNew) return current;
+  const merged = new Set(existing);
+  for (const id of incoming) {
+    merged.delete(id);
+    merged.add(id);
+  }
+  while (merged.size > MAX_OBSERVED_DELIVERED_QUEUE_IDS) {
+    const oldest = merged.values().next().value;
+    if (oldest === undefined) break;
+    merged.delete(oldest);
+  }
+  const next = new Map(current);
+  next.set(agentId, merged);
+  return next;
+}
+
 export type WorkspaceRestoreStatus = "restoring" | "failed" | "needs-host-upgrade";
 
 // Per-session state
@@ -740,6 +794,8 @@ export interface SessionState {
   messageSubmissions: Map<string, MessageSubmissionRecord[]>;
   /** One-shot canonical prompt events held behind an exact preparing lease. */
   deferredCanonicalAdmissions: Map<string, DeferredCanonicalUserMessage[]>;
+  /** Accepted queued message IDs already committed to the live timeline (bounded per agent). */
+  observedDeliveredQueueIds: Map<string, ReadonlySet<string>>;
   agentTimelineCursor: Map<string, AgentTimelineCursorState>;
   agentTimelineUnsettledTurn: Map<string, UnsettledTurn>;
   agentTimelineHasOlder: Map<string, boolean>;
@@ -925,6 +981,7 @@ interface SessionStoreActions {
       head?: StreamItem[];
       acknowledgedClientMessageIds?: readonly string[];
       deferredCanonicalItems?: readonly DeferredCanonicalUserMessage[];
+      deliveredQueueMessageIds?: readonly string[];
       taskSnapshot?: TodoEntry[];
     },
   ) => void;
@@ -1120,6 +1177,7 @@ function createInitialSessionState(
     agentTasks: new Map(),
     messageSubmissions: new Map(),
     deferredCanonicalAdmissions: new Map(),
+    observedDeliveredQueueIds: new Map(),
     agentTimelineCursor: new Map(),
     agentTimelineUnsettledTurn: new Map(),
     agentTimelineHasOlder: new Map(),
@@ -1158,36 +1216,62 @@ function areServerInfoFeaturesEqual(
   return JSON.stringify(current ?? null) === JSON.stringify(next ?? null);
 }
 
+function areServerInfoPermissionsEqual(
+  left: ServerInfoStatusPayload["permissions"] | undefined,
+  right: ServerInfoStatusPayload["permissions"] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  return left.every((permission, index) => permission === right[index]);
+}
+
+function areServerInfoAuthFieldsEqual(
+  currentServerInfo: DaemonServerInfo,
+  input: {
+    nextPasswordConfigured: boolean | undefined;
+    nextPasswordManagedByEnv: boolean | undefined;
+    nextLocalCredentialAuth: boolean | undefined;
+    nextPermissions: ServerInfoStatusPayload["permissions"] | undefined;
+  },
+): boolean {
+  return (
+    currentServerInfo.passwordConfigured === input.nextPasswordConfigured &&
+    currentServerInfo.passwordManagedByEnv === input.nextPasswordManagedByEnv &&
+    currentServerInfo.localCredentialAuth === input.nextLocalCredentialAuth &&
+    areServerInfoPermissionsEqual(currentServerInfo.permissions, input.nextPermissions)
+  );
+}
+
 function isSessionServerInfoUnchanged(input: {
   currentServerInfo: SessionState["serverInfo"] | undefined;
   nextHostname: string | null;
   nextVersion: string | null;
   nextMachineKind: string | null;
   nextDesktopManaged: boolean | undefined;
+  nextPasswordConfigured: boolean | undefined;
+  nextPasswordManagedByEnv: boolean | undefined;
+  nextLocalCredentialAuth: boolean | undefined;
+  nextPermissions: ServerInfoStatusPayload["permissions"] | undefined;
   nextCapabilities: ServerCapabilities | undefined;
   nextFeatures: ServerInfoStatusPayload["features"] | undefined;
   nextServerId: string;
 }): boolean {
-  const {
-    currentServerInfo,
-    nextHostname,
-    nextVersion,
-    nextMachineKind,
-    nextDesktopManaged,
-    nextCapabilities,
-    nextFeatures,
-  } = input;
-  const prevHostname = currentServerInfo?.hostname?.trim() || null;
-  const prevVersion = currentServerInfo?.version?.trim() || null;
-  const prevMachineKind = currentServerInfo?.machineKind?.trim() || null;
+  const { currentServerInfo } = input;
+  if (!currentServerInfo) {
+    return false;
+  }
+  const prevHostname = currentServerInfo.hostname?.trim() || null;
+  const prevVersion = currentServerInfo.version?.trim() || null;
+  const prevMachineKind = currentServerInfo.machineKind?.trim() || null;
   return (
-    currentServerInfo?.serverId === input.nextServerId &&
-    prevHostname === nextHostname &&
-    prevVersion === nextVersion &&
-    prevMachineKind === nextMachineKind &&
-    currentServerInfo?.desktopManaged === nextDesktopManaged &&
-    areServerCapabilitiesEqual(currentServerInfo?.capabilities, nextCapabilities) &&
-    areServerInfoFeaturesEqual(currentServerInfo?.features, nextFeatures)
+    currentServerInfo.serverId === input.nextServerId &&
+    prevHostname === input.nextHostname &&
+    prevVersion === input.nextVersion &&
+    prevMachineKind === input.nextMachineKind &&
+    currentServerInfo.desktopManaged === input.nextDesktopManaged &&
+    areServerInfoAuthFieldsEqual(currentServerInfo, input) &&
+    areServerCapabilitiesEqual(currentServerInfo.capabilities, input.nextCapabilities) &&
+    areServerInfoFeaturesEqual(currentServerInfo.features, input.nextFeatures)
   );
 }
 
@@ -1325,6 +1409,10 @@ export const useSessionStore = create<SessionStore>()(
           const nextVersion = info.version?.trim() || null;
           const nextMachineKind = info.machineKind?.trim() || null;
           const nextDesktopManaged = info.desktopManaged;
+          const nextPasswordConfigured = info.passwordConfigured;
+          const nextPasswordManagedByEnv = info.passwordManagedByEnv;
+          const nextLocalCredentialAuth = info.localCredentialAuth;
+          const nextPermissions = info.permissions;
           const nextCapabilities = info.capabilities;
           const nextFeatures = info.features;
 
@@ -1335,6 +1423,10 @@ export const useSessionStore = create<SessionStore>()(
               nextVersion,
               nextMachineKind,
               nextDesktopManaged,
+              nextPasswordConfigured,
+              nextPasswordManagedByEnv,
+              nextLocalCredentialAuth,
+              nextPermissions,
               nextCapabilities,
               nextFeatures,
               nextServerId: info.serverId,
@@ -1357,6 +1449,16 @@ export const useSessionStore = create<SessionStore>()(
                   ...(nextDesktopManaged !== undefined
                     ? { desktopManaged: nextDesktopManaged }
                     : {}),
+                  ...(nextPasswordConfigured !== undefined
+                    ? { passwordConfigured: nextPasswordConfigured }
+                    : {}),
+                  ...(nextPasswordManagedByEnv !== undefined
+                    ? { passwordManagedByEnv: nextPasswordManagedByEnv }
+                    : {}),
+                  ...(nextLocalCredentialAuth !== undefined
+                    ? { localCredentialAuth: nextLocalCredentialAuth }
+                    : {}),
+                  ...(nextPermissions ? { permissions: nextPermissions } : {}),
                   ...(nextCapabilities ? { capabilities: nextCapabilities } : {}),
                   ...(nextFeatures ? { features: nextFeatures } : {}),
                 },
@@ -1519,13 +1621,20 @@ export const useSessionStore = create<SessionStore>()(
           );
           const changedDeferred =
             deferredCanonicalAdmissions !== session.deferredCanonicalAdmissions;
+          const observedDeliveredQueueIds = mergeObservedDeliveredQueueIds(
+            session.observedDeliveredQueueIds,
+            agentId,
+            state.deliveredQueueMessageIds,
+          );
+          const changedDelivered = observedDeliveredQueueIds !== session.observedDeliveredQueueIds;
 
           if (
             !changedTail &&
             !changedHead &&
             !changedSubmissions &&
             !changedTasks &&
-            !changedDeferred
+            !changedDeferred &&
+            !changedDelivered
           ) {
             return prev;
           }
@@ -1550,6 +1659,7 @@ export const useSessionStore = create<SessionStore>()(
                 agentTasks,
                 messageSubmissions,
                 deferredCanonicalAdmissions,
+                observedDeliveredQueueIds,
               },
             },
           };
@@ -1868,6 +1978,7 @@ export const useSessionStore = create<SessionStore>()(
             "agentStreamTail",
             "agentStreamHead",
             "agentTasks",
+            "observedDeliveredQueueIds",
             "agentTimelineCursor",
             "agentTimelineUnsettledTurn",
             "agentTimelineHasOlder",

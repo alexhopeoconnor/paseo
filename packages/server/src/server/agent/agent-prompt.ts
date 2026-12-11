@@ -51,6 +51,10 @@ export interface StartAgentRunOptions {
   runOptions?: AgentRunOptions;
   /** Daemon timeline metadata for uploaded image attachments; never forwarded to providers. */
   uploadedImages?: readonly UploadedImage[];
+  /** Per-message uploaded images for multi-row queued batches so images never leak across rows. */
+  uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
+  /** Publish canonical prompt before turn_started and gate start settlement on prompt publication. */
+  publishPromptBeforeTurnStart?: boolean;
   /** Ask the provider to deny permissions blocking this steer. */
   clearPendingPermissions?: boolean;
   /** Exclusive switch reservation token handed off from `switchAgentProvider` into `streamAgent`. */
@@ -60,11 +64,22 @@ export interface StartAgentRunOptions {
 function toSubmissionOptions(
   runOptions: AgentRunOptions | undefined,
   uploadedImages: readonly UploadedImage[] | undefined,
+  uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>,
+  publishPromptBeforeTurnStart?: boolean,
 ): AgentPromptSubmissionOptions | undefined {
-  if (!uploadedImages || uploadedImages.length === 0) {
+  const hasImages = Boolean(uploadedImages && uploadedImages.length > 0);
+  const hasPerMessageImages = Boolean(
+    uploadedImagesByMessageId && uploadedImagesByMessageId.size > 0,
+  );
+  if (!hasImages && !hasPerMessageImages && !publishPromptBeforeTurnStart) {
     return runOptions;
   }
-  return { ...runOptions, uploadedImages };
+  return {
+    ...runOptions,
+    ...(hasImages ? { uploadedImages } : {}),
+    ...(hasPerMessageImages ? { uploadedImagesByMessageId } : {}),
+    ...(publishPromptBeforeTurnStart ? { publishPromptBeforeTurnStart: true } : {}),
+  };
 }
 
 export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_started";
@@ -91,10 +106,20 @@ async function steerOrReplaceActiveRun(
   if (options?.activeTurnBehavior !== "steer") {
     return null;
   }
-  const submissionOptions = toSubmissionOptions(options.runOptions, options.uploadedImages);
-  const steerOptions = options.clearPendingPermissions
-    ? { ...submissionOptions, clearPendingPermissions: true }
-    : submissionOptions;
+  const submissionOptions = toSubmissionOptions(
+    options.runOptions,
+    options.uploadedImages,
+    options.uploadedImagesByMessageId,
+    options.publishPromptBeforeTurnStart,
+  );
+  const steerOptions =
+    submissionOptions || options.clearPendingPermissions || options.replaceRunning === false
+      ? {
+          ...submissionOptions,
+          ...(options.clearPendingPermissions ? { clearPendingPermissions: true } : {}),
+          ...(options.replaceRunning === false ? { allowReplace: false } : {}),
+        }
+      : undefined;
   const result = await agentManager.steerOrReplaceActiveTurn(
     agentId,
     prompt,
@@ -103,6 +128,9 @@ async function steerOrReplaceActiveRun(
   );
   if (result.status === "steered") {
     return { disposition: "steered" };
+  }
+  if (result.status === "busy") {
+    throw new AgentTurnBusyError(`Agent ${agentId} is running`);
   }
   if (result.status === "replaced") {
     return { disposition: "turn_started", iterator: result.iterator };
@@ -120,7 +148,12 @@ async function startOrReplaceRun(
   iterator: AsyncGenerator<import("./agent-sdk-types.js").AgentStreamEvent>;
   replaced: boolean;
 }> {
-  const submissionOptions = toSubmissionOptions(options?.runOptions, options?.uploadedImages);
+  const submissionOptions = toSubmissionOptions(
+    options?.runOptions,
+    options?.uploadedImages,
+    options?.uploadedImagesByMessageId,
+    options?.publishPromptBeforeTurnStart,
+  );
   const replaced = Boolean(options?.replaceRunning && agentManager.hasInFlightRun(agentId));
   const iterator = replaced
     ? await agentManager.replaceAgentRun(agentId, prompt, submissionOptions, promptStart)
@@ -334,9 +367,15 @@ export interface SendPromptToAgentParams {
   prompt: AgentPromptInput;
   /** Daemon timeline metadata for uploaded image attachments; never forwarded to providers. */
   uploadedImages?: readonly UploadedImage[];
+  /** Per-message uploaded images for multi-row queued batches so images never leak across rows. */
+  uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
+  /** Publish canonical prompt before turn_started and gate start settlement on prompt publication. */
+  publishPromptBeforeTurnStart?: boolean;
   source?: AgentPromptSource;
   messageId?: string;
   activeTurnBehavior?: ActiveTurnBehavior;
+  /** Override whether an active turn that cannot steer may be interrupted/replaced. */
+  replaceRunning?: boolean;
   runOptions?: AgentRunOptions;
   /** Optional mode to set on the agent before the run starts. */
   sessionMode?: string;
@@ -351,7 +390,7 @@ export interface SendPromptToAgentParams {
   logger: Logger;
 }
 
-/** A prompt that does not wait its turn. Messages queued for the agent go with it. */
+/** A prompt that does not wait its turn. */
 export interface SendDirectPromptParams extends SendPromptToAgentParams {
   agentMessages: Pick<AgentMessageDelivery, "sendDirect">;
   /** Raw message text when the caller has it, used if queueing behind a boundary. */
@@ -464,8 +503,8 @@ async function resolvePromptSource(
  * chat mentions, notify-on-finish) MUST go through this so behavior can never
  * drift between them.
  *
- * The prompt does not wait in the agent's message queue, and it does not jump it either:
- * messages already queued for the agent are delivered ahead of it in the same provider prompt.
+ * The prompt does not wait in the agent's message queue and does not sweep queued messages:
+ * existing queued items stay in the queue until the turn settles or are explicitly promoted.
  *
  * When `unarchive` is false and the agent is archived, the call is a silent
  * no-op (returns the normal turn-start disposition) — the agent is not run.
@@ -569,7 +608,7 @@ export async function sendPreparedPromptToAgent(
     throw new Error("Queued agent message was withdrawn");
   }
   return await startAgentRun(params.agentManager, params.agentId, params.prompt, params.logger, {
-    replaceRunning: !params.idleOnly,
+    replaceRunning: params.replaceRunning ?? !params.idleOnly,
     idleOnly: params.idleOnly,
     admit: params.admit,
     isValid: params.isValid,
@@ -578,6 +617,8 @@ export async function sendPreparedPromptToAgent(
     clearPendingPermissions: params.clearPendingPermissions,
     runOptions: params.runOptions,
     uploadedImages: params.uploadedImages,
+    uploadedImagesByMessageId: params.uploadedImagesByMessageId,
+    publishPromptBeforeTurnStart: params.publishPromptBeforeTurnStart,
   });
 }
 

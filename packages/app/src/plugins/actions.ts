@@ -12,9 +12,15 @@ import type {
 import type { PluginClientStateSource } from "@getpaseo/plugin/client/host";
 import type { WorkspaceTabPlacement } from "@/stores/workspace-layout-store";
 import { resolvePluginPanelOpenLocation } from "./workspace-panels/locations";
+import { buildPluginPanelTarget } from "./workspace-panels/resolution";
 import { parsePluginOpenScreenInput } from "./surface-contribution";
 import type { InstalledPlugin } from "./types";
 import { pluginWorkspaceLayoutSource } from "./workspace-layout";
+
+export interface PluginPanelOpenPayload {
+  params?: Record<string, string | number>;
+  identityKey?: string;
+}
 
 export interface PluginNavigation {
   openSettings(pluginId: string, screenId: string): void;
@@ -23,6 +29,7 @@ export interface PluginNavigation {
     pluginId: string,
     panelId: string,
     location: PluginPanelLocation,
+    resolved?: PluginPanelOpenPayload,
     placement?: WorkspaceTabPlacement,
   ): void;
   openAgentPanel(
@@ -30,6 +37,7 @@ export interface PluginNavigation {
     panelId: string,
     agentId: string,
     location: PluginPanelLocation,
+    resolved?: PluginPanelOpenPayload,
     placement?: WorkspaceTabPlacement,
   ): void;
 }
@@ -48,6 +56,46 @@ export type PluginAgentActionContext = Omit<PluginAgentCommandContext, "openPane
 export type PluginWorkspaceActionContext = Omit<PluginWorkspaceCommandContext, "openPanel"> & {
   openPanel: PluginOpenPanelAction;
 };
+
+export function openPluginPanelFromLegacyCommand(input: {
+  plugin: InstalledPlugin;
+  navigation: PluginNavigation;
+  panelId: string;
+  agentId?: string;
+  options?: { location?: PluginPanelLocation; placement?: WorkspaceTabPlacement };
+}): void {
+  const { plugin, navigation, panelId, agentId, options } = input;
+  const panel = plugin.workspacePanels.find(
+    (candidate) =>
+      candidate.id === panelId && (agentId !== undefined || candidate.context === "workspace"),
+  );
+  if (!panel) throw new Error(`Workspace panel is unavailable: ${panelId}`);
+  const location = resolvePluginPanelOpenLocation(panel, options?.location);
+  const rawParams = panel.context === "agent" ? { agentId } : {};
+  const target = buildPluginPanelTarget(plugin.id, panel, rawParams);
+  if (!target) {
+    throw new Error(`Panel "${plugin.id}/${panelId}" does not accept these params`);
+  }
+  const resolved: PluginPanelOpenPayload | undefined =
+    target.params !== undefined || target.identityKey !== undefined
+      ? {
+          ...(target.params !== undefined ? { params: target.params } : {}),
+          ...(target.identityKey !== undefined ? { identityKey: target.identityKey } : {}),
+        }
+      : undefined;
+  if (target.context === "workspace") {
+    navigation.openWorkspacePanel(plugin.id, panelId, location, resolved, options?.placement);
+    return;
+  }
+  navigation.openAgentPanel(
+    plugin.id,
+    panelId,
+    target.agentId,
+    location,
+    resolved,
+    options?.placement,
+  );
+}
 
 export function createPluginCapabilities(
   plugin: InstalledPlugin,
@@ -90,14 +138,13 @@ export function createPluginAgentActionContext(input: {
     agent,
     workspaceLayout: pluginWorkspaceLayoutSource(plugin).layout(workspace.id),
     openPanel(panelId, options, placement) {
-      const panel = plugin.workspacePanels.find((candidate) => candidate.id === panelId);
-      if (!panel) throw new Error(`Workspace panel is unavailable: ${panelId}`);
-      const location = resolvePluginPanelOpenLocation(panel, options?.location);
-      if (panel.context === "workspace") {
-        navigation.openWorkspacePanel(plugin.id, panelId, location, placement);
-        return;
-      }
-      navigation.openAgentPanel(plugin.id, panelId, agent.id, location, placement);
+      openPluginPanelFromLegacyCommand({
+        plugin,
+        navigation,
+        panelId,
+        agentId: agent.id,
+        options: { ...options, placement },
+      });
     },
   };
 }
@@ -117,12 +164,12 @@ export function createPluginWorkspaceActionContext(input: {
     workspace,
     workspaceLayout: pluginWorkspaceLayoutSource(plugin).layout(workspace.id),
     openPanel(panelId, options, placement) {
-      const panel = plugin.workspacePanels.find(
-        (candidate) => candidate.id === panelId && candidate.context === "workspace",
-      );
-      if (!panel) throw new Error(`Workspace panel is unavailable: ${panelId}`);
-      const location = resolvePluginPanelOpenLocation(panel, options?.location);
-      navigation.openWorkspacePanel(plugin.id, panelId, location, placement);
+      openPluginPanelFromLegacyCommand({
+        plugin,
+        navigation,
+        panelId,
+        options: { ...options, placement },
+      });
     },
   };
 }

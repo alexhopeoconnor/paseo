@@ -82,14 +82,14 @@ ENV PATH=/opt/paseo-check-tools/bin:${PATH}
 # native-v2 fixture deliberately selects the exact isolated `opencode-v2` binary.
 # The v2 release archive is checksum-pinned rather than sourced from the v1 npm package.
 RUN npm_config_prefix=/opt/paseo-check-tools npm_config_cache=/tmp/npm-cache npm install --global --no-audit --no-fund \
-    @anthropic-ai/claude-code@2.1.322 \
+    @anthropic-ai/claude-code@2.1.326 \
     @openai/codex@0.105.0 \
     opencode-ai@1.19.5 \
     && command -v claude \
     && command -v codex \
     && command -v opencode \
     && npm_config_prefix=/opt/paseo-check-tools npm ls --global --depth=0 \
-      @anthropic-ai/claude-code@2.1.322 \
+      @anthropic-ai/claude-code@2.1.326 \
       @openai/codex@0.105.0 \
       opencode-ai@1.19.5 \
     && curl --fail --show-error --location \
@@ -107,14 +107,14 @@ RUN npm_config_prefix=/opt/paseo-check-tools npm_config_cache=/tmp/npm-cache npm
     && rm -rf /tmp/npm-cache /tmp/opencode-v2.tar.gz \
     && chown -R builder:builder /home/builder /opt/paseo-check-tools /opt/paseo-opencode-v2
 
-# Firefox 1.58.2 prerequisites beyond the retained Chromium/WebKit environment.
+# Firefox and Git-over-SSH test prerequisites beyond the package environment.
 # Keep these in the check target so browser coverage cannot change package inputs.
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ffmpeg libdbus-glib-1-2 \
+    ffmpeg libdbus-glib-1-2 openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 LABEL io.paseo.check.playwright-version="1.58.2" \
-      io.paseo.check.claude-code-version="2.1.322" \
+      io.paseo.check.claude-code-version="2.1.326" \
       io.paseo.check.codex-version="0.105.0" \
       io.paseo.check.opencode-version="1.19.5" \
       io.paseo.check.opencode-v2-version="2.2.5" \

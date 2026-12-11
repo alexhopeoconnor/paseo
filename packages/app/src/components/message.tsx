@@ -32,6 +32,8 @@ import { useAssistantMessageRenderLimit } from "@/hooks/use-settings";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative, isWeb } from "@/constants/platform";
 import { useProvidersSnapshot } from "@/hooks/use-providers-snapshot";
+import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
+import { useRevealsWithoutHover } from "@/hooks/hover-reveal";
 import { useRevealedText, type MarkdownPhase } from "@/hooks/use-revealed-text";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
@@ -59,24 +61,23 @@ import type {
   AgentProvider,
   ProviderSwitchContextSummary,
   ToolCallDetail,
+  McpToolIdentity,
 } from "@getpaseo/protocol/agent-types";
 import type { AgentAttachment } from "@getpaseo/protocol/messages";
-import {
-  ArrowRightLeft,
-  Check,
-  CheckSquare,
-  ChevronDown,
-  ChevronRight,
-  CircleDot,
-  Copy,
-  FileSymlink,
-  Info,
-  MicVocal,
-  Plus,
-  Scissors,
-  TriangleAlertIcon,
-  XCircle,
-} from "lucide-react-native";
+import ArrowRightLeft from "lucide-react-native/icons/arrow-right-left";
+import Check from "lucide-react-native/icons/check";
+import CheckSquare from "lucide-react-native/icons/square-check-big";
+import ChevronDown from "lucide-react-native/icons/chevron-down";
+import ChevronRight from "lucide-react-native/icons/chevron-right";
+import CircleDot from "lucide-react-native/icons/circle-dot";
+import Copy from "lucide-react-native/icons/copy";
+import FileSymlink from "lucide-react-native/icons/file-symlink";
+import Info from "lucide-react-native/icons/info";
+import MicVocal from "lucide-react-native/icons/mic-vocal";
+import Plus from "lucide-react-native/icons/plus";
+import Scissors from "lucide-react-native/icons/scissors";
+import TriangleAlertIcon from "lucide-react-native/icons/triangle-alert";
+import XCircle from "lucide-react-native/icons/circle-x";
 import type { ComponentType, ReactNode } from "react";
 import * as React from "react";
 import {
@@ -488,7 +489,7 @@ export const UserMessage = memo(function UserMessage({
   isPending = false,
   disableOuterSpacing,
 }: UserMessageProps) {
-  const isCompact = useIsCompactFormFactor();
+  const revealsWithoutHover = useRevealsWithoutHover();
   const { t } = useTranslation();
   const [isHovered, setIsHovered] = useState(false);
   const [lightboxMetadata, setLightboxMetadata] = useState<AttachmentMetadata | null>(null);
@@ -504,7 +505,7 @@ export const UserMessage = memo(function UserMessage({
   const hasText = message.trim().length > 0;
   const hasImages = images.length > 0;
   const hasAttachments = attachments.length > 0;
-  const showTrailingRow = !isPending && hasText && (isCompact || isNative || isHovered);
+  const showTrailingRow = !isPending && hasText && (revealsWithoutHover || isHovered);
   const formattedTimestamp = useMemo(
     () => formatMessageTimestamp(new Date(timestamp)),
     [timestamp],
@@ -718,6 +719,7 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
   metrics,
 }: AssistantTurnFooterProps) {
   const { t } = useTranslation();
+  const { finePointer } = usePointerCapabilities();
   const [hovered, setHovered] = useState(false);
   const [pressedReveal, setPressedReveal] = useState(false);
   const revealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -743,12 +745,12 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
 
   const primaryLabel = durationLabel || timestampLabel;
   const canSwap = Boolean(durationLabel && timestampLabel);
-  const showTimestamp = canSwap && (isWeb ? hovered : pressedReveal);
+  const showTimestamp = canSwap && (finePointer ? hovered : pressedReveal);
 
   const handleHoverIn = useCallback(() => setHovered(true), []);
   const handleHoverOut = useCallback(() => setHovered(false), []);
   const handlePress = useCallback(() => {
-    if (isWeb || !canSwap) return;
+    if (finePointer || !canSwap) return;
     if (revealTimerRef.current) {
       clearTimeout(revealTimerRef.current);
     }
@@ -757,7 +759,7 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
       setPressedReveal(false);
       revealTimerRef.current = null;
     }, TIMESTAMP_REVEAL_MS);
-  }, [canSwap]);
+  }, [canSwap, finePointer]);
   const handleFork = useCallback(
     (target: AssistantForkTarget) => {
       return onFork?.(target);
@@ -1129,7 +1131,7 @@ const expandableBadgeStylesheet = StyleSheet.create((theme) => ({
     ...(isWeb ? { cursor: "auto" as const, userSelect: "text" as const } : {}),
   },
   pressableExpanded: {
-    backgroundColor: theme.colors.surface1,
+    backgroundColor: theme.colors.surfaceHover,
   },
   pressableExpandedAttached: {
     borderColor: theme.colors.border,
@@ -1196,7 +1198,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   onExpand,
   occurrenceKey,
   message,
-  timestamp: _timestamp,
+  timestamp,
   workspaceRoot,
   serverId,
   client,
@@ -1257,6 +1259,8 @@ export const AssistantMessage = memo(function AssistantMessage({
         client={client}
         workspaceRoot={workspaceRoot}
         serverId={serverId}
+        occurrenceKey={occurrenceKey}
+        itemTimestampMs={phase === "complete" ? timestamp : undefined}
       />
       {showExpansionFooter ? (
         <AssistantMessageFooter phase={phase} expanded={expanded} onExpand={onExpand} />
@@ -1951,6 +1955,7 @@ export const ExpandableBadge = memo(function ExpandableBadge({
 }: ExpandableBadgeProps) {
   const { t } = useTranslation();
   const resolvedDisableOuterSpacing = useDisableOuterSpacing(disableOuterSpacing);
+  const { finePointer } = usePointerCapabilities();
   const [isHovered, setIsHovered] = useState(false);
   const [isOpenFileHovered, setIsOpenFileHovered] = useState(false);
   const [isPressed, setIsPressed] = useState(false);
@@ -2052,7 +2057,7 @@ export const ExpandableBadge = memo(function ExpandableBadge({
   const ThemedIcon = useMemo(() => (icon ? withUnistyles(icon) : null), [icon]);
   const iconNode = renderExpandableBadgeIcon({ isError, isActive, ThemedIcon });
   const iconSlotNode = renderExpandableBadgeIconSlot({
-    showChevron: isInteractive && (isHovered || isExpanded),
+    showChevron: isInteractive && isActive,
     chevronStyle,
     iconNode,
   });
@@ -2066,12 +2071,14 @@ export const ExpandableBadge = memo(function ExpandableBadge({
       }
     : {};
 
+  const allowsBadgePointerHover = finePointer || isWeb;
+
   return (
     <View
       style={containerStyle}
       testID={testID}
-      onPointerEnter={isWeb ? handleHoverIn : undefined}
-      onPointerLeave={isWeb ? handleHoverOut : undefined}
+      onPointerEnter={allowsBadgePointerHover ? handleHoverIn : undefined}
+      onPointerLeave={allowsBadgePointerHover ? handleHoverOut : undefined}
     >
       <View style={[pressableStyle, expandableBadgeStylesheet.headerRow]}>
         <Pressable
@@ -2137,6 +2144,7 @@ function areExpandableBadgePropsEqual(previous: ExpandableBadgeProps, next: Expa
 interface ToolCallProps {
   serverId?: string;
   toolName: string;
+  mcp?: McpToolIdentity;
   args?: unknown;
   result?: unknown;
   error?: unknown;
@@ -2159,6 +2167,7 @@ interface ToolCallProps {
 export const ToolCall = memo(function ToolCall({
   serverId,
   toolName,
+  mcp,
   args,
   result,
   error,
@@ -2201,11 +2210,17 @@ export const ToolCall = memo(function ToolCall({
     return undefined;
   }, [detail, args, result]);
 
-  const targetAgentTitle = useTargetAgentTitle({ serverId, toolName, detail: effectiveDetail });
+  const targetAgentTitle = useTargetAgentTitle({
+    serverId,
+    toolName,
+    mcp,
+    detail: effectiveDetail,
+  });
   const presentation = useMemo(
     () =>
       buildToolCallPresentation({
         toolName,
+        mcp,
         status,
         error: error ?? null,
         detail: effectiveDetail,
@@ -2214,7 +2229,7 @@ export const ToolCall = memo(function ToolCall({
         targetAgentTitle,
         resolveIcon: resolveToolCallIcon,
       }),
-    [toolName, status, error, effectiveDetail, metadata, cwd, targetAgentTitle],
+    [toolName, mcp, status, error, effectiveDetail, metadata, cwd, targetAgentTitle],
   );
   const handleOpenFile = useMemo(() => {
     const openFilePath = presentation.openFilePath;
@@ -2228,6 +2243,7 @@ export const ToolCall = memo(function ToolCall({
     if (!shouldRenderInline) {
       openToolCall({
         toolName,
+        mcp,
         displayName: presentation.displayName,
         summary: presentation.summary,
         detail: presentation.detail,
@@ -2244,6 +2260,7 @@ export const ToolCall = memo(function ToolCall({
     toggleExpanded,
     openToolCall,
     toolName,
+    mcp,
     presentation.detail,
     presentation.displayName,
     presentation.summary,
@@ -2278,6 +2295,7 @@ export const ToolCall = memo(function ToolCall({
     return (
       <ToolCallDetailsContent
         toolName={toolName}
+        mcp={mcp}
         detail={presentation.detail}
         errorText={presentation.errorText}
         maxHeight={maxDetailHeight}
@@ -2287,6 +2305,7 @@ export const ToolCall = memo(function ToolCall({
   }, [
     shouldRenderInline,
     toolName,
+    mcp,
     presentation.detail,
     presentation.errorText,
     presentation.isLoadingDetails,
@@ -2324,6 +2343,7 @@ export const ToolCall = memo(function ToolCall({
 
 function areToolCallPropsEqual(previous: ToolCallProps, next: ToolCallProps) {
   if (previous.toolName !== next.toolName) return false;
+  if (previous.mcp !== next.mcp) return false;
   if (previous.serverId !== next.serverId) return false;
   if (previous.args !== next.args) return false;
   if (previous.result !== next.result) return false;

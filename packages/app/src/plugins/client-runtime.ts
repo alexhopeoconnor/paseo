@@ -21,6 +21,7 @@ import { revealWorkspaceFile } from "@/workspace/file-open/reveal";
 import { resolveFileOpenPanelPlacement } from "./workspace-panels/placement";
 import type { InstalledPlugin } from "./types";
 import { pluginWorkspaceLayoutSource } from "./workspace-layout";
+import { defaultSidebarViewSelectionStore } from "./sidebar-view/selection";
 
 export function createPluginClientRuntime(
   installation: InstalledPlugin,
@@ -36,6 +37,8 @@ export function createPluginClientRuntime(
     i18n: installation.i18n,
     playAudio: createPlayAudio(audio, installation.lifetime.signal),
     hosts: getPluginClientApi(installation).hosts,
+    lifetimeSignal: installation.lifetime.signal,
+    sidebarViewStore: defaultSidebarViewSelectionStore,
     addComposerPill(contribution) {
       return pluginButtonStore.addComposerPill(installation, contribution);
     },

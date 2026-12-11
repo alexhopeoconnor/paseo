@@ -34,7 +34,6 @@ import {
   waitForWorkspaceTabsVisible,
 } from "../support/helpers/workspace-tabs";
 import { getServerId } from "../support/helpers/server-id";
-import { expectAppRoute } from "../support/helpers/route-assertions";
 import { openSettingsSection } from "../support/helpers/settings";
 import { buildHostWorkspaceRoute } from "@/utils/host-routes";
 import { WORKSPACE_DECK_MAX_MOUNTED_WORKSPACES } from "@/screens/workspace/workspace-deck-retention";
@@ -49,11 +48,7 @@ import {
   waitForWorkspaceInSidebar,
   workspaceDeckEntryLocator,
 } from "../support/helpers/workspace-ui";
-import {
-  openSessions,
-  clickSessionRow,
-  expectWorkspaceTabVisible,
-} from "../support/helpers/archive-tab";
+import { expectWorkspaceTabVisible } from "../support/helpers/archive-tab";
 import { expectInFlightForkAvailable } from "../support/helpers/assistant-fork";
 import {
   scrollTimelineToNewestLoadedEdge,
@@ -643,10 +638,9 @@ async function visitEvictionWorkspaces(
   page: Page,
   agents: readonly { agentId: string; workspaceId: string }[],
 ): Promise<void> {
-  for (const [index, agent] of agents.entries()) {
-    await openSessions(page);
-    await clickSessionRow(page, `Workspace eviction ${index + 1}.`);
-    await expectAppRoute(page, buildHostWorkspaceRoute(getServerId(), agent.workspaceId));
+  const serverId = getServerId();
+  for (const agent of agents) {
+    await switchWorkspaceViaSidebar({ page, serverId, workspaceId: agent.workspaceId });
     await expectWorkspaceTabVisible(page, agent.agentId);
     await expectComposerVisible(page);
   }
@@ -764,7 +758,7 @@ async function expectCompletedSubmissionClearsAfterMissedRunningTransition(
   const agent = await seedMockAgentWorkspace({
     repoPrefix: `submission-missed-running-${testInfo.workerIndex}-`,
     title: "Submission missed running transition",
-    model: "ten-second-stream",
+    model: "e2e-fast-stream",
   });
   try {
     await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
@@ -801,7 +795,7 @@ async function expectProviderAcknowledgementBeforeRpcAcceptanceSettlesSubmission
   const agent = await seedMockAgentWorkspace({
     repoPrefix: `submission-ack-before-rpc-${testInfo.workerIndex}-`,
     title: "Submission acknowledgement before RPC",
-    model: "ten-second-stream",
+    model: "e2e-fast-stream",
   });
   const prompt = "Settle this provider-acknowledged submission.";
   try {
@@ -1764,7 +1758,7 @@ test.describe("Agent message submission", () => {
         ).toHaveCount(0);
       });
 
-      await test.step("tapping Send still steers and takes the queued row along", async () => {
+      await test.step("tapping Send still steers without sweeping the queued row", async () => {
         const steeredPrompt = "Steer this turn with a tap.";
         await fillComposerDraft(page, steeredPrompt);
         await page.getByRole("button", { name: "Send and steer", exact: true }).click();
@@ -1773,13 +1767,13 @@ test.describe("Agent message submission", () => {
         expect(request.text).toBe(steeredPrompt);
         expect(request.activeTurnBehavior).toBe("steer");
         gate.accept(1);
-        await expect(
-          page.getByTestId("user-message").filter({ hasText: steeredPrompt }),
-        ).toHaveCount(1);
-        await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(0);
+        const steeredMessage = page.getByTestId("user-message").filter({ hasText: steeredPrompt });
+        await expect(steeredMessage).toHaveCount(1);
+        await expect(steeredMessage).toHaveAttribute("aria-busy", "false");
+        await expect(page.getByRole("button", { name: "Send queued message now" })).toHaveCount(1);
         await expect(
           page.getByTestId("user-message").filter({ hasText: queuedPrompt }),
-        ).toHaveCount(1);
+        ).toHaveCount(0);
       });
     } finally {
       await agent.cleanup();
@@ -1816,6 +1810,72 @@ test.describe("Agent message submission", () => {
       expect(gate.requestCount()).toBe(1);
       await page.reload();
       await expectUncertainQueuedSubmissionRetained(page, prompt);
+      expect(gate.requestCount()).toBe(1);
+    } finally {
+      await agent.cleanup();
+    }
+  });
+
+  test("clears an uncertain chat after timeout and keeps the old attempt through reload", async ({
+    page,
+  }, testInfo) => {
+    test.setTimeout(120_000);
+    const gate = await gateNextAgentMessage(page);
+    const agent = await startRunningMockAgent(page, {
+      prefix: `timeout-start-fresh-${testInfo.workerIndex}-`,
+      model: "one-minute-stream",
+      prompt: "Keep the agent running while the next send times out.",
+    });
+    const prompt = "This timed-out message must stay recoverable.";
+    try {
+      await fillComposerDraft(page, prompt);
+      await sendDraftToQueue(page);
+      await gate.waitForRequest();
+      await gate.disconnect();
+      await expectUncertainQueuedSubmissionRetained(page, prompt);
+      await testInfo.attach("timeout-uncertain-attempt", {
+        body: await page.screenshot({ path: testInfo.outputPath("timeout-uncertain-attempt.png") }),
+        contentType: "image/png",
+      });
+
+      await page.getByTestId("composer-submission-needs-review").first().click();
+      const sheet = page.getByTestId("composer-submission-recovery-sheet");
+      await expect(sheet).toBeVisible();
+      await expect(sheet.getByTestId("composer-submission-recovery-preview")).toHaveText(prompt);
+      await sheet.getByRole("button", { name: "Start a fresh draft" }).click();
+      await expect(sheet).toHaveCount(0);
+      await expectComposerDraft(page, "");
+      await expectComposerEditable(page);
+      // The large reminder is gone, but the exact attempt remains discoverable.
+      await expect(page.getByTestId("composer-submission-needs-review")).toHaveCount(0);
+      const historyAction = page.getByTestId("composer-submission-history");
+      await expect(historyAction).toBeVisible();
+      await expect(historyAction).toContainText("Previous submissions (1)");
+      await testInfo.attach("timeout-fresh-draft", {
+        body: await page.screenshot({ path: testInfo.outputPath("timeout-fresh-draft.png") }),
+        contentType: "image/png",
+      });
+
+      await page.reload();
+      await expectComposerDraft(page, "");
+      await expect(page.getByTestId("composer-submission-needs-review")).toHaveCount(0);
+      await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toHaveCount(0);
+      const reloadedHistory = page.getByTestId("composer-submission-history");
+      await expect(reloadedHistory).toBeVisible();
+      await reloadedHistory.click();
+      const historySheet = page.getByTestId("composer-submission-history-sheet");
+      await expect(historySheet).toBeVisible();
+      await expect(historySheet.getByText(prompt)).toBeVisible();
+      await testInfo.attach("timeout-reload-history", {
+        body: await page.screenshot({ path: testInfo.outputPath("timeout-reload-history.png") }),
+        contentType: "image/png",
+      });
+      await historySheet.getByRole("button", { name: /Inspect previous submission/ }).click();
+      await expect(
+        page
+          .getByTestId("composer-submission-recovery-sheet")
+          .getByTestId("composer-submission-recovery-preview"),
+      ).toHaveText(prompt);
       expect(gate.requestCount()).toBe(1);
     } finally {
       await agent.cleanup();

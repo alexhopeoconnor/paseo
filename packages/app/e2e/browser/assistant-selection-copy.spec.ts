@@ -690,6 +690,91 @@ test("copying an assistant selection preserves Markdown structure and links", as
   }
 });
 
+async function selectAcrossStreamingMessageRows(page: Page, firstText: string, lastText: string) {
+  return assistantMessageBlocks(page).evaluateAll(
+    (rows, text) => {
+      const firstRow = rows[0];
+      const lastRow = rows.at(-1);
+      if (!firstRow || !lastRow || firstRow === lastRow)
+        throw new Error("Expected two message rows");
+      function findText(row: Element, search: string): [Text, number] {
+        const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode();
+        while (node) {
+          const index = (node as Text).data.indexOf(search);
+          if (index >= 0) return [node as Text, index];
+          node = walker.nextNode();
+        }
+        throw new Error(`Expected text in message row: ${search}`);
+      }
+      const [startNode, start] = findText(firstRow, text.firstText);
+      const [endNode, end] = findText(lastRow, text.lastText);
+      const range = document.createRange();
+      range.setStart(startNode, start);
+      range.setEnd(endNode, end + text.lastText.length);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      return {
+        firstId: firstRow.getAttribute("data-history-row-id"),
+        lastId: lastRow.getAttribute("data-history-row-id"),
+      };
+    },
+    { firstText, lastText },
+  );
+}
+
+test("copies across assistant rows while the later response streams", async ({
+  context,
+  page,
+}, testInfo) => {
+  test.setTimeout(90_000);
+  const first = "Streaming selection begins here.";
+  const second = "Streaming selection ends here.";
+  const response = [first, second, `More streamed words: ${"later ".repeat(200)}`].join("\n\n");
+  const agent = await seedMockAgentWorkspace({
+    repoPrefix: "assistant-selection-live-copy-",
+    git: false,
+    title: "Streaming selection copy",
+    initialPrompt: "Stream the first response.",
+    featureValues: {
+      mockStreamingAssistantResponse: response,
+      mockStreamingAssistantIntervalMs: 30,
+    },
+  });
+  try {
+    await allowRichClipboard(context);
+    await openAgentRoute(page, agent);
+    await agent.client.waitForFinish(agent.agentId, 45_000);
+    await expect(
+      assistantMessageBlocks(page).getByText(first, { exact: false }).first(),
+    ).toBeVisible();
+    await agent.client.sendAgentMessage(agent.agentId, "Stream the second response.");
+    const blocks = assistantMessageBlocks(page);
+    await expect(blocks).toHaveCount(2, { timeout: 30_000 });
+    await expect(blocks.last().getByText(second, { exact: false })).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(
+      page.getByRole("button", { name: /^(stop|canceling) agent$/i }).first(),
+    ).toBeVisible();
+    const rows = await selectAcrossStreamingMessageRows(page, first, second);
+    expect(rows.firstId).toBeTruthy();
+    expect(rows.lastId).toBeTruthy();
+    expect(rows.firstId).not.toBe(rows.lastId);
+    await copySelection(page);
+    const copied = await readPlainClipboard(page);
+    expect(copied.split(first)).toHaveLength(3);
+    expect(copied.split(second)).toHaveLength(3);
+    await expect(
+      page.getByRole("button", { name: /^(stop|canceling) agent$/i }).first(),
+    ).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("streaming-selection.png") });
+  } finally {
+    await agent.cleanup();
+  }
+});
+
 test("pasting an assistant selection preserves literal underscores and authored links", async ({
   context,
   page,

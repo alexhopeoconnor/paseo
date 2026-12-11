@@ -17,6 +17,7 @@ export interface PendingWorkspaceDraftSubmission {
   cwd: string;
   provider: AgentProvider;
   clientMessageId: string;
+  draftOccurrenceKey?: string;
   timestamp: number;
   modeId?: string;
   model?: string;

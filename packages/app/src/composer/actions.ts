@@ -1,5 +1,5 @@
 import type { SelectedFile } from "@/attachments/selected-file";
-import { prepareImageAttachmentsForSend } from "@/attachments/service";
+import { prepareImageAttachmentsForSend, withRetainedAttachments } from "@/attachments/service";
 import { FILE_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
 import type { AgentProvider, ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { optimisticEnqueueAgentMessage } from "@/agent-queue";
@@ -296,12 +296,11 @@ export interface CancelComposerAgentInput {
   client: ComposerCancelClient | null;
   agentId: string;
   isAgentRunning: boolean;
-  isCancellingAgent: boolean;
   isConnected: boolean;
 }
 
 export function cancelComposerAgent(input: CancelComposerAgentInput): Promise<void> | null {
-  if (!input.isAgentRunning || input.isCancellingAgent) return null;
+  if (!input.isAgentRunning) return null;
   if (!input.isConnected || !input.client) return null;
   try {
     return Promise.resolve(input.client.cancelAgent(input.agentId));
@@ -388,11 +387,13 @@ async function prepareImagePayload(
   images: AttachmentMetadata[],
   inlineImages?: ReadonlyArray<{ data: string; mimeType: string }>,
 ) {
-  if (input.uploadImages) return { attachments: await input.uploadImages(images) };
-  return await prepareImageAttachmentsForSend({
-    client: input.client,
-    images,
-    ...(inlineImages && inlineImages.length > 0 ? { inlineImages: [...inlineImages] } : {}),
+  return await withRetainedAttachments(images, async () => {
+    if (input.uploadImages) return { attachments: await input.uploadImages(images) };
+    return await prepareImageAttachmentsForSend({
+      client: input.client,
+      images,
+      ...(inlineImages && inlineImages.length > 0 ? { inlineImages: [...inlineImages] } : {}),
+    });
   });
 }
 

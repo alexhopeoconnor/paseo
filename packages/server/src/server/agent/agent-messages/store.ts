@@ -81,6 +81,7 @@ export interface AgentMessageQueueStore {
   markHeld(recipientId: string): Promise<PersistedQueuedMessage[]>;
   /** Atomically turn interrupted dispatches into durable uncertain records. */
   markUncertain(recipientId: string, ids: readonly string[]): Promise<PersistedQueuedMessage[]>;
+  clearHeld(recipientId: string): Promise<void>;
   clearUrgency(recipientId: string, ids: readonly string[]): Promise<void>;
   promote(
     recipientId: string,

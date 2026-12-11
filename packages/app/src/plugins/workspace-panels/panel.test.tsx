@@ -1,153 +1,548 @@
 /**
  * @vitest-environment jsdom
  */
-import { act } from "react";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import React, { act, useMemo } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { RetainedPanel } from "@/components/retained-panel";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  createPaneFocusContextValue,
   PaneFocusProvider,
   PaneProvider,
-  type PaneContextValue,
-  type PaneFocusContextValue,
 } from "@/panels/pane-context";
-import { SheetPaneHostProvider } from "@/screens/workspace/sheet-pane/host";
-import { useWorkspaceLayoutStore, type SheetTab } from "@/stores/workspace-layout-store";
-import { PluginPanelMount } from "./panel";
+import { CoreRegistriesProvider } from "@/core-actions/testing";
+import { useSessionStore, type Agent, type WorkspaceDescriptor } from "@/stores/session-store";
+import { collectAllTabs, useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { seedSessionHosts, seedSessionWorkspaces } from "@/test/seed-session";
+import { getPanelInstanceAttributes } from "@/panels/panel-instance-attributes";
+import { pluginExecutionApprovals } from "../execution-approval";
+import { pluginRegistry } from "../registry";
+import { pluginWorkspaceLayoutSource } from "../workspace-layout";
+import { pluginPanelRegistration } from "./panel";
 
-// The sheet bridge also imports native navigation/gesture portals. This test
-// supplies only its context boundary; visibility uses the real layout store.
-vi.mock("@/screens/workspace/sheet-pane/host", async () => {
-  const { createContext, useContext } = await import("react");
-  const Context = createContext<unknown>(null);
+const SERVER_ID = "server-panel-test";
+const WORKSPACE_ID = "workspace-panel-test";
+const WORKSPACE_KEY = `${SERVER_ID}:${WORKSPACE_ID}`;
+
+function createWorkspaceDescriptor(): WorkspaceDescriptor {
   return {
-    SheetPaneHostProvider: Context.Provider,
-    useSheetPaneHostIfAny: () => useContext(Context),
+    createdAt: null,
+    lastUserMessageAt: null,
+    id: WORKSPACE_ID,
+    projectId: "project-1",
+    projectDisplayName: "project",
+    projectRootPath: "/repo",
+    workspaceDirectory: "/repo",
+    projectKind: "git",
+    workspaceKind: "local_checkout",
+    name: "main",
+    status: "done",
+    diffStat: null,
+    scripts: [],
+    statusEnteredAt: null,
+    archivingAt: null,
+  };
+}
+
+function createAgent(id: string): Agent {
+  return {
+    serverId: SERVER_ID,
+    id,
+    workspaceId: WORKSPACE_ID,
+    provider: "codex",
+    status: "idle",
+    createdAt: new Date("2026-04-01T03:00:00.000Z"),
+    updatedAt: new Date("2026-04-01T03:00:00.000Z"),
+    lastUserMessageAt: null,
+    lastActivityAt: new Date("2026-04-01T03:00:00.000Z"),
+    capabilities: {
+      supportsStreaming: true,
+      supportsSessionPersistence: true,
+      supportsDynamicModes: true,
+      supportsMcpServers: true,
+      supportsReasoningStream: true,
+      supportsToolInvocations: true,
+    },
+    currentModeId: null,
+    availableModes: [],
+    pendingPermissions: [],
+    persistence: null,
+    title: "Test agent",
+    cwd: "/repo",
+    model: null,
+    parentAgentId: null,
+    labels: {},
+    archivedAt: null,
+    turn: { phase: "idle", cancellationRequestId: null },
+  };
+}
+
+const fakeDaemon = {
+  observeEvents: () => ({
+    ready: Promise.resolve({ subscriptionId: "events" }),
+    subscribe: () => () => undefined,
+    release: async () => undefined,
+  }),
+} as unknown as DaemonClient;
+
+vi.mock("@/runtime/host-runtime", async (importOriginal) => {
+  const actual = (await importOriginal()) as typeof import("@/runtime/host-runtime");
+  return {
+    ...actual,
+    useHostRuntimeClient: () => fakeDaemon,
   };
 });
 
-const pane: PaneContextValue = {
-  serverId: "server",
-  workspaceId: "workspace",
-  host: "main",
-  tabId: "plugin_tab",
-  target: {
-    kind: "plugin",
-    pluginId: "codium",
-    panelId: "editor",
-    context: "workspace",
-  },
-  openTab: () => {},
-  openPreferredTarget: () => {},
-  closeCurrentTab: () => {},
-  retargetCurrentTab: () => {},
-  setCurrentTabState: () => {},
-  openFileInWorkspace: () => {},
-  openImportSheet: () => {},
-};
+function installPluginWithBundle(bundleCode: string) {
+  pluginExecutionApprovals.setDecision(SERVER_ID, "test-plugin", "approved");
+  pluginRegistry.installCatalog(
+    SERVER_ID,
+    [
+      {
+        id: "test-plugin",
+        requirements: { paseo: ">=0.8.0" },
+        clientBundle: bundleCode,
+      },
+    ],
+    { client: fakeDaemon, audio: { play: async () => 0 } },
+  );
+  const plugin = pluginRegistry.getSnapshot().find((p) => p.id === "test-plugin");
+  if (!plugin) throw new Error("Failed to install test-plugin");
+  return plugin;
+}
 
-const sheetHost = {
-  workspaceKey: "server:workspace",
-  serverId: "server",
-  workspaceId: "workspace",
-  isWorkspaceFocused: true,
-  buildContent: () => {
-    throw new Error("unused");
-  },
-};
+describe("PluginPanel params, identity, revision, and tab.state delivery", () => {
+  const roots: Root[] = [];
+  const containers: HTMLElement[] = [];
 
-const unfocused: PaneFocusContextValue = {
-  isWorkspaceFocused: true,
-  isPaneFocused: false,
-  isInteractive: false,
-  focusPane: () => {},
-};
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-describe("PluginPanelMount tab visibility", () => {
-  let root: Root | null = null;
-  let container: HTMLElement | null = null;
+  beforeEach(async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    await vi.waitFor(() => expect(useWorkspaceLayoutStore.persist.hasHydrated()).toBe(true));
+    useSessionStore.setState((state) => ({ ...state, sessions: {} }));
+    useWorkspaceLayoutStore.setState({
+      layoutMode: "split-panes",
+      sheetsByWorkspace: {},
+      layoutByWorkspace: {},
+      splitSizesByWorkspace: {},
+      explorerSidebarPaneIdByWorkspace: {},
+      sidePaneIdByWorkspace: {},
+      hiddenAgentIdsByWorkspace: {},
+      pinnedAgentIdsByWorkspace: {},
+      focusRestorationByWorkspace: {},
+      panelRevisionByWorkspace: {},
+    });
+    seedSessionHosts([SERVER_ID]);
+    await vi.waitFor(() =>
+      expect(useSessionStore.getState().sessions[SERVER_ID]?.hasRestoredCachedDirectory).toBe(true),
+    );
+    useSessionStore.getState().updateSessionClient(SERVER_ID, fakeDaemon);
+    seedSessionWorkspaces(SERVER_ID, new Map([[WORKSPACE_ID, createWorkspaceDescriptor()]]));
+  });
 
   afterEach(() => {
-    if (root) {
-      act(() => root?.unmount());
-    }
-    root = null;
-    container?.remove();
-    container = null;
+    for (const root of roots.splice(0)) act(() => root.unmount());
+    for (const container of containers.splice(0)) container.remove();
+    pluginRegistry.removeHost(SERVER_ID);
+    pluginExecutionApprovals.clearHost(SERVER_ID);
+    seedSessionHosts([]);
+    vi.unstubAllGlobals();
   });
 
-  it("reports actual retained visibility even while the pane is unfocused", () => {
-    const visibleValues: (boolean | undefined)[] = [];
-    const onVisible = vi.fn((visible: boolean | undefined) => visibleValues.push(visible));
-    container = document.createElement("div");
+  function mountTab(tabId: string) {
+    const container = document.createElement("div");
+    containers.push(container);
     document.body.appendChild(container);
-    root = createRoot(container);
+    const root = createRoot(container);
+    roots.push(root);
 
-    const render = (active: boolean) => {
-      root?.render(
-        <PaneProvider value={pane}>
-          <PaneFocusProvider value={unfocused}>
-            <RetainedPanel active={active}>
-              <PluginPanelMount>
-                {(tab) => {
-                  onVisible(tab.visible);
-                  return null;
-                }}
-              </PluginPanelMount>
-            </RetainedPanel>
-          </PaneFocusProvider>
-        </PaneProvider>,
+    function Harness({ activeTabId }: { activeTabId: string }) {
+      const layout = useWorkspaceLayoutStore((s) => s.layoutByWorkspace[WORKSPACE_KEY]);
+      const revision = useWorkspaceLayoutStore(
+        (s) => s.panelRevisionByWorkspace[WORKSPACE_KEY]?.[activeTabId] ?? 0,
       );
-    };
-
-    act(() => render(true));
-    act(() => render(false));
-    act(() => render(true));
-
-    expect(visibleValues).toEqual([true, false, true]);
-    expect(unfocused.isInteractive).toBe(false);
-  });
-  it("hides a covered plugin sheet and restores visibility when the top sheet closes", () => {
-    const workspaceKey = "server:workspace";
-    const sheet = (tabId: string): SheetTab => ({
-      tab: { tabId, target: pane.target, createdAt: 1 },
-      policy: { openAsTab: true },
-      parentTabId: null,
-    });
-    const lower = sheet(pane.tabId!);
-    const upper = sheet("top_plugin");
-    const observed: boolean[] = [];
-    act(() => {
-      useWorkspaceLayoutStore.setState({ sheetsByWorkspace: { [workspaceKey]: [lower, upper] } });
-    });
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    act(() =>
-      root?.render(
-        <SheetPaneHostProvider value={sheetHost}>
-          <PaneProvider value={pane}>
-            <PaneFocusProvider value={unfocused}>
-              <PluginPanelMount>
-                {(tab) => {
-                  observed.push(tab.visible!);
-                  return null;
-                }}
-              </PluginPanelMount>
+      const tab = layout
+        ? collectAllTabs(layout.root).find((candidate) => candidate.tabId === activeTabId)
+        : undefined;
+      const PanelComponent = pluginPanelRegistration.component;
+      const paneValue = useMemo(
+        () =>
+          tab
+            ? {
+                serverId: SERVER_ID,
+                workspaceId: WORKSPACE_ID,
+                host: "main" as const,
+                tabId: tab.tabId,
+                target: tab.target,
+                state: tab.state,
+                panelRevision: revision,
+                openTab: () => {},
+                openPreferredTarget: () => {},
+                closeCurrentTab: () => {},
+                retargetCurrentTab: () => {},
+                setCurrentTabState: (nextState: unknown) =>
+                  useWorkspaceLayoutStore
+                    .getState()
+                    .setTabState(WORKSPACE_KEY, tab.tabId, nextState as never),
+                openFileInWorkspace: () => {},
+                openImportSheet: () => {},
+              }
+            : null,
+        [tab, revision],
+      );
+      if (!paneValue) return null;
+      return (
+        <CoreRegistriesProvider>
+          <PaneProvider value={paneValue}>
+            <PaneFocusProvider
+              value={createPaneFocusContextValue({ isWorkspaceFocused: true, isPaneFocused: true })}
+            >
+              <PanelComponent />
             </PaneFocusProvider>
           </PaneProvider>
-        </SheetPaneHostProvider>,
-      ),
-    );
-    expect(observed.at(-1)).toBe(false);
-    act(() => {
-      useWorkspaceLayoutStore.setState({ sheetsByWorkspace: { [workspaceKey]: [lower] } });
+        </CoreRegistriesProvider>
+      );
+    }
+
+    const render = async () => {
+      await act(async () => {
+        root.render(<Harness activeTabId={tabId} />);
+      });
+    };
+    return { container, render };
+  }
+
+  it("delivers updated params, bumps revision, and preserves tab.state when reusing a tab", async () => {
+    const plugin = installPluginWithBundle(`(function(require) {
+      const React = require("react");
+      const { Text, Pressable } = require("react-native");
+      const { z } = require("zod");
+      const { useTabState } = require("@getpaseo/plugin/client");
+      const stateSchema = z.object({ note: z.string() });
+      function DecisionPanel({ params, revision, tab }) {
+        const [localCount, setLocalCount] = React.useState(0);
+        const [tabState, setTabState] = useTabState(tab, stateSchema, { note: "initial" });
+        return React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(Text, { testID: "output" }, \`\${params.decisionId}|\${revision}|\${tabState.note}|\${localCount}\`),
+          React.createElement(Pressable, {
+            testID: "save-state",
+            onPress: () => {
+              setLocalCount((n) => n + 1);
+              setTabState({ note: "saved-note" });
+            },
+          })
+        );
+      }
+      return { default: function(client) {
+        client.addWorkspacePanel({
+          id: "decision",
+          title: "Decision",
+          icon: "File",
+          params: z.object({ decisionId: z.string() }),
+          Component: DecisionPanel,
+        });
+        return function() {};
+      }};
+    })`);
+
+    const layout = pluginWorkspaceLayoutSource(plugin).layout(WORKSPACE_ID);
+    const first = layout.open({ panelId: "decision", params: { decisionId: "D1" } });
+    const mounted = mountTab(first.tabId);
+    await mounted.render();
+    expect(mounted.container.textContent).toBe("D1|1|initial|0");
+
+    // Persist tab state and local state on the mounted instance.
+    const button = mounted.container.querySelector('[data-testid="save-state"]');
+    expect(button).toBeInstanceOf(HTMLElement);
+    await act(async () => {
+      (button as HTMLElement).click();
     });
-    expect(observed.at(-1)).toBe(true);
-    act(() => {
-      useWorkspaceLayoutStore.setState({ sheetsByWorkspace: {} });
+    expect(mounted.container.textContent).toBe("D1|1|saved-note|1");
+
+    await act(async () => {
+      layout.open({ panelId: "decision", params: { decisionId: "D2" } });
     });
+    expect(mounted.container.textContent).toBe("D2|2|saved-note|1");
+  });
+
+  it("keeps a mounted panel and its dirty/retained close state across a direct C1 -> C2 swap", async () => {
+    const plugin = installPluginWithBundle(`(function(require) {
+      const React = require("react");
+      const { Text } = require("react-native");
+      function DecisionPanel({ tab }) {
+        React.useEffect(() => {
+          tab.setModified(true);
+          tab.setRetained(true);
+          tab.setCloseProtectionResolver(async () => true);
+        }, [tab]);
+        React.useEffect(() => {
+          globalThis.__panelMounts = (globalThis.__panelMounts ?? 0) + 1;
+          return () => {
+            globalThis.__panelUnmounts = (globalThis.__panelUnmounts ?? 0) + 1;
+          };
+        }, []);
+        return React.createElement(Text, null, "mounted");
+      }
+      return { default: function(client) {
+        client.addWorkspacePanel({
+          id: "decision",
+          title: "Decision",
+          icon: "File",
+          Component: DecisionPanel,
+        });
+        return function() {};
+      }};
+    })`);
+    (globalThis as { __panelMounts?: number }).__panelMounts = 0;
+    const layout = pluginWorkspaceLayoutSource(plugin).layout(WORKSPACE_ID);
+    const opened = layout.open({ panelId: "decision" });
+    const mounted = mountTab(opened.tabId);
+    await mounted.render();
+    const identity = { serverId: SERVER_ID, workspaceId: WORKSPACE_ID, tabId: opened.tabId };
+    expect(mounted.container.textContent).toBe("mounted");
+    expect(getPanelInstanceAttributes(identity)).toMatchObject({
+      modified: true,
+      retained: true,
+      resolveCloseProtection: expect.any(Function),
+    });
+    expect((globalThis as { __panelMounts?: number }).__panelMounts).toBe(1);
+
+    // A make-before-break client replacement keeps the same installation and
+    // mounted component. The panel's own dirty/retention state remains owned by
+    // that mount rather than being reset by the transport swap.
+    await act(async () => {
+      pluginRegistry.installCatalog(
+        SERVER_ID,
+        [
+          {
+            id: "test-plugin",
+            requirements: { paseo: ">=0.8.0" },
+            clientBundle: plugin.clientBundle,
+          },
+        ],
+        { client: {} as DaemonClient, audio: { play: async () => 0 } },
+      );
+    });
+    expect(mounted.container.textContent).toBe("mounted");
+    expect((globalThis as { __panelMounts?: number }).__panelMounts).toBe(1);
+    expect(getPanelInstanceAttributes(identity)).toMatchObject({
+      modified: true,
+      retained: true,
+      resolveCloseProtection: expect.any(Function),
+    });
+  });
+
+  it("delivers host-enforced agentId alongside extra params on addAgentPanel", async () => {
+    useSessionStore.getState().setAgents(SERVER_ID, new Map([["a1", createAgent("a1")]]));
+    const plugin = installPluginWithBundle(`(function(require) {
+      const React = require("react");
+      const { Text } = require("react-native");
+      const { z } = require("zod");
+      function AgentPrPanel({ params, revision }) {
+        return React.createElement(Text, null, \`\${params.agentId}|\${params.prNumber}|\${params.commentId ?? "none"}|\${revision}\`);
+      }
+      return { default: function(client) {
+        client.addAgentPanel({
+          id: "agent-pr",
+          title: "Agent PR",
+          icon: "File",
+          params: z.object({ prNumber: z.number(), commentId: z.string().optional() }),
+          identity: (p) => \`\${p.agentId}:\${p.prNumber}\`,
+          Component: AgentPrPanel,
+        });
+        return function() {};
+      }};
+    })`);
+
+    const layout = pluginWorkspaceLayoutSource(plugin).layout(WORKSPACE_ID);
+    const opened = layout.open({
+      panelId: "agent-pr",
+      params: { agentId: "a1", prNumber: 7, commentId: "c1" },
+    });
+    const mounted = mountTab(opened.tabId);
+    await mounted.render();
+    expect(mounted.container.textContent).toBe("a1|7|c1|1");
+
+    await act(async () => {
+      layout.open({
+        panelId: "agent-pr",
+        params: { agentId: "a1", prNumber: 7, commentId: "c2" },
+      });
+    });
+    expect(mounted.container.textContent).toBe("a1|7|c2|2");
+  });
+
+  it("shows unavailable when a restored tab target fails the current params schema", async () => {
+    const plugin = installPluginWithBundle(`(function(require) {
+      const React = require("react");
+      const { Text } = require("react-native");
+      return { default: function(client) {
+        client.addWorkspacePanel({
+          id: "decision",
+          title: "Decision",
+          icon: "File",
+          Component: () => React.createElement(Text, null, "v1-ok"),
+        });
+        return function() {};
+      }};
+    })`);
+
+    const layout = pluginWorkspaceLayoutSource(plugin).layout(WORKSPACE_ID);
+    const opened = layout.open({ panelId: "decision" });
+    const mounted = mountTab(opened.tabId);
+    await mounted.render();
+    expect(mounted.container.textContent).toBe("v1-ok");
+
+    // Simulate upgrading the plugin to require `decisionId: z.string()` while the old tab remains in layout.
+    await act(async () => {
+      installPluginWithBundle(`(function(require) {
+        const React = require("react");
+        const { Text } = require("react-native");
+        const { z } = require("zod");
+        return { default: function(client) {
+          client.addWorkspacePanel({
+            id: "decision",
+            title: "Decision",
+            icon: "File",
+            params: z.object({ decisionId: z.string() }),
+            Component: ({ params }) => React.createElement(Text, null, params.decisionId.toUpperCase()),
+          });
+          return function() {};
+        }};
+      })`);
+    });
+
+    expect(mounted.container.textContent).toBe("This plugin panel is unavailable.");
+  });
+
+  it("validates and applies schema defaults when rendering a restored tab target", async () => {
+    const plugin = installPluginWithBundle(`(function(require) {
+      const React = require("react");
+      const { Text } = require("react-native");
+      return { default: function(client) {
+        client.addWorkspacePanel({
+          id: "decision",
+          title: "Decision",
+          icon: "File",
+          Component: () => React.createElement(Text, null, "v1-ok"),
+        });
+        return function() {};
+      }};
+    })`);
+
+    const layout = pluginWorkspaceLayoutSource(plugin).layout(WORKSPACE_ID);
+    const opened = layout.open({ panelId: "decision" });
+    const mounted = mountTab(opened.tabId);
+    await mounted.render();
+    expect(mounted.container.textContent).toBe("v1-ok");
+
+    await act(async () => {
+      installPluginWithBundle(`(function(require) {
+        const React = require("react");
+        const { Text } = require("react-native");
+        const { z } = require("zod");
+        return { default: function(client) {
+          client.addWorkspacePanel({
+            id: "decision",
+            title: "Decision",
+            icon: "File",
+            params: z.object({ filter: z.string().default("open") }),
+            Component: ({ params }) => React.createElement(Text, null, params.filter),
+          });
+          return function() {};
+        }};
+      })`);
+    });
+
+    expect(mounted.container.textContent).toBe("open");
+  });
+
+  it("renders transforming params schemas once on open without rejecting output values", async () => {
+    const plugin = installPluginWithBundle(`(function(require) {
+      const React = require("react");
+      const { Text } = require("react-native");
+      const { z } = require("zod");
+      return { default: function(client) {
+        client.addWorkspacePanel({
+          id: "transform-pr",
+          title: "Transform PR",
+          icon: "File",
+          params: z.object({
+            prNumber: z.string().transform(Number),
+            label: z.string().transform((value) => value + "!"),
+          }),
+          identity: (p) => String(p.prNumber),
+          Component: ({ params, revision }) =>
+            React.createElement(Text, null, \`\${typeof params.prNumber}:\${params.prNumber}|\${params.label}|\${revision}\`),
+        });
+        return function() {};
+      }};
+    })`);
+
+    const layout = pluginWorkspaceLayoutSource(plugin).layout(WORKSPACE_ID);
+    const opened = layout.open({
+      panelId: "transform-pr",
+      params: { prNumber: "42", label: "hi" },
+    });
+    const mounted = mountTab(opened.tabId);
+    await mounted.render();
+    expect(mounted.container.textContent).toBe("number:42|hi!|1");
+    expect(layout.get().tabs.find((tab) => tab.id === opened.tabId)?.params).toEqual({
+      prNumber: 42,
+      label: "hi!",
+    });
+
+    await act(async () => {
+      layout.open({
+        panelId: "transform-pr",
+        params: { prNumber: "042", label: "yo" },
+      });
+    });
+    expect(mounted.container.textContent).toBe("number:42|yo!|2");
+  });
+
+  it("reports unexpected params transform errors through SurfaceErrorBoundary", async () => {
+    const plugin = installPluginWithBundle(`(function(require) {
+      const React = require("react");
+      const { Text } = require("react-native");
+      return { default: function(client) {
+        client.addWorkspacePanel({
+          id: "decision",
+          title: "Decision",
+          icon: "File",
+          Component: () => React.createElement(Text, null, "v1-ok"),
+        });
+        return function() {};
+      }};
+    })`);
+
+    const layout = pluginWorkspaceLayoutSource(plugin).layout(WORKSPACE_ID);
+    const opened = layout.open({ panelId: "decision" });
+    const mounted = mountTab(opened.tabId);
+    await mounted.render();
+    expect(mounted.container.textContent).toBe("v1-ok");
+
+    await act(async () => {
+      installPluginWithBundle(`(function(require) {
+        const React = require("react");
+        const { Text } = require("react-native");
+        const { z } = require("zod");
+        return { default: function(client) {
+          client.addWorkspacePanel({
+            id: "decision",
+            title: "Decision",
+            icon: "File",
+            params: z.object({}).transform(() => {
+              throw new Error("transform boom");
+            }),
+            Component: () => React.createElement(Text, null, "never"),
+          });
+          return function() {};
+        }};
+      })`);
+    });
+
+    expect(mounted.container.textContent).toBe("Plugin failed: transform boom");
   });
 });

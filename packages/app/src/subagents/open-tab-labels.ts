@@ -2,29 +2,143 @@ import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import type { Agent } from "@/stores/session-store";
 
-// Observe one open per tab lifetime. An update from another page using this browser's
-// client ID may close the label while this page still has the old tab on screen.
-export function observeOpenAgentTabs(input: {
-  agentIds: readonly string[];
-  agents: readonly (Agent | null)[];
-  label: string;
+/** One agent tab as the observation sees it, including a tab whose close is pending. */
+export interface ObservedAgentTab {
+  tabId: string;
+  agentId: string;
+  closing: boolean;
+}
+
+/**
+ * Per-hook lifetime. The first pass over persisted layout is passive: a stored false label wins,
+ * because the tab may have been closed by another page sharing this client identity. A tab
+ * instance that appears later is an explicit open and may publish true again.
+ */
+export interface OpenAgentTabLabelState {
+  /** Agents whose current open lifetime has already published or was already marked open. */
   observed: Set<string>;
-}): string[] {
-  const present = new Set(input.agentIds);
+  /** Tab instances this hook has already accounted for. */
+  seenTabIds: Set<string>;
+  /** Tab instances that disappeared after being seen; stale layout cannot pass for a reopen. */
+  closedTabIds: Set<string>;
+  /** Agents explicitly reopened after the first pass, including while a failed write retries. */
+  explicitAgentIds: Set<string>;
+  initialized: boolean;
+}
+
+export function createOpenAgentTabLabelState(): OpenAgentTabLabelState {
+  return {
+    observed: new Set(),
+    seenTabIds: new Set(),
+    closedTabIds: new Set(),
+    explicitAgentIds: new Set(),
+    initialized: false,
+  };
+}
+
+/**
+ * Explicit reveals consumed by this page. A workspace screen can mount after navigation already
+ * created the tab, so the first observation must still treat that one tab as an explicit open.
+ * Each focus request is consumed once; a later remount sees the same request and stays passive.
+ */
+const consumedReveals = new WeakSet<object>();
+
+interface ObserveOpenAgentTabsInput {
+  tabs: readonly ObservedAgentTab[];
+  agents: ReadonlyMap<string, Agent | null>;
+  label: string;
+  state: OpenAgentTabLabelState;
+  reveal?: { tabId: string } | null;
+}
+
+function consumeReveal(input: ObserveOpenAgentTabsInput): void {
+  const reveal = input.reveal;
+  if (!reveal || consumedReveals.has(reveal)) return;
+  const tab = input.tabs.find((candidate) => candidate.tabId === reveal.tabId);
+  if (!tab || tab.closing) return;
+  consumedReveals.add(reveal);
+  input.state.explicitAgentIds.add(tab.agentId);
+  input.state.observed.delete(tab.agentId);
+}
+
+function trackTabInstances(
+  input: ObserveOpenAgentTabsInput,
+  presentTabIds: ReadonlySet<string>,
+): void {
+  const { state } = input;
+  for (const tab of input.tabs) {
+    if (state.seenTabIds.has(tab.tabId) || state.closedTabIds.has(tab.tabId)) continue;
+    state.seenTabIds.add(tab.tabId);
+    if (!state.initialized) continue;
+    state.explicitAgentIds.add(tab.agentId);
+    state.observed.delete(tab.agentId);
+  }
+  for (const tabId of state.seenTabIds) {
+    if (presentTabIds.has(tabId)) continue;
+    state.seenTabIds.delete(tabId);
+    state.closedTabIds.add(tabId);
+  }
+}
+
+function collectAgentIdsToPublish(
+  input: ObserveOpenAgentTabsInput,
+  openAgentIds: ReadonlySet<string>,
+  tabAgentIds: ReadonlySet<string>,
+): string[] {
+  const { state } = input;
   const toPublish: string[] = [];
-  for (const agent of input.agents) {
-    if (!agent) continue;
-    if (!agent.parentAgentId || agent.archivedAt) {
-      input.observed.delete(agent.id);
+  for (const agentId of tabAgentIds) {
+    const agent = input.agents.get(agentId);
+    if (!agent || !agent.parentAgentId || agent.archivedAt) {
+      state.observed.delete(agentId);
+      state.explicitAgentIds.delete(agentId);
       continue;
     }
-    if (input.observed.has(agent.id)) continue;
-    input.observed.add(agent.id);
-    if (agent.labels[input.label] !== "true") toPublish.push(agent.id);
+    if (!openAgentIds.has(agentId) || state.observed.has(agentId)) continue;
+    state.observed.add(agentId);
+
+    const value = agent.labels[input.label];
+    if (value === "true") {
+      state.explicitAgentIds.delete(agentId);
+      continue;
+    }
+    // Passive hydration respects durable close intent. A new tab instance or explicit reveal
+    // has already marked the agent explicit, so only that reopen can publish true over a
+    // false label.
+    if (value === "false" && !state.explicitAgentIds.has(agentId)) continue;
+    toPublish.push(agentId);
   }
-  for (const agentId of input.observed) {
-    if (!present.has(agentId)) input.observed.delete(agentId);
+  return toPublish;
+}
+
+function pruneObservationState(
+  state: OpenAgentTabLabelState,
+  tabAgentIds: ReadonlySet<string>,
+): void {
+  for (const agentId of state.observed) {
+    if (!tabAgentIds.has(agentId)) state.observed.delete(agentId);
   }
+  for (const agentId of state.explicitAgentIds) {
+    if (!tabAgentIds.has(agentId)) state.explicitAgentIds.delete(agentId);
+  }
+}
+
+/**
+ * Returns the agents whose open label should be written now. An agent is published once per open
+ * lifetime, except when a new tab instance or an explicit reveal proves a reopen after a durable
+ * close.
+ */
+export function observeOpenAgentTabs(input: ObserveOpenAgentTabsInput): string[] {
+  const { state } = input;
+  const presentTabIds = new Set(input.tabs.map((tab) => tab.tabId));
+  consumeReveal(input);
+  trackTabInstances(input, presentTabIds);
+
+  const openAgentIds = new Set(input.tabs.flatMap((tab) => (tab.closing ? [] : [tab.agentId])));
+  const tabAgentIds = new Set(input.tabs.map((tab) => tab.agentId));
+  const toPublish = collectAgentIdsToPublish(input, openAgentIds, tabAgentIds);
+  pruneObservationState(state, tabAgentIds);
+  state.initialized = true;
   return toPublish;
 }
 
@@ -32,6 +146,7 @@ const writes = new Map<string, Promise<void>>();
 
 // A close must follow even an unacknowledged open for the same browser and agent.
 // An earlier failure does not prevent the next user action from recording its intent.
+// This queue is per page; the server label is the coordination point between pages.
 export function writeAgentTabLabel(input: {
   client: Pick<DaemonClient, "updateAgent" | "clientId">;
   serverId: string;

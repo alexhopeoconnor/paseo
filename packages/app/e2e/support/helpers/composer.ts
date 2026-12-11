@@ -89,6 +89,13 @@ export async function typeIntoFocusedComposer(page: Page, text: string): Promise
 }
 
 export async function sendDraftToQueue(page: Page): Promise<void> {
+  // A send attempted while the composer is still reading recovery evidence is
+  // rejected before presentation; wait for that read so the keypress is real.
+  await expect(page.getByTestId("composer-root")).toHaveAttribute(
+    "data-submission-recovery-state",
+    "ready",
+    { timeout: 15_000 },
+  );
   await composerInput(page).press("Control+Enter");
 }
 

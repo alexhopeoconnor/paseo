@@ -49,7 +49,7 @@ function run(createAgent: () => Promise<unknown>, clearConsumedDraft = captureCl
 }
 
 beforeEach(() => {
-  useDraftStore.setState({ drafts: {} });
+  useDraftStore.setState({ drafts: {}, metadataByDraftKey: {} });
   useWorkspaceDraftSubmissionStore.setState({ pendingByDraftId: {}, setupByDraftId: {} });
   useCreateFlowStore.setState({ pendingByDraftId: {} });
   useWorkspaceAttachmentsStore.setState({ attachmentsByScope: { [SCOPE_KEY]: [] } });
@@ -91,6 +91,74 @@ describe("createWorkspaceAgentInBackground", () => {
     expect(useWorkspaceDraftSubmissionStore.getState().setupByDraftId[DRAFT_ID]?.setup.cwd).toBe(
       "/work/new-repo",
     );
+  });
+
+  it("keeps the draft when its metadata changed after the submission captured ownership", async () => {
+    const clearConsumedDraft = captureCleanup();
+    useDraftStore.getState().patchDraftMetadata({
+      draftKey: DRAFT_KEY,
+      patch: { pluginSelection: "changed" },
+    });
+
+    await run(async () => {}, clearConsumedDraft);
+
+    expect(draftText()).toBe("do the thing");
+    expect(useDraftStore.getState().metadataByDraftKey[DRAFT_KEY]).toEqual({
+      pluginSelection: "changed",
+    });
+  });
+
+  it("keeps a newer draft when resuming an operation that consumed an older occurrence", async () => {
+    const consumed = useDraftStore.getState().getDraftSubmissionSnapshot(DRAFT_KEY);
+    if (!consumed) throw new Error("Expected an active draft snapshot");
+    saveDraft("newer draft while creation was pending");
+    useWorkspaceDraftSubmissionStore.getState().setDraftSetup({
+      draftId: DRAFT_ID,
+      setup: {
+        cwd: "/work/newer",
+        provider: "codex",
+        modeId: null,
+        model: null,
+        thinkingOptionId: null,
+        providerOptions: {},
+      },
+    });
+    useWorkspaceAttachmentsStore.getState().addWorkspaceAttachment({
+      scopeKey: SCOPE_KEY,
+      attachment: {
+        kind: "chat_history",
+        id: "newer-context",
+        attachment: {
+          type: "text",
+          mimeType: "text/plain",
+          contextKind: "chat_history",
+          title: "Newer context",
+          text: "Keep this context",
+        },
+        source: { serverId: "local", agentId: "agent-1" },
+      },
+    });
+    const cleanup = captureWorkspaceDraftCleanup({
+      draftId: DRAFT_ID,
+      draftKey: DRAFT_KEY,
+      clearDraft: (lifecycle) =>
+        useDraftStore.getState().clearDraftInput({ draftKey: DRAFT_KEY, lifecycle }),
+      draftContextScopeKey: SCOPE_KEY,
+      expectedOwnership: {
+        draftOccurrenceKey: consumed.draftOccurrenceKey,
+        draftVersion: consumed.version,
+        submissionCheckpointId: consumed.submissionCheckpointId ?? null,
+      },
+    });
+
+    await run(async () => {}, cleanup);
+
+    expect(draftText()).toBe("newer draft while creation was pending");
+    expect(useDraftStore.getState().drafts[DRAFT_KEY]?.lifecycle).toBe("active");
+    expect(useWorkspaceDraftSubmissionStore.getState().setupByDraftId[DRAFT_ID]?.setup.cwd).toBe(
+      "/work/newer",
+    );
+    expect(useWorkspaceAttachmentsStore.getState().attachmentsByScope[SCOPE_KEY]).toHaveLength(1);
   });
 
   it("creates one agent and clears the consumed draft setup, attachments and input", async () => {

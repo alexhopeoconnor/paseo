@@ -28,6 +28,7 @@ import {
   type DraftInput,
   type DraftSubmissionRestoreSnapshot,
   type DraftSubmissionSnapshot,
+  type StartFreshDraftResult,
 } from "@/stores/draft-store";
 import { useShallow } from "zustand/shallow";
 import type { ComposerTextSource } from "@/composer/text-source";
@@ -84,12 +85,19 @@ export interface AgentInputDraft {
   setAttachments: (updater: AttachmentUpdater) => void;
   getRevision: () => number;
   clear: (lifecycle: "sent" | "abandoned") => void;
+  /**
+   * Replaces exactly the observed occurrence with a fresh empty draft. The old
+   * recovery attempt and its attachment references stay in durable history.
+   */
+  startFreshDraft: (expected: DraftSubmissionRestoreSnapshot) => Promise<StartFreshDraftResult>;
   submissionBinding: DraftSubmissionBinding;
   submissionSnapshot: DraftSubmissionSnapshot | null;
   isHydrated: boolean;
   attachmentFocusRequestId: number;
   composerState: DraftComposerState | null;
 }
+
+export type { StartFreshDraftResult } from "@/stores/draft-store";
 
 export interface DraftSubmissionBinding {
   flushAfterPaint: () => void;
@@ -288,6 +296,16 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     (lifecycle: "sent" | "abandoned") => {
       useDraftStore.getState().clearDraftInput({ draftKey, lifecycle });
       if (lifecycle === "sent") useDraftStore.getState().clearDraftMetadata({ draftKey });
+    },
+    [draftKey],
+  );
+
+  const startFreshDraft = useCallback(
+    (expected: DraftSubmissionRestoreSnapshot) => {
+      if (expected.draftKey !== draftKey) {
+        return Promise.resolve<StartFreshDraftResult>({ status: "changed", snapshot: null });
+      }
+      return useDraftStore.getState().startFreshDraft(expected);
     },
     [draftKey],
   );
@@ -528,6 +546,7 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     setAttachments,
     getRevision,
     clear,
+    startFreshDraft,
     submissionBinding,
     submissionSnapshot,
     isHydrated,

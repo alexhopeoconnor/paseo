@@ -1,5 +1,5 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
+import { getOpenAgentTabLabel, parentAddressLabels } from "@getpaseo/protocol/agent-labels";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildWorkspaceTabSnapshot,
@@ -262,6 +262,100 @@ describe("workspace subagents integration", () => {
         new Set(),
       ).map((row) => row.id),
     ).toEqual([child.id]);
+  });
+
+  it("keeps a cross-workspace child this client closed out of auto-opened tabs", () => {
+    const workspaceKey = buildWorkspaceTabPersistenceKey({
+      serverId: SERVER_ID,
+      workspaceId: WORKSPACE_ID,
+    });
+    expect(workspaceKey).toBeTruthy();
+
+    const parent = makeAgent({
+      id: "parent-agent",
+      workspaceId: "ws-parent",
+      title: "Parent agent",
+    });
+    const child = makeAgent({
+      id: "child-agent",
+      labels: {
+        ...parentAddressLabels({ serverId: SERVER_ID, agentId: parent.id }),
+        [getOpenAgentTabLabel("client-1")]: "false",
+      },
+      title: "Cross-workspace child",
+    });
+
+    initializeAgents([parent, child]);
+    reconcileWorkspaceTabs(workspaceKey!, deriveVisibilityFromSession());
+
+    expect(getWorkspaceAgentTabIds(workspaceKey!)).toEqual([]);
+    expect(
+      selectSubagentsForParent(
+        useSessionStore.getState(),
+        {
+          serverId: SERVER_ID,
+          parentAgentId: parent.id,
+        },
+        new Set(),
+      ).map((row) => row.id),
+    ).toEqual([child.id]);
+
+    appendAgent(
+      makeAgent({
+        ...child,
+        labels: parentAddressLabels({
+          serverId: SERVER_ID,
+          agentId: parent.id,
+        }),
+      }),
+    );
+    reconcileWorkspaceTabs(workspaceKey!, deriveVisibilityFromSession());
+
+    expect(getWorkspaceAgentTabIds(workspaceKey!)).toEqual(["agent_child-agent"]);
+  });
+
+  it("does not resurrect a deliberately closed child when it is unarchived", () => {
+    const workspaceKey = buildWorkspaceTabPersistenceKey({
+      serverId: SERVER_ID,
+      workspaceId: WORKSPACE_ID,
+    });
+    expect(workspaceKey).toBeTruthy();
+
+    const parent = makeAgent({
+      id: "parent-agent",
+      workspaceId: "ws-parent",
+      title: "Parent agent",
+    });
+    const labels = {
+      ...parentAddressLabels({ serverId: SERVER_ID, agentId: parent.id }),
+      [getOpenAgentTabLabel("client-1")]: "false",
+    };
+    const archivedChild = makeAgent({
+      id: "child-agent",
+      labels,
+      archivedAt: AGENT_TIMESTAMP,
+      title: "Cross-workspace child",
+    });
+
+    initializeAgents([parent, archivedChild]);
+    reconcileWorkspaceTabs(workspaceKey!, deriveVisibilityFromSession());
+    expect(getWorkspaceAgentTabIds(workspaceKey!)).toEqual([]);
+
+    // Unarchive alone must not turn a deliberately closed child back into an auto-opened tab.
+    appendAgent(makeAgent({ ...archivedChild, archivedAt: null }));
+    reconcileWorkspaceTabs(workspaceKey!, deriveVisibilityFromSession());
+    expect(getWorkspaceAgentTabIds(workspaceKey!)).toEqual([]);
+
+    // Only an explicit reopen writes the label back to true.
+    appendAgent(
+      makeAgent({
+        ...archivedChild,
+        archivedAt: null,
+        labels: parentAddressLabels({ serverId: SERVER_ID, agentId: parent.id }),
+      }),
+    );
+    reconcileWorkspaceTabs(workspaceKey!, deriveVisibilityFromSession());
+    expect(getWorkspaceAgentTabIds(workspaceKey!)).toEqual(["agent_child-agent"]);
   });
 
   it("opens a subagent in Explorer when Explorer is preferred", () => {

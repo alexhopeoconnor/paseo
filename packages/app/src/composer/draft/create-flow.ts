@@ -19,6 +19,7 @@ import { encodeAttachmentsForSend } from "@/attachments/service";
 
 interface CreateAttempt {
   clientMessageId: string;
+  draftOccurrenceKey?: string;
   text: string;
   timestamp: Date;
   images?: AttachmentMetadata[];
@@ -86,6 +87,7 @@ interface SubmitContext {
   attachments: ComposerAttachment[];
   cwd: string;
   clientMessageId?: string;
+  draftOccurrenceKey?: string;
   preparedPayload?: PreparedComposerSendPayload;
   presentation?: CreateFlowPresentation;
 }
@@ -93,6 +95,12 @@ interface SubmitContext {
 function throwCreateInputError(message: string, setFormError: (message: string) => void): never {
   setFormError(message);
   throw new Error(message);
+}
+
+function draftOccurrenceFields(draftOccurrenceKey: string | undefined): {
+  draftOccurrenceKey?: string;
+} {
+  return draftOccurrenceKey ? { draftOccurrenceKey } : {};
 }
 
 async function prepareDraftCreateAttempt(input: {
@@ -105,7 +113,15 @@ async function prepareDraftCreateAttempt(input: {
   noHostSelectedMessage: string;
   initialPromptRequiredMessage: string;
 }): Promise<{ attempt: CreateAttempt; pendingServerId: string }> {
-  const { text, attachments, cwd, clientMessageId, preparedPayload, presentation } = input.submit;
+  const {
+    text,
+    attachments,
+    cwd,
+    clientMessageId,
+    draftOccurrenceKey,
+    preparedPayload,
+    presentation,
+  } = input.submit;
   const trimmedPrompt = text.trim();
   const pendingServerId = input.getPendingServerId();
   if (!pendingServerId) {
@@ -140,6 +156,7 @@ async function prepareDraftCreateAttempt(input: {
     pendingServerId,
     attempt: {
       clientMessageId: clientMessageId ?? `${input.draftId}:initial-message`,
+      ...draftOccurrenceFields(draftOccurrenceKey),
       text: trimmedPrompt,
       timestamp: new Date(),
       ...(wirePayload.images.length > 0 ? { images: wirePayload.images } : {}),
@@ -354,6 +371,7 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
       attachments,
       cwd,
       clientMessageId,
+      draftOccurrenceKey,
       preparedPayload,
       presentation,
     }: SubmitContext) => {
@@ -383,6 +401,7 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
             attachments,
             cwd,
             clientMessageId,
+            draftOccurrenceKey,
             preparedPayload,
             presentation,
           },
@@ -411,6 +430,9 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
             serverId: pendingServerId,
             agentId: null,
             clientMessageId: attempt.clientMessageId,
+            ...(attempt.draftOccurrenceKey
+              ? { draftOccurrenceKey: attempt.draftOccurrenceKey }
+              : {}),
             text: attempt.text,
             timestamp: attempt.timestamp.getTime(),
             ...(attempt.images && attempt.images.length > 0 ? { images: attempt.images } : {}),

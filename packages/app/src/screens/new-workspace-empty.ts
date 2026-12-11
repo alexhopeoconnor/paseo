@@ -13,18 +13,47 @@ export interface CreateEmptyWorkspaceInput {
     prompt: string;
     attachments: AgentAttachment[];
     withInitialAgent: boolean;
-  }) => Promise<ReturnType<typeof normalizeWorkspaceDescriptor>>;
+    kind: "empty-workspace";
+    draftId: string;
+    worktreeSlug?: string;
+    draftOccurrenceKey: string | null;
+    clientMessageId?: string | null;
+  }) => Promise<{
+    workspace: ReturnType<typeof normalizeWorkspaceDescriptor>;
+    creationAttemptId?: string;
+  }>;
   serverId: string;
+  draftId: string;
+  worktreeSlug: string;
+  draftOccurrenceKey: string | null;
+  clientMessageId?: string | null;
   navigate: (serverId: string, workspaceId: string) => void;
 }
 
-export async function runCreateEmptyWorkspace(input: CreateEmptyWorkspaceInput): Promise<void> {
-  const { payload, ensureWorkspace, serverId, navigate } = input;
-  const ensuredWorkspace = await ensureWorkspace({
+export async function runCreateEmptyWorkspace(
+  input: CreateEmptyWorkspaceInput,
+): Promise<{ creationAttemptId?: string }> {
+  const {
+    payload,
+    ensureWorkspace,
+    serverId,
+    draftId,
+    worktreeSlug,
+    draftOccurrenceKey,
+    clientMessageId,
+    navigate,
+  } = input;
+  const ensured = await ensureWorkspace({
     cwd: payload.cwd,
     prompt: "",
     attachments: [],
     withInitialAgent: false,
+    kind: "empty-workspace",
+    draftId,
+    worktreeSlug,
+    draftOccurrenceKey,
+    clientMessageId,
   });
-  navigate(serverId, ensuredWorkspace.id);
+  navigate(serverId, ensured.workspace.id);
+  return { creationAttemptId: ensured.creationAttemptId };
 }

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { draftCreationKey } from "./creation-key";
+import {
+  creationAuthoredInputKey,
+  creationOperationId,
+  creationRequestFingerprint,
+  draftCreationKey,
+} from "./creation-key";
 
 const request = {
   config: { provider: "codex", cwd: "/repo", model: "gpt-6" },
@@ -89,5 +94,73 @@ describe("draftCreationKey", () => {
     });
     expect(terminalKey).not.toBe(chatKey);
     expect(terminalKey.startsWith("draft-1:")).toBe(true);
+  });
+});
+
+describe("creationOperationId", () => {
+  const attempt = {
+    draftOccurrenceKey: "occurrence-1",
+    kind: "chat",
+    launchTargetKey: "chat",
+    request: workspaceRequest,
+  };
+
+  it("stays the same across a reload that only regenerates the initial message id", () => {
+    const retried = {
+      ...attempt,
+      request: {
+        ...workspaceRequest,
+        agent: { ...workspaceRequest.agent, clientMessageId: "draft-1:regenerated" },
+      },
+    };
+    expect(creationOperationId("new-workspace", retried)).toBe(
+      creationOperationId("new-workspace", attempt),
+    );
+    expect(creationRequestFingerprint(retried.request)).toBe(
+      creationRequestFingerprint(attempt.request),
+    );
+  });
+
+  it("changes when the authored draft occurrence changes", () => {
+    expect(
+      creationOperationId("new-workspace", {
+        ...attempt,
+        draftOccurrenceKey: "occurrence-2",
+      }),
+    ).not.toBe(creationOperationId("new-workspace", attempt));
+  });
+});
+
+describe("creationAuthoredInputKey", () => {
+  it("survives setup that can be reconstructed after a reload", () => {
+    const base = {
+      kind: "chat",
+      prompt: "Start the original task.",
+      attachments: [],
+      launchTargetKey: "chat",
+    };
+    expect(
+      creationAuthoredInputKey({
+        ...base,
+        attachments: [{ id: "a-1", mimeType: "text/plain" }],
+      }),
+    ).toBe(
+      creationAuthoredInputKey({ ...base, attachments: [{ mimeType: "text/plain", id: "a-1" }] }),
+    );
+  });
+
+  it("changes when the prompt or launch target changes", () => {
+    const base = {
+      kind: "chat",
+      prompt: "Start the original task.",
+      attachments: [],
+      launchTargetKey: "chat",
+    };
+    expect(creationAuthoredInputKey({ ...base, prompt: "Start the edited task." })).not.toBe(
+      creationAuthoredInputKey(base),
+    );
+    expect(creationAuthoredInputKey({ ...base, launchTargetKey: "terminal:blank" })).not.toBe(
+      creationAuthoredInputKey(base),
+    );
   });
 });

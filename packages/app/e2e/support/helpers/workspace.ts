@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { mkdtemp, readFile, writeFile, rm, mkdir, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -58,44 +58,71 @@ async function configureRemote(input: {
   }
 }
 
-export const createTempGitRepo = async (
-  prefix = "paseo-e2e-",
-  options?: {
-    withRemote?: boolean;
-    originUrl?: string;
-    paseoConfig?: Record<string, unknown>;
-    files?: Array<{ path: string; content: string }>;
-    branches?: string[];
-  },
-): Promise<TempRepo> => {
-  // Keep E2E repo paths short so terminal prompt + typed commands stay visible without zsh clipping.
-  const repoPath = await mkdtemp(path.join(await resolveTempRoot(), prefix));
-  const withRemote = options?.withRemote ?? false;
+interface TempRepoOptions {
+  withRemote?: boolean;
+  originUrl?: string;
+  paseoConfig?: Record<string, unknown>;
+  files?: Array<{ path: string; content: string }>;
+  branches?: string[];
+}
 
-  execSync("git init -b main", { cwd: repoPath, stdio: "ignore" });
+async function initializeFixtureTree(
+  repoPath: string,
+  { files = [], paseoConfig }: TempRepoOptions,
+) {
+  // A plain fixture can reuse the same reviewed README commit in an independent clone.
+  // Custom trees still create their own root, preserving their original history shape.
+  const template = !files.length && !paseoConfig ? process.env.PASEO_E2E_GIT_TEMPLATE : undefined;
+  if (template) {
+    execFileSync("git", [
+      "clone",
+      "--no-hardlinks",
+      "--single-branch",
+      "--branch",
+      "main",
+      "--",
+      template,
+      repoPath,
+    ]);
+    execFileSync("git", ["remote", "remove", "origin"], { cwd: repoPath });
+  } else {
+    execSync("git init -b main", { cwd: repoPath, stdio: "ignore" });
+  }
   execSync('git config user.email "e2e@paseo.test"', { cwd: repoPath, stdio: "ignore" });
   execSync('git config user.name "Paseo E2E"', { cwd: repoPath, stdio: "ignore" });
   execSync("git config commit.gpgsign false", { cwd: repoPath, stdio: "ignore" });
   await writeFile(path.join(repoPath, "README.md"), "# Temp Repo\n");
-  if (options?.paseoConfig) {
-    await writeFile(
-      path.join(repoPath, "paseo.json"),
-      JSON.stringify(options.paseoConfig, null, 2),
-    );
+  if (paseoConfig) {
+    await writeFile(path.join(repoPath, "paseo.json"), JSON.stringify(paseoConfig, null, 2));
   }
-  for (const file of options?.files ?? []) {
+  for (const file of files) {
     const filePath = path.join(repoPath, file.path);
     await mkdir(path.dirname(filePath), { recursive: true });
     await writeFile(filePath, file.content);
   }
   execSync("git add README.md", { cwd: repoPath, stdio: "ignore" });
-  if (options?.paseoConfig) {
+  if (paseoConfig) {
     execSync("git add paseo.json", { cwd: repoPath, stdio: "ignore" });
   }
-  for (const file of options?.files ?? []) {
+  for (const file of files) {
     execSync(`git add ${JSON.stringify(file.path)}`, { cwd: repoPath, stdio: "ignore" });
   }
-  execSync('git commit -m "Initial commit"', { cwd: repoPath, stdio: "ignore" });
+  if (template) {
+    execFileSync("git", ["diff", "--cached", "--exit-code", "--quiet"], { cwd: repoPath });
+  } else {
+    execSync('git commit -m "Initial commit"', { cwd: repoPath, stdio: "ignore" });
+  }
+}
+
+export const createTempGitRepo = async (
+  prefix = "paseo-e2e-",
+  options?: TempRepoOptions,
+): Promise<TempRepo> => {
+  // Keep E2E repo paths short so terminal prompt + typed commands stay visible without zsh clipping.
+  const repoPath = await mkdtemp(path.join(await resolveTempRoot(), prefix));
+  const withRemote = options?.withRemote ?? false;
+
+  await initializeFixtureTree(repoPath, options ?? {});
 
   const branchHeads: Record<string, string> = {};
   const branches = Array.from(new Set(options?.branches ?? []));
@@ -202,6 +229,11 @@ export async function trackForkUpstream(repoPath: string): Promise<string> {
   return execSync("git rev-parse refs/remotes/upstream/main", { cwd: repoPath, stdio: "pipe" })
     .toString()
     .trim();
+}
+
+/** Leaves the checkout on `branch`, the way a user working on a feature has it. */
+export function checkoutBranch(repoPath: string, branch: string): void {
+  execSync(`git checkout ${JSON.stringify(branch)}`, { cwd: repoPath, stdio: "ignore" });
 }
 
 export function readRepoRef(repoPath: string, ref: string): string {

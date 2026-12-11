@@ -1,3 +1,4 @@
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import type { ComposerAttachment } from "@/attachments/types";
 import type { StagedProviderSwitch } from "@/composer/provider-switch";
 import {
@@ -5,6 +6,7 @@ import {
   createSubmissionRecoveryReservation,
   createSubmissionRecoveryRecord,
   getSubmissionRecoveryStore,
+  type SubmissionRecoveryDiscardQueuedResult,
   type SubmissionRecoveryLease,
   type SubmissionRecoveryRecord,
 } from "@/stores/workspace-draft-submission-recovery";
@@ -166,8 +168,8 @@ export async function claimPreparedComposerSubmission(
  */
 export async function discardPreparedComposerSubmission(
   record: SubmissionRecoveryRecord,
-): Promise<void> {
-  await getSubmissionRecoveryStore().discardQueued({
+): Promise<SubmissionRecoveryDiscardQueuedResult> {
+  return await getSubmissionRecoveryStore().discardQueued({
     id: record.id,
     clientMessageId: record.clientMessageId,
     submission: {
@@ -177,11 +179,28 @@ export async function discardPreparedComposerSubmission(
   });
 }
 
+export async function retireUnwrittenSubmission(recovery: PreparedComposerSubmissionRecovery) {
+  if (!recovery.lease) return;
+  return getSubmissionRecoveryStore().retireBeforeWrite({
+    id: recovery.record.id,
+    expectedRevision: recovery.record.revision,
+    expectedClientMessageId: recovery.record.clientMessageId,
+    lease: recovery.lease,
+    now: Date.now(),
+  });
+}
+
+export type ComposerSubmissionReviewResult = "none" | "needs-review" | "retired";
+
 export async function markComposerSubmissionNeedsReview(input: {
   recovery: PreparedComposerSubmissionRecovery;
   error: unknown;
-}): Promise<void> {
-  if (!input.recovery.lease) return;
+}): Promise<ComposerSubmissionReviewResult> {
+  if (!input.recovery.lease) return "none";
+  if (input.error instanceof DaemonConnectionError && input.error.outcome === "not-written") {
+    const result = await retireUnwrittenSubmission(input.recovery);
+    return result?.status === "retired" ? "retired" : "none";
+  }
   const errorMessage =
     input.error instanceof Error ? input.error.message : "The submission outcome is unknown.";
   await getSubmissionRecoveryStore().markNeedsReview({
@@ -190,6 +209,7 @@ export async function markComposerSubmissionNeedsReview(input: {
     errorMessage,
     now: Date.now(),
   });
+  return "needs-review";
 }
 
 export async function markComposerSubmissionSettled(

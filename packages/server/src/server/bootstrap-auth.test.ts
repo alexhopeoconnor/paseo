@@ -1,12 +1,21 @@
+import http from "node:http";
+import os from "node:os";
 import { WebSocket } from "ws";
 import { hash } from "bcryptjs";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import pino from "pino";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
+import { createPaseoDaemon } from "./bootstrap.js";
+import { loadConfig } from "./config.js";
+import { BuiltinPluginLoader } from "./plugins/builtin/index.js";
+import { createTestAgentClients } from "./test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "./test-utils/paseo-daemon.js";
+import { isPlatform } from "../test-utils/platform.js";
 import { DaemonAuthenticationError, DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { readLocalCredentialForTarget } from "./local-credential.js";
+import { formatHelloRejectedFrame } from "./websocket-server.js";
 
 const originalEnv = { ...process.env };
 const CORRECT_PASSWORD_HASH = "$2b$12$OLxyuuP9uLK30Uzc4wQX0O6liuU/Q1t5P2b0Ebf36mULvpVK3DRZW";
@@ -257,28 +266,46 @@ describe("daemon bearer auth", () => {
     }
   });
 
-  test("a desktop-style client connects to its password-protected local daemon without a saved password", async () => {
-    const daemonHandle = await createTestPaseoDaemon({ auth: { password: CORRECT_PASSWORD_HASH } });
-    const target = `127.0.0.1:${daemonHandle.port}`;
-    await writeFile(join(daemonHandle.paseoHome, "paseo.pid"), JSON.stringify({ listen: target }));
-    const client = new DaemonClient({
-      url: `ws://${target}/ws`,
-      clientId: "desktop-managed-test",
-      clientType: "browser",
-      localCredential: async () =>
-        readLocalCredentialForTarget(daemonHandle.paseoHome, target) ?? undefined,
-      webSocketFactory: (url, options) =>
-        new WebSocket(url, options?.protocols, { headers: options?.headers }),
-      reconnect: { enabled: false },
-    });
-    try {
-      await client.connect();
-      expect(client.getLastServerInfoMessage()?.serverId).toBe(daemonHandle.daemon.getServerId());
-    } finally {
-      await client.close();
-      await daemonHandle.close();
-    }
-  });
+  test.each(["127.0.0.1", "0.0.0.0"])(
+    "a desktop client authenticates to its protected primary listener %s without a saved password",
+    async (listen) => {
+      const daemonHandle = await createTestPaseoDaemon({
+        listen,
+        auth: { password: CORRECT_PASSWORD_HASH },
+      });
+      const target = `${listen}:${daemonHandle.port}`;
+      const host =
+        listen === "0.0.0.0"
+          ? (Object.values(os.networkInterfaces())
+              .flat()
+              .find((entry) => entry?.family === "IPv4" && !entry.internal)?.address ?? "127.0.0.1")
+          : listen;
+      await writeFile(
+        join(daemonHandle.paseoHome, "paseo.pid"),
+        JSON.stringify({ listen: target }),
+      );
+      const client = new DaemonClient({
+        url: `ws://${host}:${daemonHandle.port}/ws`,
+        clientId: "desktop-managed-test",
+        clientType: "browser",
+        localCredential: async () =>
+          readLocalCredentialForTarget(daemonHandle.paseoHome, target) ?? undefined,
+        webSocketFactory: (url, options) =>
+          new WebSocket(url, options?.protocols, { headers: options?.headers }),
+        reconnect: { enabled: false },
+      });
+      try {
+        await client.connect();
+        expect(client.getLastServerInfoMessage()).toMatchObject({
+          serverId: daemonHandle.daemon.getServerId(),
+          localCredentialAuth: true,
+        });
+      } finally {
+        await client.close();
+        await daemonHandle.close();
+      }
+    },
+  );
 
   test("rejects a wrong hello password with a protocol frame before close", async () => {
     const daemonHandle = await createTestPaseoDaemon({ auth: { password: CORRECT_PASSWORD_HASH } });
@@ -427,4 +454,379 @@ describe("daemon bearer auth", () => {
       await daemonHandle.close();
     }
   });
+
+  test("sends accepts: [] for incompatible_protocol to capable clients and omits frame for oldest clients", async () => {
+    const daemonHandle = await createTestPaseoDaemon({});
+    try {
+      // Oldest client: no hello_rejection / evolvable_hello_rejection / hello.auth -> close code only
+      {
+        const { ws } = await connectWebSocket({ port: daemonHandle.port });
+        const frames: unknown[] = [];
+        const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+          ws.on("message", (data) => frames.push(JSON.parse(data.toString())));
+          ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+        });
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            clientId: "oldest-client",
+            clientType: "cli",
+            protocolVersion: 0,
+          }),
+        );
+        await expect(closed).resolves.toEqual({
+          code: 4003,
+          reason: "Incompatible protocol version",
+        });
+        expect(frames).toEqual([]);
+      }
+
+      // Legacy hello_rejection-only client -> incompatible_protocol with accepts: []
+      {
+        const { ws } = await connectWebSocket({ port: daemonHandle.port });
+        const frames: unknown[] = [];
+        const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+          ws.on("message", (data) => frames.push(JSON.parse(data.toString())));
+          ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+        });
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            clientId: "legacy-hello-rejection",
+            clientType: "cli",
+            protocolVersion: 0,
+            capabilities: { hello_rejection: true },
+          }),
+        );
+        await expect(closed).resolves.toEqual({
+          code: 4003,
+          reason: "Incompatible protocol version",
+        });
+        expect(frames).toEqual([
+          { type: "hello.rejected", reason: "incompatible_protocol", accepts: [] },
+        ]);
+      }
+
+      // Evolvable client -> incompatible_protocol with accepts: []
+      {
+        const { ws } = await connectWebSocket({ port: daemonHandle.port });
+        const frames: unknown[] = [];
+        const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+          ws.on("message", (data) => frames.push(JSON.parse(data.toString())));
+          ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+        });
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            clientId: "evolvable-client",
+            clientType: "cli",
+            protocolVersion: 0,
+            capabilities: { hello_rejection: true, evolvable_hello_rejection: true },
+          }),
+        );
+        await expect(closed).resolves.toEqual({
+          code: 4003,
+          reason: "Incompatible protocol version",
+        });
+        expect(frames).toEqual([
+          { type: "hello.rejected", reason: "incompatible_protocol", accepts: [] },
+        ]);
+      }
+    } finally {
+      await daemonHandle.close();
+    }
+  });
+
+  test("formatHelloRejectedFrame enforces the wire compatibility matrix across client generations", () => {
+    const oldestHello = {
+      type: "hello" as const,
+      clientId: "oldest",
+      clientType: "cli" as const,
+      protocolVersion: 1,
+    };
+    const legacyHello = {
+      ...oldestHello,
+      clientId: "legacy",
+      capabilities: { hello_rejection: true },
+    };
+    const evolvableHello = {
+      ...oldestHello,
+      clientId: "evolvable",
+      capabilities: { hello_rejection: true, evolvable_hello_rejection: true },
+    };
+
+    // Oldest client never gets a hello.rejected frame.
+    expect(
+      formatHelloRejectedFrame(oldestHello, {
+        reason: "pairing_required",
+        accepts: ["invite"],
+        message: "Pair again",
+      }),
+    ).toBeNull();
+
+    // Legacy client: unknown reason without password -> incompatible_protocol, accepts: [], no message.
+    expect(
+      formatHelloRejectedFrame(legacyHello, {
+        reason: "pairing_required",
+        accepts: ["invite"],
+        message: "Pair again",
+      }),
+    ).toEqual({
+      type: "hello.rejected",
+      reason: "incompatible_protocol",
+      accepts: [],
+    });
+
+    // Legacy client: unknown reason accepting password -> password_required, accepts: ["password"], no message.
+    expect(
+      formatHelloRejectedFrame(legacyHello, {
+        reason: "password_expired",
+        accepts: ["password", "invite"],
+        message: "Rotate password",
+      }),
+    ).toEqual({
+      type: "hello.rejected",
+      reason: "password_required",
+      accepts: ["password"],
+    });
+
+    // Legacy client: known reason strips message and keeps compatible accepts.
+    expect(
+      formatHelloRejectedFrame(legacyHello, {
+        reason: "incorrect_password",
+        accepts: ["password", "invite"],
+        message: "Try again",
+      }),
+    ).toEqual({
+      type: "hello.rejected",
+      reason: "incorrect_password",
+      accepts: ["password"],
+    });
+
+    // Evolvable client receives full open payload.
+    expect(
+      formatHelloRejectedFrame(evolvableHello, {
+        reason: "pairing_required",
+        accepts: ["invite"],
+        message: "Pair again",
+      }),
+    ).toEqual({
+      type: "hello.rejected",
+      reason: "pairing_required",
+      accepts: ["invite"],
+      message: "Pair again",
+    });
+  });
+
+  test("passwordless daemon admits stale localCredential without returning incorrect_password", async () => {
+    const daemonHandle = await createTestPaseoDaemon();
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${daemonHandle.port}/ws`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+      const serverInfo = new Promise<Record<string, unknown>>((resolve, reject) => {
+        ws.once("message", (data) =>
+          resolve(JSON.parse(data.toString()) as Record<string, unknown>),
+        );
+        ws.once("close", (code, reason) =>
+          reject(new Error(`closed (${code}: ${reason.toString()})`)),
+        );
+      });
+      ws.send(
+        JSON.stringify({
+          type: "hello",
+          clientId: "stale-passwordless-local-cred",
+          clientType: "cli",
+          protocolVersion: 1,
+          auth: { kind: "localCredential", token: "stale-local-token" },
+        }),
+      );
+      await expect(serverInfo).resolves.toMatchObject({
+        type: "session",
+        message: { payload: { status: "server_info", localCredentialAuth: false } },
+      });
+      ws.close();
+    } finally {
+      await daemonHandle.close();
+    }
+  });
+
+  test("admits matching localCredential even with forwarded external headers and falls back to password when stale", async () => {
+    const daemonHandle = await createTestPaseoDaemon({ auth: { password: CORRECT_PASSWORD_HASH } });
+    const target = `127.0.0.1:${daemonHandle.port}`;
+    await writeFile(join(daemonHandle.paseoHome, "paseo.pid"), JSON.stringify({ listen: target }));
+
+    // Valid local-credential works with zero password prompt even when forwarded headers are present.
+    const validLocalClient = new DaemonClient({
+      url: `ws://${target}/ws`,
+      clientId: "desktop-nonloopback-local-cred",
+      clientType: "browser",
+      localCredential: async () =>
+        readLocalCredentialForTarget(daemonHandle.paseoHome, target) ?? undefined,
+      webSocketFactory: (url, options) =>
+        new WebSocket(url, options?.protocols, {
+          headers: { ...options?.headers, "X-Forwarded-For": "203.0.113.9" },
+        }),
+      reconnect: { enabled: false },
+    });
+
+    // Stale/rejected local-credential falls back cleanly to explicit password without looping.
+    const fallbackClient = new DaemonClient({
+      url: `ws://${target}/ws`,
+      clientId: "desktop-stale-local-fallback",
+      clientType: "browser",
+      password: "correct-password",
+      localCredential: async () => "stale-local-token",
+      webSocketFactory: (url, options) =>
+        new WebSocket(url, options?.protocols, { headers: options?.headers }),
+      reconnect: { enabled: false },
+    });
+
+    const wrongPasswordClient = new DaemonClient({
+      url: `ws://${target}/ws`,
+      clientId: "desktop-stale-local-wrong-pw",
+      clientType: "browser",
+      password: "wrong-password",
+      localCredential: async () => "stale-local-token",
+      webSocketFactory: (url, options) =>
+        new WebSocket(url, options?.protocols, { headers: options?.headers }),
+      reconnect: { enabled: false },
+    });
+
+    try {
+      await validLocalClient.connect();
+      expect(validLocalClient.getLastServerInfoMessage()?.localCredentialAuth).toBe(true);
+
+      await fallbackClient.connect();
+      expect(fallbackClient.getLastServerInfoMessage()?.serverId).toBe(
+        daemonHandle.daemon.getServerId(),
+      );
+      expect(fallbackClient.getLastServerInfoMessage()?.localCredentialAuth).toBe(false);
+
+      await expect(wrongPasswordClient.connect()).rejects.toThrow(DaemonAuthenticationError);
+      expect(wrongPasswordClient.helloRejection).toEqual({
+        reason: "incorrect_password",
+        accepts: ["password"],
+      });
+    } finally {
+      await validLocalClient.close();
+      await fallbackClient.close();
+      await wrongPasswordClient.close();
+      await daemonHandle.close();
+    }
+  });
+
+  test.skipIf(isPlatform("win32"))(
+    "authenticates localCredential over a Unix domain socket across WebSocket, /api/status, and /mcp/agents",
+    async () => {
+      const paseoHome = await mkdtemp(join(os.tmpdir(), "paseo-unix-auth-"));
+      const socketPath = join(paseoHome, "daemon.sock");
+      await writeFile(
+        join(paseoHome, "config.json"),
+        JSON.stringify({
+          version: 1,
+          daemon: {
+            listen: socketPath,
+            relay: { enabled: false },
+            auth: { password: CORRECT_PASSWORD_HASH },
+          },
+        }),
+      );
+      const config = loadConfig(paseoHome, { env: {} });
+      config.agentClients = createTestAgentClients();
+      config.mcpEnabled = true;
+      const daemon = await createPaseoDaemon(config, pino({ level: "silent" }), {
+        builtinPlugins: new BuiltinPluginLoader(undefined, []),
+        lazyTerminalWorker: true,
+      });
+
+      const unixHttpRequest = (params: {
+        path: string;
+        method: "GET" | "POST";
+        token: string;
+        body?: string;
+      }): Promise<number> =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            {
+              socketPath,
+              path: params.path,
+              method: params.method,
+              headers: {
+                Authorization: `Bearer ${params.token}`,
+                ...(params.body
+                  ? {
+                      "Content-Type": "application/json",
+                      Accept: "application/json, text/event-stream",
+                    }
+                  : {}),
+              },
+            },
+            (res) => {
+              res.resume();
+              resolve(res.statusCode ?? 0);
+            },
+          );
+          req.once("error", reject);
+          req.end(params.body);
+        });
+
+      try {
+        await daemon.start();
+        const localToken = (await readFile(join(paseoHome, "local-credential"), "utf8")).trim();
+
+        expect(
+          await unixHttpRequest({ path: "/api/status", method: "GET", token: localToken }),
+        ).toBe(200);
+        expect(
+          await unixHttpRequest({
+            path: "/mcp/agents",
+            method: "POST",
+            token: localToken,
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "unix-test", version: "1.0.0" },
+              },
+            }),
+          }),
+        ).toBe(200);
+
+        const ws = new WebSocket(`ws+unix://${socketPath}:/ws`);
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", () => resolve());
+          ws.once("error", reject);
+        });
+        const serverInfo = new Promise<Record<string, unknown>>((resolve, reject) => {
+          ws.once("message", (data) =>
+            resolve(JSON.parse(data.toString()) as Record<string, unknown>),
+          );
+          ws.once("close", () => reject(new Error("closed before server_info")));
+        });
+        ws.send(
+          JSON.stringify({
+            type: "hello",
+            clientId: "unix-local-cred",
+            clientType: "cli",
+            protocolVersion: 1,
+            auth: { kind: "localCredential", token: localToken },
+          }),
+        );
+        await expect(serverInfo).resolves.toMatchObject({
+          type: "session",
+          message: { payload: { status: "server_info", localCredentialAuth: true } },
+        });
+        ws.close();
+      } finally {
+        await daemon.stop();
+        await rm(paseoHome, { recursive: true, force: true });
+      }
+    },
+  );
 });

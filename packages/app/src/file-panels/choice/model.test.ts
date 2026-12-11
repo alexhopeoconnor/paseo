@@ -295,4 +295,25 @@ describe("FilePanelChoiceModel", () => {
     expect(associations["ext:md"]).toBe(rich.id);
     expect(model.getSnapshot().chosenPanelId).toBe(markdown);
   });
+
+  it("tracks activePanel in snapshot for single-candidate and switched file panels", async () => {
+    const binaryPdf: FilePanelCandidate = {
+      id: "plugin:pdf/viewer",
+      builtin: false,
+      files: { extensions: ["pdf"] },
+    };
+    const single = openTab({}, [binaryPdf], { path: "doc.pdf" });
+    expect(single.model.getSnapshot().openWith).toBeNull();
+    expect(single.model.getSnapshot().activePanel).toBe(binaryPdf);
+
+    const multi = openTab({});
+    expect(multi.model.getSnapshot().activePanel?.id).toBe(markdown);
+    multi.model.openWith(rich.id);
+    // The fork keeps the existing viewer until the Open-with choice is confirmed.
+    multi.render();
+    expect(multi.model.getSnapshot().activePanel?.id).toBe(markdown);
+    await multi.model.confirmPicker();
+    multi.render();
+    expect(multi.model.getSnapshot().activePanel).toBe(rich);
+  });
 });

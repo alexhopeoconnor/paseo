@@ -1,9 +1,16 @@
-import { useHostRuntimeClient } from "@/runtime/host-runtime";
+import { useMemo } from "react";
+import type { PluginFilePanelProps } from "@getpaseo/plugin/client";
+import {
+  usePluginCatalogStatus,
+  useInstalledPlugins,
+  type PluginCatalogStatus,
+} from "@/plugins/registry";
 import { useSessionStore } from "@/stores/session-store";
-import { useMemo, useSyncExternalStore } from "react";
-import { pluginRegistry, useInstalledPlugins } from "@/plugins/registry";
 import type { PluginFilePanelContribution, InstalledPlugin } from "@/plugins/types";
 import { filePanelCatalog, type RenderingFilePanel, type SourceFilePanel } from "./catalog";
+
+/** Props shared by built-in file panels; excludes plugin-owned capabilities such as `openScreen`. */
+export type BuiltinFilePanelProps = Omit<PluginFilePanelProps, "openScreen">;
 
 export interface PluginFilePanel {
   id: string;
@@ -42,15 +49,27 @@ function hostFilePanels(plugins: readonly InstalledPlugin[]): readonly FilePanel
   );
 }
 
-/** An empty catalog is meaningful only after this connection has loaded it. */
-export function useFilePanelCatalogReady(serverId: string): boolean {
-  const client = useHostRuntimeClient(serverId);
+/**
+ * An unsupported host has a complete empty plugin catalogue. A plugin-capable host
+ * reports its real catalog status; an error falls back to the built-in panels
+ * instead of leaving file opening in a permanent loading state.
+ */
+export function resolveFilePanelCatalogStatus(input: {
+  serverInfo: { features?: { plugins?: boolean } } | null;
+  catalogStatus: PluginCatalogStatus;
+}): PluginCatalogStatus {
+  if (!input.serverInfo) return "loading";
+  if (input.serverInfo.features?.plugins !== true) return "ready";
+  return input.catalogStatus;
+}
+
+export function useFilePanelCatalogStatus(serverId: string): PluginCatalogStatus {
   const serverInfo = useSessionStore((state) => state.sessions[serverId]?.serverInfo ?? null);
-  const supported = serverInfo?.features?.plugins === true;
-  return useSyncExternalStore(
-    pluginRegistry.subscribe,
-    () =>
-      Boolean(client && serverInfo) && (!supported || pluginRegistry.hasCatalog(serverId, client)),
-    () => false,
-  );
+  const catalogStatus = usePluginCatalogStatus(serverId);
+  return resolveFilePanelCatalogStatus({ serverInfo, catalogStatus });
+}
+
+/** An empty catalog is meaningful only after this connection has loaded it or failed. */
+export function useFilePanelCatalogReady(serverId: string): boolean {
+  return useFilePanelCatalogStatus(serverId) !== "loading";
 }

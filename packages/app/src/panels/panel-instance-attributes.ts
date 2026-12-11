@@ -1,4 +1,13 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import type { PluginTab } from "@getpaseo/plugin/client";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { useStableEvent } from "@/hooks/use-stable-event";
 import { usePaneContext } from "@/panels/pane-context";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 
@@ -11,6 +20,7 @@ export interface PanelInstanceIdentity {
 export interface PanelInstanceAttributes {
   modified: boolean;
   retained?: boolean;
+  title?: string;
   suspendPendingSave?: () => () => void;
   resolveCloseProtection?: (() => boolean | Promise<boolean>) | null;
 }
@@ -28,6 +38,25 @@ const workspaceByPanel = new Map<string, string>();
 const publisherByPanel = new Map<string, symbol>();
 const allListeners = new Set<() => void>();
 let attributesRevision = 0;
+
+export function normalizePanelTitle(title: string | null | undefined): string | undefined {
+  const trimmed = title?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function normalizePanelAttributes(attributes: PanelInstanceAttributes): PanelInstanceAttributes {
+  const next: PanelInstanceAttributes = { modified: attributes.modified };
+  const title = normalizePanelTitle(attributes.title);
+  if (title !== undefined) next.title = title;
+  if (attributes.modified && attributes.suspendPendingSave !== undefined) {
+    next.suspendPendingSave = attributes.suspendPendingSave;
+  }
+  if (attributes.retained) next.retained = true;
+  if (attributes.resolveCloseProtection) {
+    next.resolveCloseProtection = attributes.resolveCloseProtection;
+  }
+  return next;
+}
 
 function buildWorkspacePanelKey(workspaceKey: string, tabId: string): string {
   return `${workspaceKey}:${tabId}`;
@@ -74,20 +103,22 @@ export function setPanelInstanceAttributes(
 ): void {
   const key = buildPanelInstanceKey(identity);
   const previous = attributesByPanel.get(key) ?? DEFAULT_ATTRIBUTES;
+  const next = normalizePanelAttributes(attributes);
   if (
-    previous.modified === attributes.modified &&
-    Boolean(previous.retained) === Boolean(attributes.retained) &&
-    previous.suspendPendingSave === attributes.suspendPendingSave &&
-    previous.resolveCloseProtection === attributes.resolveCloseProtection
+    previous.modified === next.modified &&
+    previous.retained === next.retained &&
+    previous.title === next.title &&
+    previous.suspendPendingSave === next.suspendPendingSave &&
+    previous.resolveCloseProtection === next.resolveCloseProtection
   ) {
     return;
   }
-  if (attributes.modified || attributes.retained || attributes.resolveCloseProtection) {
-    attributesByPanel.set(key, attributes);
+  if (next.modified || next.retained || next.title !== undefined || next.resolveCloseProtection) {
+    attributesByPanel.set(key, next);
   } else {
     attributesByPanel.delete(key);
   }
-  if (attributes.modified || attributes.retained) {
+  if (next.modified || next.retained) {
     workspaceByPanel.set(key, buildWorkspaceTabPersistenceKey(identity) ?? "");
   } else {
     workspaceByPanel.delete(key);
@@ -196,6 +227,11 @@ export function useRetainedPanelWorkspaceKeys(): ReadonlySet<string> {
   }, [revision]);
 }
 
+/**
+ * Publishes the current panel's runtime attributes. The imperative updater applies an
+ * event before React's next render, and a replaced mount cannot publish into its
+ * successor because ownership is checked synchronously.
+ */
 export function usePublishPanelInstanceAttributes(
   attributes: PanelInstanceAttributes,
 ): (update: Partial<PanelInstanceAttributes>) => void {
@@ -203,6 +239,7 @@ export function usePublishPanelInstanceAttributes(
   const owner = useRef(Symbol("panel attributes")).current;
   const modified = attributes.modified;
   const retained = attributes.retained;
+  const title = attributes.title;
   const suspendPendingSave = attributes.suspendPendingSave;
   const resolveCloseProtection = attributes.resolveCloseProtection;
   useLayoutEffect(() => {
@@ -221,6 +258,7 @@ export function usePublishPanelInstanceAttributes(
       setPanelInstanceAttributes(identity, {
         modified,
         retained,
+        title,
         suspendPendingSave,
         resolveCloseProtection,
       });
@@ -228,6 +266,7 @@ export function usePublishPanelInstanceAttributes(
   }, [
     modified,
     retained,
+    title,
     owner,
     resolveCloseProtection,
     serverId,
@@ -235,8 +274,6 @@ export function usePublishPanelInstanceAttributes(
     tabId,
     workspaceId,
   ]);
-  // Plugin events invalidate pending close checks immediately, before React's
-  // next render. A replaced mount's callbacks cannot publish into its successor.
   return useCallback(
     (update: Partial<PanelInstanceAttributes>) => {
       const identity = { serverId, workspaceId, tabId };
@@ -244,5 +281,100 @@ export function usePublishPanelInstanceAttributes(
       setPanelInstanceAttributes(identity, { ...getPanelInstanceAttributes(identity), ...update });
     },
     [owner, serverId, tabId, workspaceId],
+  );
+}
+
+const componentMountKeys = new WeakMap<object, number>();
+let nextComponentMountKey = 1;
+
+/** Returns a stable numeric React key for a component function/object identity. */
+export function getComponentMountKey(component: object): number {
+  let key = componentMountKeys.get(component);
+  if (key === undefined) {
+    key = nextComponentMountKey++;
+    componentMountKeys.set(component, key);
+  }
+  return key;
+}
+
+/**
+ * Publishes tab state (`modified`, `title`, retention and close protection) for the
+ * current pane tab and resets it on unmount.
+ *
+ * The returned tab is a new object only when `tabId`, `state` or host visibility
+ * changes, so a component that reads `tab.state` re-renders on every write.
+ * `setTitle`, `setModified`, `setRetained`, `setCloseProtectionResolver` and
+ * `setState` never change identity.
+ */
+export function usePanelTab(options?: {
+  suspendPendingSave?: () => () => void;
+  visible?: boolean;
+}): PluginTab {
+  const { tabId, state, setCurrentTabState } = usePaneContext();
+  const setState = useStableEvent(setCurrentTabState);
+  const [modified, setModifiedState] = useState(false);
+  const [retained, setRetainedState] = useState(false);
+  const [title, setTitleState] = useState<string | undefined>(undefined);
+  const [resolveCloseProtection, setResolverState] = useState<
+    (() => boolean | Promise<boolean>) | null
+  >(null);
+  const publishAttributes = usePublishPanelInstanceAttributes({
+    modified,
+    retained,
+    title,
+    suspendPendingSave: options?.suspendPendingSave,
+    resolveCloseProtection,
+  });
+  const setModified = useCallback(
+    (value: boolean) => {
+      publishAttributes({ modified: value });
+      setModifiedState(value);
+    },
+    [publishAttributes],
+  );
+  const setRetained = useCallback(
+    (value: boolean) => {
+      publishAttributes({ retained: value });
+      setRetainedState(value);
+    },
+    [publishAttributes],
+  );
+  const setTitle = useCallback(
+    (nextTitle: string | null) => {
+      const next = normalizePanelTitle(nextTitle);
+      publishAttributes({ title: next });
+      setTitleState(next);
+    },
+    [publishAttributes],
+  );
+  const setCloseProtectionResolver = useCallback(
+    (resolver: (() => boolean | Promise<boolean>) | null) => {
+      publishAttributes({ resolveCloseProtection: resolver });
+      setResolverState(() => resolver);
+    },
+    [publishAttributes],
+  );
+  const visible = options?.visible;
+  return useMemo<PluginTab>(
+    () => ({
+      id: tabId,
+      setModified,
+      setRetained,
+      setCloseProtectionResolver,
+      setTitle,
+      state,
+      setState,
+      ...(visible !== undefined ? { visible } : {}),
+    }),
+    [
+      setState,
+      setTitle,
+      setModified,
+      setRetained,
+      setCloseProtectionResolver,
+      state,
+      tabId,
+      visible,
+    ],
   );
 }

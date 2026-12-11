@@ -24,11 +24,38 @@ export function handOffDraftMetadata(input: {
   });
 }
 
+export interface WorkspaceDraftOwnership {
+  draftOccurrenceKey: string | null;
+  draftVersion: number | null;
+  submissionCheckpointId: string | null;
+}
+
 interface WorkspaceDraftCleanupInput {
   draftId?: string;
   draftKey: string;
   clearDraft: (lifecycle: "sent" | "abandoned") => void;
   draftContextScopeKey: string | null;
+  /** A resumed operation must clear only the exact draft occurrence it originally consumed. */
+  expectedOwnership?: WorkspaceDraftOwnership;
+}
+
+function matchesExpectedOwnership(input: {
+  expected: WorkspaceDraftOwnership;
+  occurrence: string | undefined;
+  version: number | undefined;
+  submissionCheckpointId: string | undefined;
+}): boolean {
+  if ((input.occurrence ?? null) !== input.expected.draftOccurrenceKey) return false;
+  if (input.expected.draftVersion !== null && input.version !== input.expected.draftVersion) {
+    return false;
+  }
+  if (
+    input.expected.submissionCheckpointId !== null &&
+    (input.submissionCheckpointId ?? null) !== input.expected.submissionCheckpointId
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /** Capture ownership before workspace creation starts, not when its response arrives. */
@@ -37,7 +64,21 @@ export function captureWorkspaceDraftCleanup(input: WorkspaceDraftCleanupInput):
   const scopeKey = input.draftContextScopeKey ?? "";
   const draft = useDraftStore.getState().drafts[input.draftKey];
   const draftVersion = draft?.version;
+  const occurrence = draft?.draftOccurrenceKey;
   const submissionCheckpointId = draft?.submissionCheckpointId;
+  if (
+    input.expectedOwnership &&
+    !matchesExpectedOwnership({
+      expected: input.expectedOwnership,
+      occurrence,
+      version: draftVersion,
+      submissionCheckpointId,
+    })
+  ) {
+    // A newer draft owns the editor now. Record late success elsewhere, but never clear it.
+    return () => {};
+  }
+  const metadata = useDraftStore.getState().metadataByDraftKey[input.draftKey];
   const setup = useWorkspaceDraftSubmissionStore.getState().setupByDraftId[draftId];
   const attachments = useWorkspaceAttachmentsStore.getState().attachmentsByScope[scopeKey];
 
@@ -48,9 +89,11 @@ export function captureWorkspaceDraftCleanup(input: WorkspaceDraftCleanupInput):
     // Any newer draft state owns the whole draft, including its unchanged context.
     const currentDraft = useDraftStore.getState().drafts[input.draftKey];
     if (
-      !submissionCheckpointId ||
-      currentDraft?.version !== draftVersion ||
+      !currentDraft ||
+      currentDraft.version !== draftVersion ||
+      currentDraft.draftOccurrenceKey !== occurrence ||
       currentDraft.submissionCheckpointId !== submissionCheckpointId ||
+      useDraftStore.getState().metadataByDraftKey[input.draftKey] !== metadata ||
       useWorkspaceDraftSubmissionStore.getState().setupByDraftId[draftId] !== setup ||
       useWorkspaceAttachmentsStore.getState().attachmentsByScope[scopeKey] !== attachments
     ) {

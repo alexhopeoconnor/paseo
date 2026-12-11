@@ -6,6 +6,60 @@ export function draftCreationKey(draftId: string, request: object): string {
   return `${draftId}:${hash(canonicalJson(request))}`;
 }
 
+/**
+ * A creation operation is identified by its authored content, editor target and draft
+ * occurrence. The initial message id is deliberately excluded: retries may regenerate that id,
+ * but they must still join the same creation operation.
+ */
+export function creationOperationId(
+  ownerKey: string,
+  input: {
+    draftOccurrenceKey: string | null;
+    kind: string;
+    launchTargetKey: string;
+    request: object;
+  },
+): string {
+  return `${ownerKey}:${hash(canonicalJson(withoutMessageIdentity(input)))}`;
+}
+
+export function creationRequestFingerprint(request: object): string {
+  return hash(canonicalJson(withoutMessageIdentity(request)));
+}
+
+/**
+ * Identifies what the user authored for a creation attempt. Setup that can be reconstructed from
+ * preferences after a reload is deliberately excluded, so the frozen request survives it; an
+ * edited prompt or attachment set is newer input and starts a new operation.
+ */
+export function creationAuthoredInputKey(input: {
+  kind: string;
+  prompt: string;
+  attachments?: unknown;
+  launchTargetKey: string;
+  agentConfig?: unknown;
+  placement?: unknown;
+}): string {
+  return creationRequestFingerprint({
+    kind: input.kind,
+    prompt: input.prompt,
+    attachments: input.attachments ?? [],
+    launchTargetKey: input.launchTargetKey,
+    agentConfig: input.agentConfig,
+    placement: input.placement,
+  });
+}
+
+function withoutMessageIdentity(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutMessageIdentity);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => key !== "clientMessageId")
+      .map(([key, entry]) => [key, withoutMessageIdentity(entry)]),
+  );
+}
+
 function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, entry: unknown) =>
     entry && typeof entry === "object" && !Array.isArray(entry)

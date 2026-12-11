@@ -21,6 +21,7 @@ const { asyncStorage, controls, rawStorage } = vi.hoisted(() => {
   const mockControls = {
     read: async (key: string) => storedValues.get(key) ?? null,
     recoveryList: async () => [] as unknown[],
+    recoveryUnreadable: async () => [] as unknown[],
     writes: 0,
   };
   return {
@@ -90,6 +91,17 @@ vi.mock("@/stores/workspace-draft-submission-recovery", () => ({
   collectRecoveryAttachmentIds: () => new Set<string>(),
   getSubmissionRecoveryStore: () => ({
     list: () => controls.recoveryList(),
+    listUnreadable: () => controls.recoveryUnreadable(),
+    listRetainedPage: async (input?: { afterId?: string; limit?: number }) => {
+      const records = await controls.recoveryList();
+      const limit = input?.limit ?? 200;
+      const start = Number(input?.afterId ?? 0);
+      const page = records.slice(start, start + limit);
+      return {
+        records: page,
+        nextAfterId: start + page.length < records.length ? String(start + page.length) : null,
+      };
+    },
   }),
 }));
 
@@ -350,6 +362,7 @@ describe("draft attachment retention when persisted references are unknown", () 
     asyncStorage.clear();
     controls.read = async (key: string) => asyncStorage.get(key) ?? null;
     controls.recoveryList = async () => [];
+    controls.recoveryUnreadable = async () => [];
     controls.writes = 0;
     vi.restoreAllMocks();
   });
@@ -854,5 +867,23 @@ describe("draft attachment retention when persisted references are unknown", () 
       text: "edited while migration waited",
       attachments: [],
     });
+  });
+
+  it("stops attachment deletion when any recovery record is unreadable", async () => {
+    const { attachmentStore, scheduleAttachmentGarbageCollection } = await createHarness();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    await establishSafeHydration({ attachmentStore });
+    controls.recoveryUnreadable = async () => [
+      { id: "future-record", schemaVersion: 99, reason: "future" },
+    ];
+
+    scheduleAttachmentGarbageCollection();
+    await waitForWarning(
+      warn,
+      "Attachment garbage collection reference retention failed",
+      "unreadable recovery GC guard",
+    );
+
+    expect(attachmentStore.deletedIds).toEqual([]);
   });
 });

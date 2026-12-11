@@ -51,7 +51,7 @@ function getRecoveryHeader(record: SubmissionRecoveryRecord | null): {
 function getRecoveryDetail(record: SubmissionRecoveryRecord | null): string {
   if (!record) return "No submission checkpoint is selected.";
   if (record.state !== "queued" || record.lease !== null || record.dispatchLease) {
-    return "This checkpoint has dispatch provenance and must remain available so a late acknowledgement cannot be lost.";
+    return "The previous message may have been delivered. Its contents will stay available for review.";
   }
   if (record.errorMessage) return record.errorMessage;
   switch (getSubmissionRecoveryInspectionState(record)) {
@@ -115,9 +115,13 @@ export function SubmissionRecoverySheet({
   onClose,
   onDiscard,
   onRestore,
+  onStartFresh,
+  onDismiss,
 }: {
   record: SubmissionRecoveryRecord | null;
   onClose: () => void;
+  onStartFresh?: (record: SubmissionRecoveryRecord) => void;
+  onDismiss?: (record: SubmissionRecoveryRecord) => void;
   onDiscard: (record: SubmissionRecoveryRecord) => void;
   onRestore: (record: SubmissionRecoveryRecord) => void;
 }) {
@@ -169,6 +173,14 @@ export function SubmissionRecoverySheet({
     if (!record) return;
     onDiscard(record);
   }, [onDiscard, record]);
+  const handleDismiss = useCallback(() => {
+    if (!record || !onDismiss) return;
+    onDismiss(record);
+  }, [onDismiss, record]);
+  const handleStartFresh = useCallback(() => {
+    if (!record || !onStartFresh) return;
+    onStartFresh(record);
+  }, [onStartFresh, record]);
   const header = useMemo(() => {
     const { title, subtitle } = getRecoveryHeader(record);
     return { title, subtitle: <SheetHeaderSubtitle text={subtitle} /> };
@@ -225,16 +237,92 @@ export function SubmissionRecoverySheet({
               Restore draft
             </Button>
           ) : null}
-          <Button
-            accessibilityLabel="Discard submission checkpoint"
-            disabled={!record}
-            onPress={handleDiscard}
-            size="sm"
-            variant="destructive"
-          >
-            Discard checkpoint
-          </Button>
+          {onStartFresh && record && (
+            <Button size="sm" onPress={handleStartFresh}>
+              Start a fresh draft
+            </Button>
+          )}
+          {onDismiss && record && (
+            <Button
+              accessibilityLabel="Dismiss submission reminder"
+              size="sm"
+              variant="secondary"
+              onPress={handleDismiss}
+            >
+              Dismiss reminder
+            </Button>
+          )}
+          {record?.state === "queued" && !record.lease && !record.dispatchLease && (
+            <Button
+              accessibilityLabel="Discard submission checkpoint"
+              disabled={!record}
+              onPress={handleDiscard}
+              size="sm"
+              variant="destructive"
+            >
+              Discard unsent attempt
+            </Button>
+          )}
         </View>
+      </View>
+    </AdaptiveModalSheet>
+  );
+}
+
+function HistorySubmissionRow({
+  record,
+  onSelect,
+}: {
+  record: SubmissionRecoveryRecord;
+  onSelect: (record: SubmissionRecoveryRecord) => void;
+}) {
+  const handleSelect = useCallback(() => onSelect(record), [onSelect, record]);
+  const header = getRecoveryHeader(record);
+  return (
+    <Button
+      accessibilityLabel={`Inspect previous submission ${record.id}`}
+      size="sm"
+      variant="secondary"
+      onPress={handleSelect}
+    >
+      {`${header.title} · ${record.originalDraft.text.slice(0, 60) || "No text"}`}
+    </Button>
+  );
+}
+
+export function SubmissionRecoveryHistorySheet({
+  records,
+  visible,
+  onClose,
+  onSelect,
+}: {
+  records: readonly SubmissionRecoveryRecord[];
+  visible: boolean;
+  onClose: () => void;
+  onSelect: (record: SubmissionRecoveryRecord) => void;
+}) {
+  const header = useMemo(
+    () => ({
+      title: "Previous submissions",
+      subtitle: <SheetHeaderSubtitle text="Dismissed reminders stay available here." />,
+    }),
+    [],
+  );
+  return (
+    <AdaptiveModalSheet
+      visible={visible}
+      onClose={onClose}
+      header={header}
+      snapPoints={["48%", "76%"]}
+      testID="composer-submission-history-sheet"
+      desktopMaxWidth={680}
+    >
+      <View style={styles.content}>
+        <ScrollView style={styles.preview} contentContainerStyle={styles.previewContent}>
+          {records.map((record) => (
+            <HistorySubmissionRow key={record.id} record={record} onSelect={onSelect} />
+          ))}
+        </ScrollView>
       </View>
     </AdaptiveModalSheet>
   );

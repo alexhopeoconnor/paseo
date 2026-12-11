@@ -51,6 +51,7 @@ coverage/
 test-results/
 **/test-results/
 playwright-report/
+.vitest-attachments/
 **/playwright/.auth/
 
 # Vercel
@@ -152,3 +153,4 @@ _netrc
 # Python tooling caches.
 __pycache__/
 *.py[cod]
+!packages/app/gpui/app.json

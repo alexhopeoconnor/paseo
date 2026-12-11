@@ -1,8 +1,5 @@
 name: CI
 
-permissions:
-  contents: read
-
 on:
   workflow_dispatch:
     inputs:
@@ -28,6 +25,9 @@ env:
   ONNXRUNTIME_NODE_INSTALL: skip
   NPM_CONFIG_AUDIT: "false"
   NPM_CONFIG_FUND: "false"
+
+permissions:
+  contents: read
 
 jobs:
   publication:
@@ -67,12 +67,13 @@ jobs:
       relay: ${{ steps.filter.outputs.relay }}
       cli: ${{ steps.filter.outputs.cli }}
       website: ${{ steps.filter.outputs.website }}
+      nix_hash: ${{ steps.filter.outputs.nix_hash }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
@@ -115,17 +116,17 @@ jobs:
           filters: .github/ci-paths.yml
 
       - name: Validate CI contracts
-        run: node --test scripts/ci-workflow.test.mjs scripts/daemon-launch-contract.test.mjs scripts/changelog-utils.test.mjs scripts/release-version-utils.test.mjs scripts/publish-release-packages.test.mjs scripts/push-current-release-tag.test.mjs scripts/reconcile-release.test.mjs scripts/sync-fdroid-changelogs.test.mjs scripts/sync-release-notes-from-changelog.test.mjs scripts/upload-release-assets.test.mjs scripts/precompress-assets.test.mjs
+        run: node --test packages/react-native-enriched-markdown/vendor-grammars.test.mjs scripts/ci-workflow.test.mjs scripts/daemon-launch-contract.test.mjs scripts/changelog-utils.test.mjs scripts/release-version-utils.test.mjs scripts/publish-release-packages.test.mjs scripts/push-current-release-tag.test.mjs scripts/reconcile-release.test.mjs scripts/sync-fdroid-changelogs.test.mjs scripts/sync-release-notes-from-changelog.test.mjs scripts/upload-release-assets.test.mjs scripts/release-checksums.test.mjs scripts/precompress-assets.test.mjs scripts/check-web-export-size.test.mjs
 
   quality:
     name: quality
     needs: changes
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.format != 'false' || needs.changes.outputs.quality != 'false' || needs.changes.outputs.relay != 'false' || needs.changes.outputs.sdk != 'false') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.format != 'false' || needs.changes.outputs.quality != 'false' || needs.changes.outputs.relay != 'false' || needs.changes.outputs.sdk != 'false' || needs.changes.outputs.nix_hash != 'false') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -142,7 +143,7 @@ jobs:
 
       - name: Lint lockfile
         if: ${{ !cancelled() && steps.install.outcome == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.quality != 'false') }}
-        run: npx --yes lockfile-lint --path package-lock.json --type npm --allowed-hosts npm --validate-https --validate-integrity
+        run: npm exec --no -- lockfile-lint --path package-lock.json --type npm --allowed-hosts npm --validate-https --validate-integrity
 
       - name: Lint
         if: ${{ !cancelled() && steps.install.outcome == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.quality != 'false') }}
@@ -196,6 +197,16 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.sdk != 'false') }}
         run: npm run typecheck:examples --workspace=@getpaseo/client
 
+      - name: Install Nix
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.nix_hash != 'false') }}
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Verify Nix npm-deps hash
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.nix_hash != 'false') }}
+        run: ./scripts/update-nix.sh --check
+
   # Plugin process launches and launch wraps quote for cmd.exe, which only real Windows checks.
   sdk-tests-windows:
     name: sdk-tests (windows-latest)
@@ -203,9 +214,9 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.compatibility == 'true' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.sdk != 'false') }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -219,16 +230,15 @@ jobs:
       - name: Run plugin SDK tests
         run: npm run test --workspace=@getpaseo/plugin
 
-  # The locked Playwright installers do not support ubuntu-latest's Ubuntu 26.04.
   typecheck:
     name: typecheck
     needs: changes
     if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.typecheck != 'false') }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -257,19 +267,26 @@ jobs:
           npm pack --dry-run --ignore-scripts --workspace=@getpaseo/client
           npm pack --dry-run --ignore-scripts --workspace=@getpaseo/server
 
+  # The locked Playwright installers do not support ubuntu-latest's Ubuntu 26.04.
   website-tests:
     name: website-tests
     needs: changes
     if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.website != 'false') }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
+
       - name: Install dependencies
         run: node scripts/npm-retry.mjs ci
+
+      - name: Build protocol
+        run: npm run build:protocol
+
       - name: Run website tests
         run: npx vitest run packages/website/src --bail=1
 
@@ -277,7 +294,7 @@ jobs:
       # sometimes serves them at under 100 kB/s, which turns a 1-minute step into 25 minutes.
       # Keep the downloaded .deb files in the Actions cache so apt installs them without the mirror.
       - name: Restore website browser system packages
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/website-browser-debs
           key: website-browser-debs-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
@@ -297,17 +314,20 @@ jobs:
             cp "${archive_debs[@]}" ~/website-browser-debs/
           fi
 
-      - name: Verify website mockups
+      - name: Run website E2E tests
         run: npm run test:e2e --workspace=@getpaseo/website
 
       - name: Upload website test artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: website-playwright-results
-          path: packages/website/test-results/
+          path: |
+            packages/website/test-results/
+            packages/website/playwright-report/
           if-no-files-found: ignore
           retention-days: 7
+
   server-tests-ubuntu:
     name: server-tests (ubuntu-latest)
     needs: changes
@@ -320,12 +340,12 @@ jobs:
           node -e "const os = require('node:os'); console.log(JSON.stringify({cpus: os.cpus().length, model: os.cpus()[0].model, ramGiB: os.totalmem() / 2 ** 30}))"
 
       - &server_checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - &server_node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -342,7 +362,7 @@ jobs:
       - &server_agent_clis
         name: Install agent CLIs for provider tests
         if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
-        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code@2.1.322 opencode-ai@1.19.5
+        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code@2.1.326 opencode-ai@1.19.5
 
       - &server_build
         name: Build server dependencies
@@ -414,9 +434,9 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.compatibility == 'true' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false') }}
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -427,21 +447,20 @@ jobs:
       - name: Build server dependencies
         run: npm run build:server-deps
 
-      - name: Run file observation tests
+      - name: Run macOS regression tests
         run: |
           npm run test:unit --workspace=@getpaseo/server -- \
             src/server/file-observer \
             src/server/workspace-reconciliation-observation.test.ts \
             src/utils/checkout-git-identity.test.ts \
+            src/utils/watch-directory.test.ts \
             src/server/workspace-git-service.observation.test.ts \
             src/server/workspace-git-service.observation.integration.test.ts \
-            --bail=1
-
-      - name: Verify path casing on macOS
-        run: |
-          npm run test:unit --workspace=@getpaseo/server -- \
+            src/utils/run-git-command.posix.test.ts \
+            src/utils/run-git-command.windows-shell.test.ts \
             src/server/agent/agent-storage.test.ts \
             src/utils/directory-suggestions.test.ts \
+            src/server/plugins/session-socket.posix.test.ts \
             --bail=1
 
       - name: Verify plugin compiler children are reaped
@@ -449,11 +468,6 @@ jobs:
           npm run test:unit --workspace=@getpaseo/server -- \
             src/server/plugins/index.posix.test.ts \
             -t "reaps compiler children" --bail=1
-
-      - name: Verify plugin session sockets survive a dead plugin child
-        run: |
-          npm run test:unit --workspace=@getpaseo/server -- \
-            src/server/plugins/session-socket.posix.test.ts --bail=1
 
   desktop-tests-ubuntu:
     name: desktop-tests (ubuntu-latest)
@@ -464,9 +478,9 @@ jobs:
     permissions:
       contents: read
     steps: &desktop_test_steps
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -499,7 +513,7 @@ jobs:
           PASEO_DESKTOP_LIFECYCLE_ARTIFACT_DIR: ${{ runner.temp }}/desktop-lifecycle
 
       - name: Upload desktop lifecycle screenshots
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         with:
           name: desktop-lifecycle
@@ -522,7 +536,7 @@ jobs:
           PASEO_DESKTOP_BROWSER_E2E_ARTIFACT_DIR: ${{ runner.temp }}/desktop-browser-e2e
 
       - name: Upload desktop browser diagnostics
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ failure() && runner.os == 'Linux' }}
         with:
           name: desktop-browser-e2e
@@ -546,9 +560,9 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.full != 'false' || needs.changes.outputs.app != 'false') }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -567,6 +581,13 @@ jobs:
         # Leave headroom for browser/transform processes on private two-CPU runners.
         run: npm run test --workspace=@getpaseo/app -- --maxWorkers=1
 
+      # Cloudflare Pages rejects files over 25 MiB; fail here, not at release-tag deploy.
+      - name: Export web app and check file sizes
+        working-directory: packages/app
+        run: |
+          npx expo export --platform web
+          npm run check:web-size
+
   playwright-1:
     name: playwright (shard 1/8)
     needs: changes
@@ -580,9 +601,9 @@ jobs:
         run: |
           node -e "const os = require('node:os'); console.log(JSON.stringify({cpus: os.cpus().length, model: os.cpus()[0].model, ramGiB: os.totalmem() / 2 ** 30}))"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -601,7 +622,7 @@ jobs:
         run: npm run build --workspace=@getpaseo/expo-two-way-audio
 
       - name: Install agent CLIs for provider tests
-        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code@2.1.322 @openai/codex@0.105.0 opencode-ai@1.19.5
+        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code@2.1.326 @openai/codex@0.105.0 opencode-ai@1.19.5
 
       - name: Run Playwright E2E tests
         run: npm run test:e2e --workspace=@getpaseo/app -- --shard=${{ env.PLAYWRIGHT_SHARD }}
@@ -614,7 +635,7 @@ jobs:
           PWTEST_SHARD_WEIGHTS: "90:114:100:104:108:112:112:90"
 
       - name: Upload test artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: playwright-results-${{ env.PLAYWRIGHT_ARTIFACT }}
@@ -705,9 +726,9 @@ jobs:
       PASEO_CLI_TEST_SHARD: "1"
       PASEO_CLI_TEST_SHARD_TOTAL: "3"
     steps: &cli_test_steps
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -716,7 +737,7 @@ jobs:
         run: node scripts/npm-retry.mjs ci
 
       - name: Install agent CLIs for provider tests
-        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code@2.1.322 @openai/codex@0.105.0 opencode-ai@1.19.5
+        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code@2.1.326 @openai/codex@0.105.0 opencode-ai@1.19.5
 
       # The local runner builds its dependencies and shards its own E2E files.
       - name: Run CLI E2E tests

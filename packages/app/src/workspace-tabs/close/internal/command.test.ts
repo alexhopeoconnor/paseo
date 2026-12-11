@@ -429,6 +429,31 @@ describe("closing an agent tab", () => {
     expect(errors).toHaveLength(1);
   });
 
+  it("keeps a subagent tab when its close-label write fails", async () => {
+    const { closeTab, daemon, errors } = setup();
+    seedAgent("child", { parentAgentId: "parent" });
+    const tabId = open({ kind: "agent", agentId: "child" });
+    vi.spyOn(daemon, "updateAgent").mockRejectedValue(new Error("write failed"));
+
+    await expect(closeTab(WORKSPACE_KEY, tabId)).resolves.toBe(false);
+
+    expect(openTabIds()).toContain(tabId);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("does not write a closed label when the user cancels a dirty subagent tab", async () => {
+    const { closeTab, dialog, daemon } = setup();
+    seedAgent("child", { parentAgentId: "parent" });
+    const tabId = open({ kind: "agent", agentId: "child" });
+    setModified(tabId);
+    dialog.answer(false);
+
+    await expect(closeTab(WORKSPACE_KEY, tabId)).resolves.toBe(false);
+
+    expect(openTabIds()).toContain(tabId);
+    expect(daemon.requests).toEqual([]);
+  });
+
   it("dismisses an agent's sheet without archiving it", async () => {
     const { closeTab, daemon } = setup();
     seedAgent("parent");

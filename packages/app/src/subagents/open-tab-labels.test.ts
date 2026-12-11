@@ -2,7 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import type { Agent } from "@/stores/session-store";
 import { shallow } from "zustand/shallow";
-import { observeOpenAgentTabs, selectOpenTabAgents, writeAgentTabLabel } from "./open-tab-labels";
+import {
+  createOpenAgentTabLabelState,
+  observeOpenAgentTabs,
+  selectOpenTabAgents,
+  writeAgentTabLabel,
+  type ObservedAgentTab,
+} from "./open-tab-labels";
 
 const label = getOpenAgentTabLabel("client-1");
 
@@ -14,28 +20,214 @@ function agent(input: { id: string; parentAgentId?: string | null; open?: boolea
   } as Agent;
 }
 
+function tab(tabId: string, agentId: string, closing = false): ObservedAgentTab {
+  return { tabId, agentId, closing };
+}
+
+function agentMap(...agents: Agent[]): ReadonlyMap<string, Agent | null> {
+  return new Map(agents.map((entry) => [entry.id, entry]));
+}
+
 describe("open agent tab labels", () => {
-  it("publishes each open once and respects a close on another page until manually reopened", () => {
-    const observed = new Set<string>();
+  it("publishes each open once and ignores roots and archived agents", () => {
+    const state = createOpenAgentTabLabelState();
     const child = agent({ id: "child", parentAgentId: "parent" });
     const marked = agent({ id: "marked", parentAgentId: "parent", open: true });
     const root = agent({ id: "root" });
     const archived = { ...child, id: "archived", archivedAt: new Date() };
-    const observe = (agents: Agent[]) =>
-      observeOpenAgentTabs({ agentIds: agents.map((entry) => entry.id), agents, label, observed });
-    expect(observe([root, child, marked, archived])).toEqual(["child"]);
+    const tabs = [
+      tab("t1", "child"),
+      tab("t2", "root"),
+      tab("t3", "marked"),
+      tab("t4", "archived"),
+    ];
+    const agents = agentMap(child, marked, root, archived as Agent);
+    const observe = () => observeOpenAgentTabs({ tabs, agents, label, state });
+
+    expect(observe()).toEqual(["child"]);
+    expect(observe()).toEqual([]);
+  });
+
+  it("does not republish a child closed on another page after a remount", () => {
+    const closed = agent({ id: "child", parentAgentId: "parent", open: false });
+    const tabs = [tab("agent_child", "child")];
+    const agents = agentMap(closed);
+
+    const first = createOpenAgentTabLabelState();
+    expect(observeOpenAgentTabs({ tabs, agents, label, state: first })).toEqual([]);
+
+    // A remount starts a new observation; persisted layout must still respect the false label.
+    const remounted = createOpenAgentTabLabelState();
+    expect(observeOpenAgentTabs({ tabs, agents, label, state: remounted })).toEqual([]);
+  });
+
+  it("publishes an unlabelled open after a remount", () => {
+    const child = agent({ id: "child", parentAgentId: "parent" });
+    const remounted = createOpenAgentTabLabelState();
+
     expect(
       observeOpenAgentTabs({
-        agentIds: ["child", "marked"],
-        agents: [null, null],
+        tabs: [tab("agent_child", "child")],
+        agents: agentMap(child),
         label,
-        observed,
+        state: remounted,
+      }),
+    ).toEqual(["child"]);
+  });
+
+  it("does not republish after another page closes the same client label", () => {
+    const state = createOpenAgentTabLabelState();
+    const tabs = [tab("agent_child", "child")];
+    const observe = (current: Agent) =>
+      observeOpenAgentTabs({ tabs, agents: agentMap(current), label, state });
+
+    expect(observe(agent({ id: "child", parentAgentId: "parent" }))).toEqual(["child"]);
+    // The write is acknowledged, then another page sharing this client identity closes it.
+    expect(observe(agent({ id: "child", parentAgentId: "parent", open: true }))).toEqual([]);
+    expect(observe(agent({ id: "child", parentAgentId: "parent", open: false }))).toEqual([]);
+  });
+
+  it("two pages sharing a client label do not republish after one closes it", () => {
+    const pageA = createOpenAgentTabLabelState();
+    const pageB = createOpenAgentTabLabelState();
+    const tabs = [tab("agent_child", "child")];
+    const open = agent({ id: "child", parentAgentId: "parent" });
+    const closed = agent({ id: "child", parentAgentId: "parent", open: false });
+    const observe = (state: typeof pageA, current = open) =>
+      observeOpenAgentTabs({ tabs, agents: agentMap(current), label, state });
+
+    expect(observe(pageA)).toEqual(["child"]);
+    expect(observe(pageB, agent({ id: "child", parentAgentId: "parent", open: true }))).toEqual([]);
+    expect(observe(pageB, closed)).toEqual([]);
+    expect(observe(pageA, closed)).toEqual([]);
+
+    const remountedA = createOpenAgentTabLabelState();
+    expect(observe(remountedA, closed)).toEqual([]);
+  });
+
+  it("only a new tab instance reopens a child with a durable close", () => {
+    const state = createOpenAgentTabLabelState();
+    const closed = agent({ id: "child", parentAgentId: "parent", open: false });
+    const observe = (tabs: ObservedAgentTab[], current = closed) =>
+      observeOpenAgentTabs({ tabs, agents: agentMap(current), label, state });
+
+    expect(observe([tab("agent_child", "child")])).toEqual([]);
+    expect(observe([])).toEqual([]);
+    // Stale layout hydration that re-adds the closed instance is still passive.
+    expect(observe([tab("agent_child", "child")])).toEqual([]);
+    // An explicit reopen creates a new tab instance and owns the transition back to true.
+    expect(observe([tab("t2", "child")])).toEqual(["child"]);
+    expect(observe([tab("t2", "child")])).toEqual([]);
+
+    // Once marked true, another page's close wins again.
+    expect(
+      observe([tab("t2", "child")], agent({ id: "child", parentAgentId: "parent", open: true })),
+    ).toEqual([]);
+    expect(observe([tab("t2", "child")])).toEqual([]);
+  });
+
+  it("keeps a cancelled close from republishing over a close sent by another page", () => {
+    const state = createOpenAgentTabLabelState();
+    const observe = (tabs: ObservedAgentTab[], current: Agent) =>
+      observeOpenAgentTabs({ tabs, agents: agentMap(current), label, state });
+
+    expect(
+      observe([tab("t1", "child")], agent({ id: "child", parentAgentId: "parent", open: true })),
+    ).toEqual([]);
+    // Page B writes false while this page's close prompt is open.
+    expect(
+      observe(
+        [tab("t1", "child", true)],
+        agent({ id: "child", parentAgentId: "parent", open: false }),
+      ),
+    ).toEqual([]);
+    // The prompt is cancelled; the same tab instance is still open here.
+    expect(
+      observe([tab("t1", "child")], agent({ id: "child", parentAgentId: "parent", open: false })),
+    ).toEqual([]);
+  });
+
+  it("retries an explicit reopen after a failed write", () => {
+    const state = createOpenAgentTabLabelState();
+    const closed = agent({ id: "child", parentAgentId: "parent", open: false });
+    const observe = (tabs: ObservedAgentTab[]) =>
+      observeOpenAgentTabs({ tabs, agents: agentMap(closed), label, state });
+
+    expect(observe([tab("agent_child", "child")])).toEqual([]);
+    expect(observe([])).toEqual([]);
+    expect(observe([tab("reopened", "child")])).toEqual(["child"]);
+    // The hook clears `observed` on a failed write but keeps the explicit reopen intent.
+    state.observed.delete("child");
+    expect(observe([tab("reopened", "child")])).toEqual(["child"]);
+  });
+
+  it("stops publishing after a successful open write", () => {
+    const state = createOpenAgentTabLabelState();
+    const closed = agent({ id: "child", parentAgentId: "parent", open: false });
+    const observe = (tabs: ObservedAgentTab[]) =>
+      observeOpenAgentTabs({ tabs, agents: agentMap(closed), label, state });
+
+    expect(observe([tab("agent_child", "child")])).toEqual([]);
+    expect(observe([])).toEqual([]);
+    expect(observe([tab("reopened", "child")])).toEqual(["child"]);
+    // The hook clears the explicit intent once the write resolves; a later close wins.
+    state.explicitAgentIds.delete("child");
+    expect(observe([tab("reopened", "child")])).toEqual([]);
+  });
+
+  it("treats a navigation-created tab as explicit only on its first observation", () => {
+    const closed = agent({ id: "child", parentAgentId: "parent", open: false });
+    const agents = agentMap(closed);
+    const first = createOpenAgentTabLabelState();
+    const reveal = { tabId: "t1" };
+
+    expect(
+      observeOpenAgentTabs({
+        tabs: [tab("t1", "child")],
+        agents,
+        label,
+        state: first,
+        reveal,
+      }),
+    ).toEqual(["child"]);
+
+    // A remount must not reuse a reveal that was already consumed.
+    const remounted = createOpenAgentTabLabelState();
+    expect(
+      observeOpenAgentTabs({
+        tabs: [tab("t1", "child")],
+        agents,
+        label,
+        state: remounted,
+        reveal,
       }),
     ).toEqual([]);
-    const closed = { ...child, labels: { [label]: "false" } };
-    expect(observe([closed, { ...marked, labels: {} }])).toEqual([]);
-    expect(observe([])).toEqual([]);
-    expect(observe([closed])).toEqual(["child"]);
+    expect(
+      observeOpenAgentTabs({
+        tabs: [tab("t2", "child")],
+        agents,
+        label,
+        state: remounted,
+        reveal: { tabId: "t2" },
+      }),
+    ).toEqual(["child"]);
+  });
+
+  it("reopens a still-visible tab when the user explicitly reveals it", () => {
+    const state = createOpenAgentTabLabelState();
+    const closed = agent({ id: "child", parentAgentId: "parent", open: false });
+    const tabs = [tab("agent_child", "child")];
+
+    expect(observeOpenAgentTabs({ tabs, agents: agentMap(closed), label, state })).toEqual([]);
+    expect(
+      observeOpenAgentTabs({
+        tabs,
+        agents: agentMap(closed),
+        label,
+        state,
+        reveal: { tabId: "agent_child" },
+      }),
+    ).toEqual(["child"]);
   });
 
   it("orders close after an outstanding open and rechecks queued opens before sending", async () => {

@@ -11,6 +11,8 @@ export interface MessagePayload {
   forceSend?: boolean;
   /** Stable identity and prepared wire payload captured before any async send work. */
   clientMessageId?: string;
+  /** Owner of this input before creation or transport began. */
+  draftOccurrenceKey?: string;
   preparedPayload?: PreparedComposerSendPayload;
   /** Local-only owner/token fencing an immediate submission presentation. */
   presentation?: MessageSubmissionPresentation;

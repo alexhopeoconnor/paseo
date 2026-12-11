@@ -1,41 +1,168 @@
-import { usePublishPanelInstanceAttributes } from "@/panels/panel-instance-attributes";
-import { useRetainedPanelActive } from "@/components/retained-panel";
-import { useSheetPaneHostIfAny } from "@/screens/workspace/sheet-pane/host";
-import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { getComponentMountKey, usePanelTab } from "@/panels/panel-instance-attributes";
 import type {
   PluginAgentPanelProps,
+  PluginHostProps,
+  PluginPanelTargetParams,
   PluginWorkspacePanelProps,
-  PluginTab,
 } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { CircleAlert } from "lucide-react-native";
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import CircleAlert from "lucide-react-native/icons/circle-alert";
+import { useMemo } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import invariant from "tiny-invariant";
 import { useIsCompactFormFactor } from "@/constants/layout";
-import { usePaneContext } from "@/panels/pane-context";
+import { BottomSafeAreaInset } from "@/components/ui/bottom-safe-area-inset";
+import { usePaneContext, usePaneFocus } from "@/panels/pane-context";
 import { definePanel, type PanelDescriptor } from "@/panels/panel-registry";
-import { useHostRuntimeClient, useHosts } from "@/runtime/host-runtime";
+import { useHosts } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
 import { useWorkspaceExists } from "@/stores/session-store-hooks";
 import type { Theme } from "@/styles/theme";
 import { normalizeWorkspaceOpaqueId } from "@/utils/workspace-identity";
+import type { PluginWorkspaceTabTarget } from "@/workspace-tabs/model";
 import { usePluginHostNavigation } from "../host-navigation";
+import { usePluginOpenScreen } from "../navigation";
 import { toPluginTheme } from "../theme";
 import { pluginIconComponent } from "../icons";
 import { useInstalledPlugin } from "../registry";
 import { PluginInstallationProvider } from "../installation-provider";
-import { pluginSurfaceKey, SurfaceErrorBoundary } from "../surface-error-boundary";
-import { resolvePluginWorkspacePanel } from "./resolution";
+import { PluginSurfaceScope } from "../shortcuts";
+import { SurfaceErrorBoundary } from "../surface-error-boundary";
+import type { EvaluatedPluginWorkspacePanelContribution } from "../types";
+import {
+  parseRegisteredPluginPanelParams,
+  resolvePluginWorkspacePanel,
+  type ParsedPluginPanelParams,
+} from "./resolution";
 import { resolvePluginPlatform } from "../platform";
+import { usePanelVisibility } from "./visibility";
 
 const pluginThemeMapping = (theme: Theme) => ({
   theme: toPluginTheme(theme),
 });
 
+function MountedPluginPanel({
+  contribution,
+  parsed,
+  theme,
+  host,
+  layout,
+  navigation,
+  openScreen,
+  workspaceId,
+  revision,
+}: {
+  contribution: EvaluatedPluginWorkspacePanelContribution;
+  parsed: Extract<ParsedPluginPanelParams, { ok: true }>;
+  theme: PluginTheme;
+  host: PluginHostProps["host"];
+  layout: PluginHostProps["layout"];
+  navigation: PluginWorkspacePanelProps["navigation"];
+  openScreen: PluginWorkspacePanelProps["openScreen"];
+  workspaceId: string;
+  revision: number;
+}) {
+  const tab = usePanelTab({ visible: usePanelVisibility() });
+  const workspaceParams = useMemo<PluginPanelTargetParams>(
+    () => Object.freeze({ ...parsed.params }),
+    [parsed.params],
+  );
+  const agentParams = useMemo(
+    () =>
+      parsed.context === "agent"
+        ? Object.freeze({ ...parsed.params, agentId: parsed.agentId })
+        : null,
+    [parsed],
+  );
+
+  if (contribution.context === "workspace") {
+    const props: PluginWorkspacePanelProps<PluginPanelTargetParams> = {
+      // COMPAT(pluginPanelFlatProps): added in v0.13.0, remove after 2027-04-23
+      context: "workspace",
+      params: workspaceParams,
+      revision,
+      tab,
+      theme,
+      host,
+      layout,
+      navigation,
+      openScreen,
+      workspaceId,
+    };
+    const Component = contribution.Component;
+    return <Component {...props} />;
+  }
+
+  invariant(parsed.context === "agent" && agentParams, "PluginAgentPanel requires agent target");
+  const props: PluginAgentPanelProps<PluginPanelTargetParams> = {
+    // COMPAT(pluginPanelFlatProps): added in v0.13.0, remove after 2027-04-23
+    context: "agent",
+    params: agentParams,
+    revision,
+    tab,
+    theme,
+    host,
+    layout,
+    navigation,
+    openScreen,
+    workspaceId,
+    // COMPAT(pluginPanelFlatProps): added in v0.13.0, remove after 2027-04-23
+    agentId: parsed.agentId,
+  };
+  const Component = contribution.Component;
+  return <Component {...props} />;
+}
+
+function ValidatedPluginPanel({
+  contribution,
+  target,
+  theme,
+  host,
+  layout,
+  navigation,
+  openScreen,
+  workspaceId,
+  revision,
+}: {
+  contribution: EvaluatedPluginWorkspacePanelContribution;
+  target: Extract<PluginWorkspaceTabTarget, { kind: "plugin" }>;
+  theme: PluginTheme;
+  host: PluginHostProps["host"];
+  layout: PluginHostProps["layout"];
+  navigation: PluginWorkspacePanelProps["navigation"];
+  openScreen: PluginWorkspacePanelProps["openScreen"];
+  workspaceId: string;
+  revision: number;
+}) {
+  const parsed = useMemo(
+    () => parseRegisteredPluginPanelParams(contribution, target),
+    [contribution, target],
+  );
+
+  if (!parsed.ok) {
+    return <PluginPanelUnavailable />;
+  }
+
+  return (
+    <MountedPluginPanel
+      key={getComponentMountKey(contribution.Component)}
+      contribution={contribution}
+      parsed={parsed}
+      theme={theme}
+      host={host}
+      layout={layout}
+      navigation={navigation}
+      openScreen={openScreen}
+      workspaceId={workspaceId}
+      revision={revision}
+    />
+  );
+}
+
 function PluginPanelBody({ theme }: { theme: PluginTheme }) {
   const { serverId, workspaceId, target, panelRevision } = usePaneContext();
+  const { isInteractive } = usePaneFocus();
   invariant(target.kind === "plugin", "PluginPanel requires plugin target");
   const plugin = useInstalledPlugin(serverId, target.pluginId);
   const contribution = resolvePluginWorkspacePanel(plugin, target);
@@ -49,143 +176,46 @@ function PluginPanelBody({ theme }: { theme: PluginTheme }) {
       normalizeWorkspaceOpaqueId(agent?.workspaceId) === normalizeWorkspaceOpaqueId(workspaceId)
     );
   });
-  const client = useHostRuntimeClient(serverId);
   const compact = useIsCompactFormFactor();
   const hosts = useHosts();
   const hostLabel = hosts.find((host) => host.serverId === serverId)?.label ?? serverId;
   const host = useMemo(() => ({ id: serverId, label: hostLabel }), [hostLabel, serverId]);
   const layout = useMemo(() => ({ compact, platform: resolvePluginPlatform() }), [compact]);
   const navigation = usePluginHostNavigation(serverId);
+  const openScreen = usePluginOpenScreen(plugin);
 
   if (!plugin || !contribution || !workspaceExists) {
     return <PluginPanelUnavailable />;
   }
-  if (!client) {
-    return <PluginPanelUnavailable message="Plugin host is offline." />;
-  }
-
-  const mountKey = pluginSurfaceKey(plugin.lifetime, contribution.Component);
-  let panel;
-  let Surface: unknown;
-  if (contribution.context === "workspace") {
-    const props: Omit<PluginWorkspacePanelProps, "tab"> = {
-      // COMPAT(pluginPanelFlatProps): added in v0.13.0, remove after 2027-04-23
-      context: "workspace",
-      params: {},
-      revision: panelRevision ?? 0,
-      theme,
-      host,
-      layout,
-      navigation,
-      workspaceId,
-    };
-    const Component = contribution.Component;
-    Surface = Component;
-    panel = (
-      <PluginPanelMount key={mountKey}>
-        {(tab) => <Component {...props} tab={tab} />}
-      </PluginPanelMount>
-    );
-  } else if (agentExists && target.context === "agent") {
-    const props: Omit<PluginAgentPanelProps, "tab"> = {
-      // COMPAT(pluginPanelFlatProps): added in v0.13.0, remove after 2027-04-23
-      context: "agent",
-      params: { agentId: target.agentId },
-      revision: panelRevision ?? 0,
-      theme,
-      host,
-      layout,
-      navigation,
-      workspaceId,
-      // COMPAT(pluginPanelFlatProps): added in v0.13.0, remove after 2027-04-23
-      agentId: target.agentId,
-    };
-    const Component = contribution.Component;
-    Surface = Component;
-    panel = (
-      <PluginPanelMount key={mountKey}>
-        {(tab) => <Component {...props} tab={tab} />}
-      </PluginPanelMount>
-    );
-  } else {
+  if (contribution.context === "agent" && !agentExists) {
     return <PluginPanelUnavailable />;
   }
 
   return (
-    <SurfaceErrorBoundary
-      installation={plugin}
-      Surface={Surface}
-      key={`${serverId}/${target.pluginId}/${target.panelId}/${target.context}`}
-    >
-      <PluginInstallationProvider plugin={plugin}>{panel}</PluginInstallationProvider>
-    </SurfaceErrorBoundary>
+    <BottomSafeAreaInset style={styles.body} testID="plugin-panel-safe-area">
+      <SurfaceErrorBoundary
+        installation={plugin}
+        Surface={contribution.Component}
+        key={`${serverId}/${target.pluginId}/${target.panelId}/${target.context}`}
+      >
+        <PluginInstallationProvider plugin={plugin}>
+          <PluginSurfaceScope active={isInteractive}>
+            <ValidatedPluginPanel
+              contribution={contribution}
+              target={target}
+              theme={theme}
+              host={host}
+              layout={layout}
+              navigation={navigation}
+              openScreen={openScreen}
+              workspaceId={workspaceId}
+              revision={panelRevision ?? 0}
+            />
+          </PluginSurfaceScope>
+        </PluginInstallationProvider>
+      </SurfaceErrorBoundary>
+    </BottomSafeAreaInset>
   );
-}
-
-/** Attribute ownership follows the actual plugin surface, including error and replacement teardown. */
-export function PluginPanelMount({ children }: { children: (tab: PluginTab) => ReactNode }) {
-  const { state, tabId, setCurrentTabState } = usePaneContext();
-  const retainedVisible = useRetainedPanelActive();
-  const sheetHost = useSheetPaneHostIfAny();
-  const isTopSheet = useWorkspaceLayoutStore((store) => {
-    if (!sheetHost) return true;
-    const sheets = store.sheetsByWorkspace[sheetHost.workspaceKey] ?? [];
-    const containing = sheets.findIndex((sheet) => sheet.tab.tabId === tabId);
-    return containing === -1 || containing === sheets.length - 1;
-  });
-  const visible = retainedVisible && isTopSheet;
-  const [modified, updateModified] = useState(false);
-  const [retained, updateRetained] = useState(false);
-  const [resolveCloseProtection, setResolver] = useState<(() => boolean | Promise<boolean>) | null>(
-    null,
-  );
-  const publishAttributes = usePublishPanelInstanceAttributes({
-    modified,
-    retained,
-    resolveCloseProtection,
-  });
-  const setModified = useCallback(
-    (value: boolean) => {
-      publishAttributes({ modified: value });
-      updateModified(value);
-    },
-    [publishAttributes],
-  );
-  const setRetained = useCallback(
-    (value: boolean) => {
-      publishAttributes({ retained: value });
-      updateRetained(value);
-    },
-    [publishAttributes],
-  );
-  const setCloseProtectionResolver = useCallback(
-    (resolver: (() => boolean | Promise<boolean>) | null) => {
-      publishAttributes({ resolveCloseProtection: resolver });
-      setResolver(() => resolver);
-    },
-    [publishAttributes],
-  );
-  const tab = useMemo<PluginTab>(
-    () => ({
-      id: tabId,
-      state,
-      setState: setCurrentTabState,
-      setModified,
-      setRetained,
-      setCloseProtectionResolver,
-      visible,
-    }),
-    [
-      tabId,
-      state,
-      setCurrentTabState,
-      setModified,
-      setRetained,
-      setCloseProtectionResolver,
-      visible,
-    ],
-  );
-  return children(tab);
 }
 
 const ThemedPluginPanelBody = withUnistyles(PluginPanelBody);
@@ -240,6 +270,10 @@ export const pluginPanelRegistration = definePanel("plugin", {
 });
 
 const styles = StyleSheet.create((theme) => ({
+  body: {
+    flex: 1,
+    minHeight: 0,
+  },
   unavailable: {
     flex: 1,
     alignItems: "center",

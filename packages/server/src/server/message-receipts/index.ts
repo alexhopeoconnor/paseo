@@ -65,6 +65,12 @@ export class MessageReceipts {
     );
   }
 
+  /** Reads the committed receipt without joining or initiating a delivery. */
+  async hasCompleted(input: { agentId: string; messageId: string }): Promise<boolean> {
+    const receipt = await readReceipt(this.file(receiptKey(input)));
+    return receipt?.agentId === input.agentId && receipt.state === "completed";
+  }
+
   /** One operation per message at a time. */
   private exclusive(key: string, action: () => Promise<void>): Promise<void> {
     const previous = this.pending.get(key);

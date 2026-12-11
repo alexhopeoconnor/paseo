@@ -284,6 +284,48 @@ export function beginFreshDraftRecordOccurrence(
   };
 }
 
+export type StartFreshDraftRecordResult =
+  | { status: "started"; record: DraftRecord }
+  | { status: "changed"; record: DraftRecord | undefined };
+
+/**
+ * Replace exactly the observed occurrence with an empty editable one. A newer
+ * record or a different binding wins without being rewritten; the previous
+ * occurrence's recovery record and attachment references stay untouched.
+ */
+export function startFreshDraftRecord(input: {
+  record: DraftRecord | undefined;
+  expectedDraftOccurrenceKey: string | undefined;
+  expectedRevision: number | null;
+  expectedSubmissionCheckpointId: string | undefined;
+  now: number;
+}): StartFreshDraftRecordResult {
+  const {
+    record,
+    expectedDraftOccurrenceKey,
+    expectedRevision,
+    expectedSubmissionCheckpointId,
+    now,
+  } = input;
+  const stillOwnsOccurrence =
+    (record?.version ?? null) === expectedRevision &&
+    record?.draftOccurrenceKey === expectedDraftOccurrenceKey &&
+    record?.submissionCheckpointId === expectedSubmissionCheckpointId;
+  if (!stillOwnsOccurrence) {
+    return { status: "changed", record };
+  }
+  return {
+    status: "started",
+    record: {
+      input: { text: "", attachments: [] },
+      lifecycle: "active",
+      updatedAt: now,
+      version: (record?.version ?? 0) + 1,
+      draftOccurrenceKey: createDraftOccurrenceKey(),
+    },
+  };
+}
+
 export interface DraftStoreState {
   drafts: Record<string, DraftRecord>;
   createModalDraft: DraftRecord | null;
@@ -532,5 +574,59 @@ export function applyClearDraftRecord(input: {
     updatedAt: input.nowMs,
     version: input.record.version + 1,
     ...checkpoint,
+  };
+}
+
+function isIncomingDraftRecordNewer(
+  local: DraftRecord | null | undefined,
+  incoming: DraftRecord,
+): boolean {
+  if (!local) {
+    return true;
+  }
+  if (incoming.updatedAt !== local.updatedAt) {
+    return incoming.updatedAt > local.updatedAt;
+  }
+  return incoming.version > local.version;
+}
+
+/**
+ * Joins persisted draft state from another window with local state by taking the
+ * newest record per draft key (including `"sent"` / `"abandoned"` tombstones).
+ * Preserves local references when nothing newer arrived.
+ */
+export function mergeDraftStoreStates(
+  local: DraftStoreState,
+  incoming: DraftStoreState,
+): DraftStoreState {
+  let nextDrafts = local.drafts;
+  let draftsChanged = false;
+  for (const [draftKey, incomingRecord] of Object.entries(incoming.drafts)) {
+    if (!isIncomingDraftRecordNewer(local.drafts[draftKey], incomingRecord)) {
+      continue;
+    }
+    if (!draftsChanged) {
+      nextDrafts = { ...local.drafts };
+      draftsChanged = true;
+    }
+    nextDrafts[draftKey] = incomingRecord;
+  }
+
+  let nextCreateModalDraft = local.createModalDraft;
+  let createModalChanged = false;
+  if (
+    incoming.createModalDraft &&
+    isIncomingDraftRecordNewer(local.createModalDraft, incoming.createModalDraft)
+  ) {
+    nextCreateModalDraft = incoming.createModalDraft;
+    createModalChanged = true;
+  }
+
+  if (!draftsChanged && !createModalChanged) {
+    return local;
+  }
+  return {
+    drafts: nextDrafts,
+    createModalDraft: nextCreateModalDraft,
   };
 }

@@ -5,6 +5,7 @@ import { StyleSheet, View } from "react-native";
 import { useLocalSearchParams } from "expo-router";
 import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-boundary";
 import { RetainedPanel } from "@/components/retained-panel";
+import { ShellLayoutFreezeBoundary } from "@/shell-layout/provider";
 import {
   type ActiveWorkspaceSelection,
   useActiveWorkspaceSelection,
@@ -21,11 +22,11 @@ import {
   getWorkspaceSelectionKey,
   orderWorkspaceSelectionsForStableRender,
   reconcileRetainedWorkspaceSelections,
-  resolveWorkspaceDeckRetentionLimit,
   type RetainedWorkspaceSelection,
   resolveWorkspaceDeckEntries,
   shouldKeepWorkspaceDeckEntryMounted,
 } from "@/screens/workspace/workspace-deck-retention";
+import { workspaceDeckRetentionLimit } from "@/constants/resource-budget";
 import {
   decodeWorkspaceIdFromPathSegment,
   parseWorkspaceOpenIntent,
@@ -36,7 +37,7 @@ import {
   stripHostWorkspaceRouteEchoSearchFromBrowserUrlAfterCommit,
 } from "@/utils/host-route-browser";
 import { prepareWorkspaceTab } from "@/utils/prepare-workspace-tab";
-import { isNative, isWeb } from "@/constants/platform";
+import { isWeb } from "@/constants/platform";
 import { RenderProfile } from "@/utils/render-profiler";
 
 function getParamValue(value: string | string[] | undefined): string {
@@ -169,7 +170,7 @@ function WorkspaceDeck() {
         retainedWorkspaceKeys,
         activeSelection,
         now: reconciliationNow,
-        maxMountedWorkspaces: resolveWorkspaceDeckRetentionLimit({ isNative }),
+        maxMountedWorkspaces: workspaceDeckRetentionLimit,
       }),
     [activeSelection, reconciliationNow, retainedSelections, retainedWorkspaceKeys],
   );
@@ -208,7 +209,7 @@ function WorkspaceDeck() {
           retainedWorkspaceKeys,
           activeSelection,
           now: Date.now(),
-          maxMountedWorkspaces: resolveWorkspaceDeckRetentionLimit({ isNative }),
+          maxMountedWorkspaces: workspaceDeckRetentionLimit,
         }),
       );
     }, expirationDelay + 1);
@@ -256,6 +257,17 @@ function WorkspaceDeckEntry({
     }
   }, [onUnmountInactive, selection, shouldKeepMounted]);
 
+  const workspaceScreen = useMemo(
+    () => (
+      <WorkspaceScreen
+        serverId={selection.serverId}
+        workspaceId={selection.workspaceId}
+        isRouteFocused={active}
+      />
+    ),
+    [active, selection.serverId, selection.workspaceId],
+  );
+
   if (!shouldKeepMounted) {
     return null;
   }
@@ -265,11 +277,7 @@ function WorkspaceDeckEntry({
       active={active}
       testID={`workspace-deck-entry-${selection.serverId}:${selection.workspaceId}`}
     >
-      <WorkspaceScreen
-        serverId={selection.serverId}
-        workspaceId={selection.workspaceId}
-        isRouteFocused={active}
-      />
+      <ShellLayoutFreezeBoundary frozen={!active}>{workspaceScreen}</ShellLayoutFreezeBoundary>
     </RetainedPanel>
   );
 }

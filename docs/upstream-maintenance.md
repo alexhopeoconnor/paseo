@@ -6,7 +6,31 @@ Keep upstream backports separate from fork features. Remove a patch only after i
 replacement passes the listed behavioral checks. The release process is in
 [release.md](release.md#workstation-fork).
 
-## v0.19.0 integration
+## v0.21.1 integration
+
+The candidate integrates upstream `cfdc734f2bf8a4468138ed1ac9d90510ab872b80`
+with the published workstation ancestor `93aa430e022feeaa959c916822a8195f14b5ac17`.
+The signed preparation commit `dac1100107986955416731a9ae273959684e311e` preserves
+the original child-tab contribution. The endpoint comparison starts at v0.19.0.
+The complete v0.21.1 history includes #12599, #12823, #12818, #12819, #12825,
+#12826, #12711, #12827, #12828, #12842, #12774 and #12802.
+
+- Accept a matching local credential on all released transports. #12990 restores
+  this admission and allows one fallback to an explicitly configured password.
+  A direct or queued message started before admission stays with its local draft.
+- A durable close label survives remount and layout hydration. Explicit reopen
+  restores a child tab. The released navigation implementation owns history,
+  archived deep links and pinning.
+- The draft store owns editable occurrences. The submission record preserves
+  the original payload and message ID. Clearing the editor starts a fresh
+  occurrence while an unknown delivery can still receive its own acknowledgement.
+- The released server channel and catalog own plugin lifetime across reconnects.
+  Codium uses host file/panel capabilities. Overview reads passive rosters and
+  project icon bytes. The signed plugin revisions are listed in the README.
+- The release packet records the source signatures, package and payload hashes,
+  browser results and copied-state rehearsal for the selected set.
+
+## Historical v0.19.0 integration
 
 The selected release is `v0.19.0`, commit `8c2c5d510379de557721022f5af3c38e27960498`
 (annotated tag object `88f1582dc0d430d5a36ff443fa55f7b178ba617e`). The starting fork is

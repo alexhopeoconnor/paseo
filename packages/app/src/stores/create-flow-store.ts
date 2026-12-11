@@ -17,6 +17,8 @@ export interface PendingCreateAttempt {
   workspaceId?: string;
   agentId: string | null;
   clientMessageId: string;
+  /** Durable drafted occurrence this create operation owns. */
+  draftOccurrenceKey?: string;
   text: string;
   timestamp: number;
   lifecycle: CreateFlowLifecycleState;

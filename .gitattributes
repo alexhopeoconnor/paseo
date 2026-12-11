@@ -1,0 +1,5 @@
+packages/app/gpui/package-lock.json linguist-generated
+packages/app/gpui/desktop/Cargo.lock linguist-generated
+
+# Unified-diff context includes a leading space on empty lines.
+patches/*.patch whitespace=-blank-at-eol

@@ -26,14 +26,17 @@ import {
   ensureEmptyDraftRecordForSubmission,
   collectReferencedAttachmentIdsFromState,
   DRAFT_STORE_VERSION,
+  DraftStoreStateSchema,
   isAttachmentMetadata,
   isCanonicalDraftInput,
   isLegacyDraftImage,
+  mergeDraftStoreStates,
   normalizeComposerAttachment,
   pruneFinalizedDraftRecords,
   replaceDraftRecordForSubmission,
   restoreDraftRecordForSubmission,
   saveDraftRecordInput,
+  startFreshDraftRecord,
   toDraftInputIfReady,
   type DraftInput,
   type DraftLifecycleState,
@@ -72,6 +75,11 @@ export interface DraftSubmissionRestoreSnapshot {
   draftOccurrenceKey?: string;
   submissionCheckpointId?: string;
 }
+
+export type StartFreshDraftResult =
+  | { status: "started"; snapshot: DraftSubmissionSnapshot }
+  | { status: "changed"; snapshot: DraftSubmissionSnapshot | null }
+  | { status: "persistence_failed"; error: unknown };
 
 interface DraftStoreActions {
   getDraftRevision: (draftKey: string) => number;
@@ -115,6 +123,7 @@ interface DraftStoreActions {
     draftOccurrenceKey?: string;
     draft: DraftInput;
   }) => DraftSubmissionSnapshot | null;
+  startFreshDraft: (expected: DraftSubmissionRestoreSnapshot) => Promise<StartFreshDraftResult>;
   detachDraftSubmissionCheckpoint: (input: {
     draftKey: string;
     expectedVersion?: number;
@@ -249,8 +258,10 @@ function cancelStagedDraftText(draftKey: string): void {
   stagedDraftText.delete(draftKey);
 }
 
+const DRAFT_STORE_STORAGE_KEY = "paseo-drafts";
+
 let gcScheduled = false;
-const DRAFT_PERSISTENCE_KEY = "paseo-drafts";
+const DRAFT_PERSISTENCE_KEY = DRAFT_STORE_STORAGE_KEY;
 
 /**
  * Web drafts and web attachment bytes are both origin-shared. At destructive
@@ -295,6 +306,13 @@ export function flushDraftPersistStorage(): Promise<void> {
 /** Submission paths use this after clearing only to report a cleanup failure. */
 export function flushDraftPersistStorageOrThrow(): Promise<void> {
   return draftPersistStorage?.flushOrThrow() ?? Promise.resolve();
+}
+
+let draftPersistFlushForFreshDraft: () => Promise<void> = flushDraftPersistStorageOrThrow;
+
+/** Test seam: keep fresh-draft CAS independent from a file's mocked persistence. */
+export function __setDraftPersistFlushForTests(flush: () => Promise<void>): void {
+  draftPersistFlushForFreshDraft = flush;
 }
 
 function createDraftRecord(input: {
@@ -471,13 +489,28 @@ async function collectLifecycleAttachmentReferences(): Promise<AttachmentReferen
     }
   }
 
-  const recoveryRecords = await getSubmissionRecoveryStore().list();
-  for (const id of collectRecoveryAttachmentIds(recoveryRecords)) {
-    referencedIds.add(id);
+  const recoveryStore = getSubmissionRecoveryStore();
+  // Unknown records may still own attachment references. Fetching all of them
+  // is the only safe reference view when one is unreadable, so fail closed and
+  // preserve every blob instead of guessing which reference disappeared.
+  const unreadableRecoveryRecords = await recoveryStore.listUnreadable();
+  if (unreadableRecoveryRecords.length > 0) {
+    throw new Error(
+      `Submission recovery has ${unreadableRecoveryRecords.length} unreadable record(s); attachment deletion stays closed.`,
+    );
   }
-  // `list()` is an external durable-store await. A new hydrate may have
-  // started (or even completed) while it ran, so this exact snapshot cannot
-  // authorize deletion until its original generation still proves current.
+  let afterId: string | undefined;
+  do {
+    const page = await recoveryStore.listRetainedPage({ afterId, limit: 200 });
+    for (const id of collectRecoveryAttachmentIds(page.records)) {
+      referencedIds.add(id);
+    }
+    afterId = page.nextAfterId ?? undefined;
+  } while (afterId !== undefined);
+  // `listUnreadable()` and the paged reads are external durable-store awaits.
+  // A new hydrate may have started (or even completed) while they ran, so this
+  // exact snapshot cannot authorize deletion until its original generation
+  // still proves current.
   authority.assertCurrent();
   return { referencedIds, assertCurrent: authority.assertCurrent };
 }
@@ -963,6 +996,59 @@ export const useDraftStore = create<DraftStore>()(
         return detached;
       },
 
+      startFreshDraft: async (expected): Promise<StartFreshDraftResult> => {
+        const { draftKey } = expected;
+        get().flushDraftText(draftKey);
+        let started = false;
+        let changedSnapshot: DraftSubmissionSnapshot | null = null;
+        set((state) => {
+          const outcome = startFreshDraftRecord({
+            record: state.drafts[draftKey],
+            expectedDraftOccurrenceKey: expected.draftOccurrenceKey,
+            expectedRevision: expected.version,
+            expectedSubmissionCheckpointId: expected.submissionCheckpointId,
+            now: Date.now(),
+          });
+          if (outcome.status === "changed") {
+            changedSnapshot = createDraftSubmissionSnapshot(draftKey, outcome.record);
+            return state;
+          }
+          if (!createDraftSubmissionSnapshot(draftKey, outcome.record)) {
+            return state;
+          }
+          started = true;
+          return {
+            drafts: {
+              ...state.drafts,
+              [draftKey]: outcome.record,
+            },
+          };
+        });
+        if (!started) {
+          return { status: "changed", snapshot: changedSnapshot };
+        }
+        const startedSnapshot = createDraftSubmissionSnapshot(draftKey, get().drafts[draftKey]);
+        if (!startedSnapshot) {
+          throw new Error("A started fresh draft must have a submission snapshot.");
+        }
+        recordDraftHydrationMutation(draftKey, "updated");
+        scheduleAttachmentGc();
+        try {
+          await draftPersistFlushForFreshDraft();
+        } catch (error) {
+          return { status: "persistence_failed", error };
+        }
+        const current = get().getDraftSubmissionSnapshot(draftKey);
+        if (
+          !current ||
+          current.version !== startedSnapshot.version ||
+          current.draftOccurrenceKey !== startedSnapshot.draftOccurrenceKey
+        ) {
+          return { status: "changed", snapshot: current };
+        }
+        return { status: "started", snapshot: startedSnapshot };
+      },
+
       markDraftLifecycle: ({ draftKey, lifecycle }) => {
         let changed = false;
         set((state) => {
@@ -1026,16 +1112,30 @@ export const useDraftStore = create<DraftStore>()(
 
       discardOrphanedWorkspaceDrafts: (openDraftKeys) => {
         const { drafts } = get();
-        const retained = Object.entries(drafts).filter(
-          ([key, record]) =>
-            record.lifecycle !== "active" || !isWorkspaceTabDraftKey(key) || openDraftKeys.has(key),
-        );
-        if (retained.length === Object.keys(drafts).length) return false;
-        const retainedKeys = new Set(retained.map(([key]) => key));
-        for (const draftKey of Object.keys(drafts)) {
-          if (!retainedKeys.has(draftKey)) cancelStagedDraftText(draftKey);
+        const nowMs = Date.now();
+        let changed = false;
+        const nextDrafts: Record<string, DraftRecord> = { ...drafts };
+        for (const [key, record] of Object.entries(drafts)) {
+          if (
+            record.lifecycle !== "active" ||
+            !isWorkspaceTabDraftKey(key) ||
+            openDraftKeys.has(key)
+          ) {
+            continue;
+          }
+          const tombstone = applyClearDraftRecord({
+            record,
+            lifecycle: "abandoned",
+            nowMs,
+          });
+          if (tombstone) {
+            cancelStagedDraftText(key);
+            nextDrafts[key] = tombstone;
+            changed = true;
+          }
         }
-        set({ drafts: Object.fromEntries(retained) });
+        if (!changed) return false;
+        set({ drafts: nextDrafts });
         scheduleAttachmentGc();
         return true;
       },
@@ -1113,7 +1213,7 @@ export const useDraftStore = create<DraftStore>()(
       },
     }),
     {
-      name: DRAFT_PERSISTENCE_KEY,
+      name: DRAFT_STORE_STORAGE_KEY,
       version: DRAFT_STORE_VERSION,
       storage: draftPersistStorage,
       partialize: ({ drafts, createModalDraft }) => ({ drafts, createModalDraft }),
@@ -1136,3 +1236,97 @@ export const useDraftStore = create<DraftStore>()(
     },
   ),
 );
+
+function parsePersistedDraftEnvelope(rawValue: string | null): DraftStoreState | null {
+  if (!rawValue) {
+    return null;
+  }
+  let parsedEnvelope: unknown;
+  try {
+    parsedEnvelope = JSON.parse(rawValue);
+  } catch {
+    return null;
+  }
+  if (
+    typeof parsedEnvelope !== "object" ||
+    parsedEnvelope === null ||
+    !("version" in parsedEnvelope) ||
+    parsedEnvelope.version !== DRAFT_STORE_VERSION ||
+    !("state" in parsedEnvelope)
+  ) {
+    return null;
+  }
+  const parsedState = DraftStoreStateSchema.safeParse(parsedEnvelope.state);
+  return parsedState.success ? parsedState.data : null;
+}
+
+/**
+ * Merges a serialized `paseo-drafts` payload written by another window/tab into
+ * this window's draft store so drafts and their active attachment references stay
+ * intact even if the originating window closes.
+ */
+export function applyPersistedDraftStorageUpdate(rawValue: string | null): boolean {
+  const incoming = parsePersistedDraftEnvelope(rawValue);
+  if (!incoming) {
+    return false;
+  }
+
+  // Flush any locally staged keystrokes for keys present in the incoming update so
+  // recent typing is compared at its current timestamp instead of being overwritten.
+  for (const draftKey of Object.keys(incoming.drafts)) {
+    if (stagedDraftText.has(draftKey)) {
+      useDraftStore.getState().flushDraftText(draftKey);
+    }
+  }
+
+  const state = useDraftStore.getState();
+  const current: DraftStoreState = {
+    drafts: state.drafts,
+    createModalDraft: state.createModalDraft,
+  };
+  const merged = mergeDraftStoreStates(current, incoming);
+  if (merged === current) {
+    return false;
+  }
+
+  let nextTextReplacementRequests = state.textReplacementRequestByDraftKey;
+  let textReplacementChanged = false;
+  for (const [draftKey, nextRecord] of Object.entries(merged.drafts)) {
+    const previousRecord = current.drafts[draftKey];
+    if (previousRecord === nextRecord) {
+      continue;
+    }
+    const previousText = previousRecord?.lifecycle === "active" ? previousRecord.input.text : "";
+    const nextText = nextRecord.lifecycle === "active" ? nextRecord.input.text : "";
+    if (previousText !== nextText) {
+      cancelStagedDraftText(draftKey);
+      if (!textReplacementChanged) {
+        nextTextReplacementRequests = { ...state.textReplacementRequestByDraftKey };
+        textReplacementChanged = true;
+      }
+      nextTextReplacementRequests[draftKey] = (nextTextReplacementRequests[draftKey] ?? 0) + 1;
+    }
+  }
+
+  useDraftStore.setState({
+    drafts: merged.drafts,
+    createModalDraft: merged.createModalDraft,
+    ...(textReplacementChanged
+      ? { textReplacementRequestByDraftKey: nextTextReplacementRequests }
+      : {}),
+  });
+  scheduleAttachmentGc();
+  return true;
+}
+
+if (isWeb && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== DRAFT_STORE_STORAGE_KEY) {
+      return;
+    }
+    applyPersistedDraftStorageUpdate(event.newValue);
+  });
+  window.addEventListener("pagehide", () => {
+    void flushDraftPersistStorage();
+  });
+}

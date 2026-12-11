@@ -27,6 +27,8 @@ export interface FilePanelOpenWithState<Candidate> {
 
 export interface FilePanelChoiceSnapshot<Candidate> {
   targetKey: string | null;
+  /** The resolved panel currently active for this tab, or null while loading/unavailable. */
+  activePanel: Candidate | null;
   /** The panel picked for this tab open. Resolution prefers it over the association. */
   chosenPanelId: string | null;
   cancelled: boolean;
@@ -54,6 +56,7 @@ export function chosenPanelFor(
 
 const EMPTY: FilePanelChoiceSnapshot<never> = {
   targetKey: null,
+  activePanel: null,
   chosenPanelId: null,
   cancelled: false,
   picker: null,
@@ -135,7 +138,8 @@ export class FilePanelChoiceModel<Candidate extends FilePanelCandidate> {
         };
       }
     }
-    this.publish({ ...current, openWith, picker });
+    const activePanel = source.resolution?.panel ?? null;
+    this.publish({ ...current, activePanel, openWith, picker });
   }
 
   /** An explicit already-confirmed host dispatch, including restored viewer selection. */
@@ -225,6 +229,7 @@ export class FilePanelChoiceModel<Candidate extends FilePanelCandidate> {
     const current = this.snapshot;
     if (
       current.targetKey === next.targetKey &&
+      current.activePanel === next.activePanel &&
       current.chosenPanelId === next.chosenPanelId &&
       current.cancelled === next.cancelled &&
       current.picker === next.picker &&

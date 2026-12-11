@@ -40,6 +40,9 @@ afterEach(async () => {
 
 const FILL = { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 } as const;
 const ROW = { height: 120 } as const;
+// RN Web hosts this native fixture. Constrain the browser's own scrolling to the native
+// viewport's vertical axis so the gesture detector receives horizontal touches.
+const VERTICAL_VIEWPORT = { ...ROW, touchAction: "pan-y" } as const;
 const WIDE_CONTENT = { width: 2000, height: 120 } as const;
 const ITEMS = ["one", "two", "three"];
 const WIDE_ITEM = { width: 800, height: 120 } as const;
@@ -71,12 +74,7 @@ function horizontalPath(direction: "left" | "right"): [number, number] {
   return direction === "left" ? [width - 8, 20] : [20, width - 8];
 }
 
-/**
- * A drag across the row with real pointer input. A browser does not scroll an overflow container
- * for a mouse drag, so the row reports only what the gesture handlers decide between themselves:
- * the arbitration iOS and Android run for a touch.
- */
-async function dragAcross(row: HTMLElement, direction: "left" | "right"): Promise<void> {
+async function mouseDragAcross(row: HTMLElement, direction: "left" | "right"): Promise<void> {
   const session = cdp();
   const y = row.getBoundingClientRect().top + 60;
   const [fromX, toX] = horizontalPath(direction);
@@ -124,7 +122,7 @@ function wideItem() {
 const rows = {
   plain: () => <View testID="row" style={ROW} />,
   verticalScrollView: () => (
-    <ScrollView testID="row" style={ROW}>
+    <ScrollView testID="row" style={VERTICAL_VIEWPORT}>
       <View style={WIDE_CONTENT} />
     </ScrollView>
   ),
@@ -141,12 +139,18 @@ const rows = {
 describe("native ScrollView and FlatList beside the mobile panels", () => {
   async function swipeToOpenExplorer(row: () => ReactNode): Promise<number> {
     await mount(<ExplorerOpenSurface>{row()}</ExplorerOpenSurface>);
-    await dragAcross(byTestID("row"), "left");
+    await touchSwipeAcross(byTestID("row"), "left");
     return explorerOpens;
   }
 
   it("opens a panel from a swipe on content that does not scroll sideways", async () => {
     expect(await swipeToOpenExplorer(rows.plain)).toBe(1);
+  });
+
+  it("leaves mouse drags available for text selection", async () => {
+    await mount(<ExplorerOpenSurface>{rows.plain()}</ExplorerOpenSurface>);
+    await mouseDragAcross(byTestID("row"), "left");
+    expect(explorerOpens).toBe(0);
   });
 
   it("leaves a sideways swipe on a vertical ScrollView to the panel", async () => {
@@ -164,7 +168,7 @@ describe("native ScrollView and FlatList beside the mobile panels", () => {
   async function swipeToCloseExplorer(row: () => ReactNode): Promise<string> {
     usePanelStore.setState({ mobilePanel: { target: "file-explorer", revision: 1 } });
     await mount(<ExplorerCloseSurface>{row()}</ExplorerCloseSurface>);
-    await dragAcross(byTestID("row"), "right");
+    await touchSwipeAcross(byTestID("row"), "right");
     return usePanelStore.getState().mobilePanel.target;
   }
 

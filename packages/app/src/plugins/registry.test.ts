@@ -25,6 +25,7 @@ const pluginRegistry = {
   getSnapshot: registry.getSnapshot,
   subscribe: registry.subscribe,
   removeHost: registry.removeHost.bind(registry),
+  setCatalogStatus: registry.setCatalogStatus.bind(registry),
   installCatalog(
     serverId: string,
     catalog: Parameters<typeof registry.installCatalog>[1],
@@ -82,25 +83,23 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("announces empty catalog client availability without replacing the snapshot", () => {
+  it("announces empty catalog readiness without replacing the snapshot", () => {
     const snapshot = registry.getSnapshot();
     const nextClient = {} as DaemonClient;
-    const readiness: boolean[][] = [];
+    const statuses: string[] = [];
     const unsubscribe = registry.subscribe(() => {
-      readiness.push([
-        registry.hasCatalog("host-a", daemonClient),
-        registry.hasCatalog("host-a", nextClient),
-      ]);
+      statuses.push(registry.getCatalogStatus("host-a"));
     });
     try {
       pluginRegistry.installCatalog("host-a", []);
+      pluginRegistry.setCatalogStatus("host-a", "ready");
       expect(registry.getSnapshot()).toBe(snapshot);
+      // A later client reuses the host-anchored channel. The loaded catalog stays
+      // complete and ready; it does not return to loading for the new client.
       pluginRegistry.installCatalog("host-a", [], { client: nextClient });
       expect(registry.getSnapshot()).toBe(snapshot);
-      expect(readiness).toEqual([
-        [true, false],
-        [false, true],
-      ]);
+      expect(registry.getCatalogStatus("host-a")).toBe("ready");
+      expect(statuses).toEqual(["loading", "ready"]);
     } finally {
       unsubscribe();
     }
@@ -116,6 +115,18 @@ describe("PluginRegistry", () => {
     unsubscribe();
 
     expect(snapshots).toEqual([["example"]]);
+  });
+
+  // The app keeps painting a stored plugin theme until the host's catalog reaches "ready", and
+  // resets status when the host is removed.
+  it("tracks host catalog status through ready and host removal", () => {
+    expect(registry.getCatalogStatus("host-a")).toBe("loading");
+
+    registry.setCatalogStatus("host-a", "ready");
+    expect(registry.getCatalogStatus("host-a")).toBe("ready");
+
+    registry.removeHost("host-a");
+    expect(registry.getCatalogStatus("host-a")).toBe("loading");
   });
 
   it("reports timeline contribution changes", () => {
@@ -164,19 +175,22 @@ describe("PluginRegistry", () => {
     expect(listener).not.toHaveBeenCalled();
   });
 
-  it("reinstalls an unchanged bundle for a new host client", () => {
+  it("preserves an unchanged bundle and query cache when a host swaps DaemonClient", () => {
     const clientBundle = bundle("one");
     pluginRegistry.installCatalog("host-a", [{ id: "example", clientBundle }]);
     const first = pluginRegistry.getSnapshot()[0];
+    first?.queryClient.setQueryData(["counter"], 9);
 
     pluginRegistry.installCatalog("host-a", [{ id: "example", clientBundle }], {
       client: {} as DaemonClient,
     });
 
     const second = pluginRegistry.getSnapshot()[0];
-    expect(second).not.toBe(first);
-    expect(first?.lifetime.signal.aborted).toBe(true);
-    expect(Reflect.get(globalThis, "__pluginCleanups")).toBe(1);
+    expect(second).toBe(first);
+    expect(first?.lifetime.signal.aborted).toBe(false);
+    expect(second?.queryClient).toBe(first?.queryClient);
+    expect(second?.queryClient.getQueryData(["counter"])).toBe(9);
+    expect(Reflect.get(globalThis, "__pluginCleanups")).toBeUndefined();
   });
 
   it("replaces the query cache when the plugin bundle changes", () => {

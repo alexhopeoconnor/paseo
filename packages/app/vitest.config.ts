@@ -21,8 +21,67 @@ const resolvePackageEntry = (packageName: string) => {
     : path.resolve(rootNodeModules, packageName);
 };
 
+const LUCIDE_CATALOG_ID = "\0lucide-catalog";
+const LUCIDE_ICON_ID_PREFIX = "\0lucide-icon:";
+// Draws a span named after the icon file, `arrow-down-0-1` as `ArrowDown01`.
+const LUCIDE_STUB_SOURCE = `import { createElement } from "react";
+function lucideIconStub(file) {
+  const name = file.split("-").map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join("");
+  return function LucideIconStub({ color, size }) {
+    return createElement("span", { "data-icon": name, color, size });
+  };
+}`;
+
 export default defineConfig({
+  ...(process.env.PASEO_VITEST_CACHE_DIR ? { cacheDir: process.env.PASEO_VITEST_CACHE_DIR } : {}),
   plugins: [
+    {
+      name: "lucide-icon-stubs",
+      enforce: "pre",
+      // The real icons draw through react-native-svg. A test draws a span that names its icon, so
+      // it can assert which icon a surface chose. The catalog exports the real barrel's names over
+      // those spans, so name lookups see every Lucide icon.
+      resolveId(source) {
+        if (source === "lucide-react-native") return LUCIDE_CATALOG_ID;
+        const icon = /^lucide-react-native\/icons\/([\w-]+)$/.exec(source);
+        if (!icon) return;
+        // A misspelled icon file fails here as it does in Metro.
+        const file = path.resolve(
+          resolvePackageEntry("lucide-react-native"),
+          `dist/esm/icons/${icon[1]}.mjs`,
+        );
+        if (!fs.existsSync(file)) throw new Error(`lucide-react-native has no icon "${icon[1]}"`);
+        return `${LUCIDE_ICON_ID_PREFIX}${icon[1]}`;
+      },
+      load(id) {
+        if (id.startsWith(LUCIDE_ICON_ID_PREFIX)) {
+          const file = id.slice(LUCIDE_ICON_ID_PREFIX.length);
+          return `${LUCIDE_STUB_SOURCE}\nexport default lucideIconStub(${JSON.stringify(file)});`;
+        }
+        if (id !== LUCIDE_CATALOG_ID) return;
+        const barrel = fs.readFileSync(
+          path.resolve(
+            resolvePackageEntry("lucide-react-native"),
+            "dist/esm/lucide-react-native.mjs",
+          ),
+          "utf8",
+        );
+        const exports = [
+          ...barrel.matchAll(/^export \{([^}]*)\} from '\.\/icons\/([\w-]+)\.mjs';$/gm),
+        ];
+        return [
+          LUCIDE_STUB_SOURCE,
+          ...exports.map(
+            ([, names, file], index) =>
+              `const icon${index} = lucideIconStub(${JSON.stringify(file)});\nexport { ${[
+                ...names.matchAll(/default as (\w+)/g),
+              ]
+                .map(([, name]) => `icon${index} as ${name}`)
+                .join(", ")} };`,
+          ),
+        ].join("\n");
+      },
+    },
     {
       name: "bundle-expo-runtime",
       // Expo initializes import.meta through a literal require of TypeScript.
@@ -153,6 +212,7 @@ export default defineConfig({
           name: "browser",
           fileParallelism: false,
           include: ["src/**/*.browser.{test,spec}.{ts,tsx}"],
+          setupFiles: [path.resolve(__dirname, "vitest.browser.setup.ts")],
           browser: {
             enabled: true,
             provider: playwright({
@@ -161,6 +221,7 @@ export default defineConfig({
                 browserName === "chromium" ? { args: ["--enable-unsafe-swiftshader"] } : {},
             }),
             headless: true,
+            viewport: { width: 1280, height: 800 },
             connectTimeout: 180_000,
             instances: [{ browser: browserName }],
             screenshotDirectory: ".vitest-screenshots",
@@ -232,6 +293,9 @@ export default defineConfig({
       // Loaded by the reanimated-web-style-helpers plugin, which the dependency scan does not see.
       "react-native-web/dist/exports/StyleSheet/compiler/createReactDOMStyle",
       "react-native-web/dist/exports/StyleSheet/preprocess",
+      // Dynamically imported by the excluded react-native-enriched-markdown package;
+      // pre-optimizing avoids mid-suite Vite re-optimization invalidating browser imports.
+      "katex",
     ],
     exclude: [
       "react-native-enriched-markdown",
@@ -361,10 +425,6 @@ export default defineConfig({
       {
         find: /^@react-native-async-storage\/async-storage$/,
         replacement: path.resolve(__dirname, "test-stubs/async-storage.ts"),
-      },
-      {
-        find: /^lucide-react-native$/,
-        replacement: path.resolve(__dirname, "test-stubs/lucide-react-native.ts"),
       },
     ],
   },

@@ -21,6 +21,7 @@ const hostRuntimeTestState = vi.hoisted(() => ({
 vi.mock("@/contexts/toast-context", () => ({
   ToastApiProvider: ({ children }: { children: React.ReactNode }) => children,
   useToast: () => ({ show: vi.fn(), copied: vi.fn(), error: vi.fn() }),
+  useOptionalToast: () => null,
 }));
 vi.mock("@/hooks/use-archive-agent", () => ({
   archiveAgent: vi.fn(async () => undefined),
@@ -99,6 +100,7 @@ vi.mock("@/runtime/host-runtime", () => {
     }),
     useHostRuntimeClient: () => hostRuntimeTestState.client,
     useHostRuntimeIsConnected: () => hostRuntimeTestState.isConnected,
+    isHostRuntimeConnected: () => hostRuntimeTestState.isConnected,
     useHostRuntimeAgentDirectoryStatus: () => null,
     useHostRuntimeConnectionStatus: () => "offline",
     useHostRuntimeConnectionStatuses: () => connectionStatuses,
@@ -106,6 +108,8 @@ vi.mock("@/runtime/host-runtime", () => {
     useHostRuntimeLastError: () => null,
     useHostRuntimeIsDirectoryLoading: () => false,
     useHosts: () => hosts,
+    useHostsOnFirstConnection: () => new Set<string>(),
+    useHostRegistryLoaded: () => true,
   };
 });
 vi.mock("@/git/use-status-query", () => ({
@@ -134,7 +138,9 @@ vi.mock("@/git/use-pr-status-query", () => ({
 
 import { ToastApiProvider } from "@/contexts/toast-api-context";
 import { CommandCenterProvider } from "@/command-center/provider";
-import { KeyboardActionDispatcherProvider } from "@/keyboard/keyboard-action-dispatcher-context";
+import { ActionRegistryProvider } from "@/actions";
+import { createCoreRegistries } from "@/core-actions";
+import { KeybindingRegistryProvider } from "@/keyboard";
 import { KeyboardShiftProvider } from "@/keyboard/shift";
 import type {
   AttachmentStore,
@@ -149,9 +155,15 @@ import type { ComposerTextSource } from "@/composer/text-source";
 import {
   __setSubmissionRecoveryStoreForTests,
   createSubmissionRecoveryRecord,
+  type SubmissionRecoveryInspection,
   type SubmissionRecoveryLease,
+  type SubmissionRecoveryDismissResult,
+  type SubmissionRecoveryReceiptSettlement,
   type SubmissionRecoveryRecord,
+  type SubmissionRecoveryRetainedPage,
+  type SubmissionRecoveryRetireResult,
   type SubmissionRecoveryStore,
+  type SubmissionRecoveryUnreadableRecord,
 } from "@/stores/workspace-draft-submission-recovery";
 import { resolveComposerSubmissionIdentity } from "@/composer/submission/recovery";
 import { Composer } from "./index";
@@ -159,7 +171,8 @@ import { ComposerEditingSession } from "./editing-session";
 import { useStagedProviderSwitchStore } from "./provider-switch/store";
 import { persistPastedTextAttachment } from "./pasted-text-attachment";
 import { useAgentInputDraft } from "./draft/input-draft";
-import { useDraftStore } from "@/stores/draft-store";
+import { __setDraftPersistFlushForTests, useDraftStore } from "@/stores/draft-store";
+import { DRAFT_STORE_VERSION } from "@/stores/draft-store/state";
 import { selectAgentTurnPresentation, useSessionStore, type Agent } from "@/stores/session-store";
 import { useWorkspaceAttachmentsStore } from "@/attachments/workspace-attachments-store";
 import { i18n } from "@/i18n/i18next";
@@ -355,6 +368,7 @@ function createRecoveryStore(input: {
   /** Simulates another tab completing a durable transition before our CAS discard. */
   onDiscardInspected?: (record: SubmissionRecoveryRecord) => SubmissionRecoveryRecord | void;
   initialRecords?: SubmissionRecoveryRecord[];
+  unreadable?: SubmissionRecoveryUnreadableRecord[];
   listError?: Error;
 }): SubmissionRecoveryStore {
   const records = new Map<string, SubmissionRecoveryRecord>(
@@ -369,10 +383,134 @@ function createRecoveryStore(input: {
       records.set(record.id, record);
       return record;
     },
-    get: async (id) => records.get(id) ?? null,
+    get: async (id) => {
+      if (typeof id !== "string" || id.length === 0) {
+        // Match IndexedDB's DataError for an invalid key, so a press event
+        // passed as a record id fails this test instead of being ignored.
+        throw new Error("DataError: The parameter is not a valid key.");
+      }
+      return records.get(id) ?? null;
+    },
     list: async () => {
       if (input.listError) throw input.listError;
       return Array.from(records.values());
+    },
+    inspectOwner: async (scope): Promise<SubmissionRecoveryInspection> => {
+      if (input.listError) throw input.listError;
+      const owned = Array.from(records.values()).filter(
+        (record) =>
+          record.submission.serverId === scope.serverId &&
+          record.submission.agentId === scope.agentId &&
+          record.submission.workspaceId === scope.workspaceId &&
+          record.submission.cwd === scope.cwd,
+      );
+      return { records: owned, unreadable: input.unreadable ?? [] };
+    },
+    listRetainedPage: async ({
+      afterId,
+      limit = 200,
+    } = {}): Promise<SubmissionRecoveryRetainedPage> => {
+      const ids = Array.from(records.values())
+        .filter((record) => record.state !== "settled")
+        .map((record) => record.id)
+        .sort()
+        .filter((id) => afterId === undefined || id > afterId);
+      const page = ids.slice(0, limit);
+      return {
+        records: page
+          .map((id) => records.get(id))
+          .filter((record): record is SubmissionRecoveryRecord => record !== undefined),
+        nextAfterId: page.length === limit ? (page[page.length - 1] ?? null) : null,
+      };
+    },
+    listUnreadable: async (): Promise<SubmissionRecoveryUnreadableRecord[]> =>
+      input.unreadable ?? [],
+    retireBeforeWrite: async ({
+      id,
+      expectedRevision,
+      expectedClientMessageId,
+      lease,
+      now,
+    }): Promise<SubmissionRecoveryRetireResult> => {
+      const record = records.get(id);
+      if (!record) return { status: "missing" };
+      if (
+        record.revision !== expectedRevision ||
+        record.clientMessageId !== expectedClientMessageId ||
+        record.state !== "dispatching" ||
+        record.lease?.ownerId !== lease.ownerId ||
+        record.lease.fence !== lease.fence
+      ) {
+        return { status: "changed", record };
+      }
+      const retired: SubmissionRecoveryRecord = {
+        ...record,
+        revision: record.revision + 1,
+        state: "retired",
+        lease: null,
+        dispatchLease: record.dispatchLease ?? lease,
+        errorMessage: undefined,
+        retiredAt: now,
+        retirementReason: "pre-write",
+        updatedAt: now,
+      };
+      records.set(id, retired);
+      return { status: "retired", record: retired };
+    },
+    dismiss: async ({
+      id,
+      expectedRevision,
+      expectedClientMessageId,
+      now,
+    }): Promise<SubmissionRecoveryDismissResult> => {
+      const record = records.get(id);
+      if (!record) return { status: "missing" };
+      if (
+        record.revision !== expectedRevision ||
+        record.clientMessageId !== expectedClientMessageId
+      ) {
+        return { status: "changed", record };
+      }
+      const dismissed: SubmissionRecoveryRecord = {
+        ...record,
+        revision: record.revision + 1,
+        dismissedAt: now,
+        updatedAt: now,
+      };
+      records.set(id, dismissed);
+      return { status: "dismissed", record: dismissed };
+    },
+    markSettledFromReceipt: async ({
+      id,
+      clientMessageId,
+      draftOccurrenceKey,
+      acceptanceLevel,
+      now,
+    }): Promise<SubmissionRecoveryReceiptSettlement> => {
+      const record = records.get(id);
+      if (!record) return { status: "missing" };
+      if (
+        record.clientMessageId !== clientMessageId ||
+        (draftOccurrenceKey !== undefined && record.draftOccurrenceKey !== draftOccurrenceKey)
+      ) {
+        return { status: "mismatch", record };
+      }
+      if (record.state === "settled") return { status: "settled", record };
+      if (record.state === "retired" || !record.dispatchLease) {
+        return { status: "not-dispatched", record };
+      }
+      const settled: SubmissionRecoveryRecord = {
+        ...record,
+        revision: record.revision + 1,
+        state: "settled",
+        lease: null,
+        errorMessage: undefined,
+        acceptanceLevel,
+        acceptedAt: now,
+        updatedAt: now,
+      };
+      records.set(id, settled);
+      return { status: "settled", record: settled };
     },
     discardQueued: async ({ id, clientMessageId, submission }) => {
       const record = records.get(id);
@@ -393,6 +531,7 @@ function createRecoveryStore(input: {
       const record = records.get(id);
       if (!record) return { status: "missing" };
       if (record.state === "settled") return { status: "settled", record };
+      if (record.state === "retired") return { status: "retired", record };
       if (record.state === "needs_review") return { status: "needs_review", record };
       if (record.state === "dispatching") return { status: "busy", record };
       const lease: SubmissionRecoveryLease = {
@@ -417,6 +556,7 @@ function createRecoveryStore(input: {
       if (
         !record ||
         record.state === "settled" ||
+        record.state === "retired" ||
         !lease ||
         record.lease?.ownerId !== lease.ownerId ||
         record.lease.fence !== lease.fence
@@ -441,6 +581,7 @@ function createRecoveryStore(input: {
       if (
         !record ||
         record.state === "settled" ||
+        record.state === "retired" ||
         !lease ||
         (record.lease?.fence !== lease.fence && record.dispatchLease?.fence !== lease.fence)
       ) {
@@ -457,7 +598,7 @@ function createRecoveryStore(input: {
       records.set(id, next);
       return next;
     },
-    discardInspected: async ({ id, expectedRevision, expectedClientMessageId }) => {
+    discardInspected: async ({ id, expectedRevision, expectedClientMessageId, now }) => {
       let record = records.get(id);
       if (!record) return { status: "missing" };
       const raced = input.onDiscardInspected?.(record);
@@ -474,7 +615,18 @@ function createRecoveryStore(input: {
       ) {
         return { status: "changed", record };
       }
-      records.delete(id);
+      const retired: SubmissionRecoveryRecord = {
+        ...record,
+        revision: record.revision + 1,
+        state: "retired",
+        lease: null,
+        dispatchLease: record.dispatchLease ?? null,
+        errorMessage: undefined,
+        retiredAt: now,
+        retirementReason: "discard-inspected",
+        updatedAt: now,
+      };
+      records.set(id, retired);
       return { status: "removed" };
     },
   };
@@ -709,6 +861,7 @@ function mountComposer(): MountedComposer {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  const core = createCoreRegistries();
   const render: MountedComposer["render"] = ({
     agentId,
     persistedDraftKey,
@@ -736,44 +889,46 @@ function mountComposer(): MountedComposer {
       root.render(
         <QueryClientProvider client={queryClient}>
           <CommandCenterProvider>
-            <KeyboardActionDispatcherProvider>
-              <KeyboardShiftProvider>
-                <ToastApiProvider api={testToastApi}>
-                  {withStream ? (
-                    <MountedSubmissionStream
-                      agentId={agentId}
-                      active={streamActive}
-                      hold={holdStreamTuple}
-                    />
-                  ) : null}
-                  {persistedDraftKey ? (
-                    <PersistedDraftComposer
-                      agentId={agentId}
-                      draftKey={persistedDraftKey}
-                      onSubmit={onSubmit}
-                      allowEmptySubmit={allowEmptySubmit}
-                      hasExternalContent={hasExternalContent}
-                      attachmentScopeKeys={attachmentScopeKeys}
-                      editingSession={editingSession}
-                      runtimeSubmit={runtimeSubmit}
-                    />
-                  ) : (
-                    <ControlledComposer
-                      agentId={agentId}
-                      source={source}
-                      attachmentSource={attachmentSource}
-                      onSubmit={onSubmit}
-                      clearDraft={clearDraft}
-                      allowEmptySubmit={allowEmptySubmit}
-                      hasExternalContent={hasExternalContent}
-                      attachmentScopeKeys={attachmentScopeKeys}
-                      editingSession={editingSession}
-                      runtimeSubmit={runtimeSubmit}
-                    />
-                  )}
-                </ToastApiProvider>
-              </KeyboardShiftProvider>
-            </KeyboardActionDispatcherProvider>
+            <ActionRegistryProvider actions={core.actions} scopes={core.scopes}>
+              <KeybindingRegistryProvider keybindings={core.keybindings}>
+                <KeyboardShiftProvider>
+                  <ToastApiProvider api={testToastApi}>
+                    {withStream ? (
+                      <MountedSubmissionStream
+                        agentId={agentId}
+                        active={streamActive}
+                        hold={holdStreamTuple}
+                      />
+                    ) : null}
+                    {persistedDraftKey ? (
+                      <PersistedDraftComposer
+                        agentId={agentId}
+                        draftKey={persistedDraftKey}
+                        onSubmit={onSubmit}
+                        allowEmptySubmit={allowEmptySubmit}
+                        hasExternalContent={hasExternalContent}
+                        attachmentScopeKeys={attachmentScopeKeys}
+                        editingSession={editingSession}
+                        runtimeSubmit={runtimeSubmit}
+                      />
+                    ) : (
+                      <ControlledComposer
+                        agentId={agentId}
+                        source={source}
+                        attachmentSource={attachmentSource}
+                        onSubmit={onSubmit}
+                        clearDraft={clearDraft}
+                        allowEmptySubmit={allowEmptySubmit}
+                        hasExternalContent={hasExternalContent}
+                        attachmentScopeKeys={attachmentScopeKeys}
+                        editingSession={editingSession}
+                        runtimeSubmit={runtimeSubmit}
+                      />
+                    )}
+                  </ToastApiProvider>
+                </KeyboardShiftProvider>
+              </KeybindingRegistryProvider>
+            </ActionRegistryProvider>
           </CommandCenterProvider>
         </QueryClientProvider>,
       );
@@ -790,6 +945,23 @@ async function settleReact(): Promise<void> {
     await Promise.resolve();
     await Promise.resolve();
   });
+}
+
+/**
+ * The real draft persistence compares the origin-shared raw bytes during a
+ * durability barrier. Browser tests write the store directly, so make that raw
+ * snapshot match the current in-memory drafts before exercising a real flush.
+ */
+async function syncDraftPersistenceSnapshot(): Promise<void> {
+  const state = useDraftStore.getState();
+  localStorage.setItem(
+    "paseo-drafts",
+    JSON.stringify({
+      version: DRAFT_STORE_VERSION,
+      state: { drafts: state.drafts, createModalDraft: state.createModalDraft },
+    }),
+  );
+  await useDraftStore.persist.rehydrate();
 }
 
 async function waitForStreamPaint(): Promise<void> {
@@ -882,11 +1054,20 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   flushDraftPersistStorageOrThrowMock.mockReset();
   flushDraftPersistStorageOrThrowMock.mockResolvedValue(undefined);
+  __setDraftPersistFlushForTests(flushDraftPersistStorageOrThrowMock);
   dictationTestState.isRecording = false;
   dictationTestState.transcript = "";
   dictationTestState.onTranscript = null;
   hostRuntimeTestState.client = null;
   hostRuntimeTestState.isConnected = false;
+  useDraftStore.setState({
+    drafts: {},
+    createModalDraft: null,
+    metadataByDraftKey: {},
+    textReplacementRequestByDraftKey: {},
+    attachmentFocusRequestByDraftKey: {},
+  });
+  localStorage.removeItem("paseo-drafts");
   useSessionStore.getState().clearSession("server");
   useWorkspaceAttachmentsStore.setState({ attachmentsByScope: {} });
 });
@@ -1143,6 +1324,62 @@ describe("Composer submission lifecycle", () => {
     } finally {
       useSessionStore.getState().clearSession("server");
     }
+  });
+
+  it("restores an editable draft and retires the attempt after a typed pre-write failure", async () => {
+    makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const records: SubmissionRecoveryRecord[] = [];
+    const recoveryStore = createRecoveryStore({
+      putGate: Promise.resolve(),
+      onPut: (record) => records.push(record),
+    });
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
+    const sendAgentMessage = vi.fn(async (): Promise<void> => {
+      throw new DaemonConnectionError("offline before write", "DAEMON_CONNECTION_LOST", {
+        outcome: "not-written",
+      });
+    });
+    hostRuntimeTestState.client = { sendAgentMessage };
+    hostRuntimeTestState.isConnected = true;
+    const draftKey = "test:pre-write-retirement";
+    useDraftStore.getState().saveDraftInput({
+      draftKey,
+      draft: { text: "retry this pre-write message", attachments: [] },
+    });
+    const onSubmit = vi.fn(async () => undefined);
+    const composer = mountComposer();
+    composer.render({
+      agentId: "agent-a",
+      source: createTextSource(""),
+      persistedDraftKey: draftKey,
+      onSubmit,
+    });
+    await waitForReact(
+      () => composer.container.querySelector("textarea")?.value === "retry this pre-write message",
+    );
+    const textarea = composer.container.querySelector("textarea");
+    if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("composer textarea not found");
+    act(() => textarea.focus());
+    await queueWithKeyboard(textarea);
+    await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
+
+    await waitForReact(
+      () =>
+        useDraftStore.getState().getDraftInput(draftKey)?.text === "retry this pre-write message",
+    );
+    expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
+    await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({
+      state: "retired",
+      retirementReason: "pre-write",
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(sendAgentMessage).toHaveBeenCalledTimes(1);
+
+    sendAgentMessage.mockResolvedValueOnce(undefined);
+    await queueWithKeyboard(textarea);
+    await waitForReact(() => sendAgentMessage.mock.calls.length === 2);
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 
   it("blocks a second window's same occurrence before it can reach the host queue", async () => {
@@ -2866,6 +3103,43 @@ describe("Composer submission lifecycle", () => {
     expect(reservedRecords[1]?.clientMessageId).not.toBe(reservedRecords[0]?.clientMessageId);
   });
 
+  it("keeps an unbound draft usable when another recovery record is malformed or future", async () => {
+    const onSubmit = vi.fn(async () => undefined);
+    const records: SubmissionRecoveryRecord[] = [];
+    const recoveryStore = createRecoveryStore({
+      putGate: Promise.resolve(),
+      onPut: (record) => records.push(record),
+      initialRecords: [],
+      unreadable: [
+        { id: "future-submission", schemaVersion: 99, reason: "future" },
+        { id: "malformed-submission", schemaVersion: 3, reason: "malformed" },
+      ],
+    });
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
+    const draftKey = "test:unreadable-other-owner";
+    const composer = mountComposer();
+    composer.render({
+      agentId: "agent-a",
+      source: createTextSource(""),
+      persistedDraftKey: draftKey,
+      onSubmit,
+    });
+    await settleReact();
+    replaceInputText(composer.container, "send beside a quarantined record");
+    await waitForReact(
+      () =>
+        useDraftStore.getState().getDraftInput(draftKey)?.text ===
+        "send beside a quarantined record",
+    );
+    act(() => submitButton(composer.container).click());
+    await waitForReact(() => onSubmit.mock.calls.length === 1);
+    await waitForReact(() => useDraftStore.getState().drafts[draftKey]?.lifecycle === "sent");
+    await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({ state: "settled" });
+    expect(
+      composer.container.querySelectorAll('[data-testid="composer-submission-needs-review"]'),
+    ).toHaveLength(0);
+  });
+
   it("keeps a bound draft blocked when recovery inspection fails", async () => {
     const checkpointId = "unreadable-bound-checkpoint";
     const draftKey = "test:unreadable-bound-checkpoint";
@@ -2997,6 +3271,91 @@ describe("Composer submission lifecycle", () => {
 
     expect(onPut).not.toHaveBeenCalled();
     expect(onClaim).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("starts fresh from an unverified checkpoint without reading a press event as a record", async () => {
+    const checkpointId = "unverified-start-fresh-checkpoint";
+    const onPut = vi.fn();
+    const onClaim = vi.fn();
+    const recoveryStore = createRecoveryStore({
+      putGate: Promise.resolve(),
+      onPut,
+      onClaim,
+      listError: new Error("corrupt recovery index"),
+    });
+    const requestedIds: unknown[] = [];
+    const read = recoveryStore.get.bind(recoveryStore);
+    recoveryStore.get = async (id) => {
+      requestedIds.push(id);
+      return read(id);
+    };
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
+    const draftKey = "test:unverified-start-fresh-press";
+    useDraftStore.getState().saveDraftInput({
+      draftKey,
+      draft: { text: "unverified old draft", attachments: [] },
+    });
+    const snapshot = useDraftStore.getState().getDraftSubmissionSnapshot(draftKey);
+    if (!snapshot) throw new Error("Expected active draft snapshot");
+    const bound = useDraftStore.getState().bindDraftSubmissionCheckpoint({
+      draftKey,
+      expectedVersion: snapshot.version,
+      submissionCheckpointId: checkpointId,
+    });
+    if (!bound) throw new Error("Expected checkpoint binding");
+
+    const onSubmit = vi.fn(async () => undefined);
+    const editingSession = new ComposerEditingSession();
+    const composer = mountComposer();
+    composer.render({
+      agentId: "agent-a",
+      source: createTextSource(""),
+      persistedDraftKey: draftKey,
+      editingSession,
+      onSubmit,
+    });
+    await waitForReact(
+      () =>
+        composer.container
+          .querySelector('[data-testid="composer-root"]')
+          ?.getAttribute("data-submission-recovery-state") === "error",
+    );
+    act(() => editingSession.setFullscreen(true));
+    await waitForReact(
+      () =>
+        composer.container.querySelector(
+          '[data-testid="composer-fullscreen-submission-recovery-tray"]',
+        ) !== null,
+    );
+    const unresolved = composer.container.querySelector(
+      '[data-testid="composer-submission-checkpoint-unresolved"]',
+    );
+    if (!(unresolved instanceof HTMLElement)) {
+      throw new Error("Fullscreen unresolved checkpoint notice not found");
+    }
+    const startFresh = [...unresolved.querySelectorAll("button")].find(
+      (button) => button.textContent === "Start a fresh draft",
+    );
+    if (!(startFresh instanceof HTMLElement)) {
+      throw new Error("Unresolved Start fresh button not found");
+    }
+
+    act(() => startFresh.click());
+    await waitForReact(() => composer.container.querySelector("textarea")?.value === "");
+
+    expect(useDraftStore.getState().getDraftInput(draftKey)).toEqual({
+      text: "",
+      attachments: [],
+    });
+    expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
+    expect(requestedIds).toContain(checkpointId);
+    expect(requestedIds.every((id) => typeof id === "string")).toBe(true);
+    expect(
+      composer.container.querySelectorAll(
+        '[data-testid="composer-submission-checkpoint-unresolved"]',
+      ),
+    ).toHaveLength(0);
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
@@ -3364,6 +3723,7 @@ describe("Composer submission lifecycle", () => {
     expect(onClaim).not.toHaveBeenCalled();
     expect(onSubmit).not.toHaveBeenCalled();
 
+    await syncDraftPersistenceSnapshot();
     act(() => submitButton(composer.container).click());
     await settleReact();
     expect(onClaim).not.toHaveBeenCalled();
@@ -3372,6 +3732,7 @@ describe("Composer submission lifecycle", () => {
     const discard = document.querySelector('[aria-label="Discard submission checkpoint"]');
     if (!(discard instanceof HTMLElement)) throw new Error("Discard checkpoint button not found");
     act(() => discard.click());
+    await settleReact();
     await waitForReact(
       () => useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId === undefined,
     );
@@ -3380,19 +3741,22 @@ describe("Composer submission lifecycle", () => {
         composer.container.querySelectorAll('[data-testid="composer-submission-needs-review"]')
           .length === 0,
     );
-    await expect(recoveryStore.get(checkpointId)).resolves.toBeNull();
+    await expect(recoveryStore.get(checkpointId)).resolves.toMatchObject({
+      state: "retired",
+      retirementReason: "discard-inspected",
+    });
     useStagedProviderSwitchStore.getState().clear("server", "agent-a");
     useDraftStore.getState().clearDraftInput({ draftKey });
   });
 
-  it("keeps a restored draft bound when a stale inspector loses to a late accepted outcome", async () => {
+  it("keeps a bound draft when a stale discard loses to a late accepted outcome", async () => {
     const checkpointId = "stale-discard-late-ack";
-    const dispatchLease: SubmissionRecoveryLease = {
+    const acceptedLease: SubmissionRecoveryLease = {
       ownerId: "other-tab",
       fence: "late-ack-fence",
-      expiresAt: Date.now() - 1,
+      expiresAt: Date.now() + 60_000,
     };
-    const uncertain: SubmissionRecoveryRecord = {
+    const queued: SubmissionRecoveryRecord = {
       ...createSubmissionRecoveryRecord({
         id: checkpointId,
         clientMessageId: checkpointId,
@@ -3415,20 +3779,17 @@ describe("Composer submission lifecycle", () => {
         },
       }),
       revision: 3,
-      state: "needs_review",
-      lease: null,
-      dispatchLease,
-      errorMessage: "The previous send may have reached the provider.",
     };
     const recoveryStore = createRecoveryStore({
       putGate: Promise.resolve(),
       onPut: () => {},
-      initialRecords: [uncertain],
+      initialRecords: [queued],
       onDiscardInspected: (record) => ({
         ...record,
         revision: record.revision + 1,
         state: "settled",
         lease: null,
+        dispatchLease: acceptedLease,
         acceptedAt: 200,
         updatedAt: 200,
         errorMessage: undefined,
@@ -3436,7 +3797,16 @@ describe("Composer submission lifecycle", () => {
     });
     __setSubmissionRecoveryStoreForTests(recoveryStore);
     const draftKey = "test:stale-discard-late-ack";
-    useDraftStore.getState().saveDraftInput({ draftKey, draft: { text: "", attachments: [] } });
+    useDraftStore.getState().saveDraftInput({
+      draftKey,
+      draft: { text: "retain the accepted provenance", attachments: [] },
+    });
+    const bound = useDraftStore.getState().bindDraftSubmissionCheckpoint({
+      draftKey,
+      expectedVersion: useDraftStore.getState().getDraftRevision(draftKey),
+      submissionCheckpointId: checkpointId,
+    });
+    if (!bound) throw new Error("Expected a bound queued checkpoint");
     const composer = mountComposer();
     composer.render({
       agentId: "agent-a",
@@ -3456,21 +3826,15 @@ describe("Composer submission lifecycle", () => {
     if (!(pill instanceof HTMLElement)) throw new Error("Recovery pill not found");
     act(() => pill.click());
     await settleReact();
-    const restore = document.querySelector('[aria-label="Restore original draft snapshot"]');
-    if (!(restore instanceof HTMLElement)) throw new Error("Restore checkpoint button not found");
-    act(() => restore.click());
-    await waitForReact(
-      () => useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId === checkpointId,
-    );
-
     const discard = document.querySelector('[aria-label="Discard submission checkpoint"]');
     if (!(discard instanceof HTMLElement)) throw new Error("Discard checkpoint button not found");
     act(() => discard.click());
+    await settleReact();
     await waitForReact(
       () =>
-        document
-          .querySelector('[data-testid="composer-submission-recovery-error"]')
-          ?.textContent?.includes("dispatch provenance") ?? false,
+        composer.container
+          .querySelector('[data-testid="composer-root"]')
+          ?.textContent?.includes("previous submission changed") ?? false,
     );
 
     // The atomic recovery comparison wins before the draft CAS. A stale tab
@@ -3480,9 +3844,165 @@ describe("Composer submission lifecycle", () => {
     });
     await expect(recoveryStore.get(checkpointId)).resolves.toMatchObject({
       state: "settled",
-      dispatchLease,
       acceptedAt: 200,
     });
+  });
+
+  it("starts a fresh chat draft, survives remount, and lets a late acceptance leave it untouched", async () => {
+    const checkpointId = "timeout-start-fresh";
+    const dispatchLease: SubmissionRecoveryLease = {
+      ownerId: "lost-window",
+      fence: "timeout-fence",
+      expiresAt: Date.now() - 1,
+    };
+    const uncertain: SubmissionRecoveryRecord = {
+      ...createSubmissionRecoveryRecord({
+        id: checkpointId,
+        clientMessageId: checkpointId,
+        draftOccurrenceKey: "occurrence-timeout",
+        now: 100,
+        submission: {
+          kind: "agent_message",
+          serverId: "server",
+          agentId: "agent-a",
+          workspaceId: "workspace",
+          draftId: null,
+          cwd: "/repo",
+          text: "uncertain send",
+          attachments: [],
+        },
+        originalDraft: {
+          ownerKey: "server:agent-a",
+          text: "uncertain send",
+          attachments: [],
+          selection: { start: 14, end: 14 },
+        },
+      }),
+      revision: 3,
+      state: "needs_review",
+      lease: null,
+      dispatchLease,
+      errorMessage: "Connection timed out",
+    };
+    const recoveryStore = createRecoveryStore({
+      putGate: Promise.resolve(),
+      onPut: () => {},
+      initialRecords: [uncertain],
+    });
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
+    makeAgentRunning("agent-a");
+    const draftKey = "test:timeout-start-fresh";
+    useDraftStore
+      .getState()
+      .saveDraftInput({ draftKey, draft: { text: "uncertain send", attachments: [] } });
+    const bound = useDraftStore.getState().bindDraftSubmissionCheckpoint({
+      draftKey,
+      expectedVersion: useDraftStore.getState().getDraftRevision(draftKey),
+      submissionCheckpointId: checkpointId,
+    });
+    if (!bound?.draftOccurrenceKey) throw new Error("Expected a bound uncertain draft");
+    const previousOccurrence = bound.draftOccurrenceKey;
+    const onSubmit = vi.fn(async () => undefined);
+    const composer = mountComposer();
+    composer.render({
+      agentId: "agent-a",
+      source: createTextSource(""),
+      persistedDraftKey: draftKey,
+      onSubmit,
+    });
+    await waitForReact(
+      () => composer.container.querySelector("textarea")?.value === "uncertain send",
+    );
+    const pill = composer.container.querySelector(
+      '[data-testid="composer-submission-needs-review"]',
+    );
+    if (!(pill instanceof HTMLElement)) throw new Error("Recovery pill not found");
+    act(() => pill.click());
+    await settleReact();
+    await syncDraftPersistenceSnapshot();
+    await settleReact();
+    const startFresh = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === "Start a fresh draft",
+    );
+    if (!(startFresh instanceof HTMLElement)) throw new Error("Start fresh button not found");
+    act(() => startFresh.click());
+    await waitForReact(() => composer.container.querySelector("textarea")?.value === "");
+    await waitForReact(
+      () =>
+        Boolean(useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey) &&
+        useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey !== previousOccurrence &&
+        useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId === undefined,
+    );
+    expect(useDraftStore.getState().getDraftInput(draftKey)).toEqual({
+      text: "",
+      attachments: [],
+    });
+    await expect(recoveryStore.get(checkpointId)).resolves.toMatchObject({
+      state: "needs_review",
+      dispatchLease,
+      errorMessage: "Connection timed out",
+    });
+    expect(
+      composer.container.querySelectorAll('[data-testid="composer-submission-needs-review"]'),
+    ).toHaveLength(0);
+    expect(
+      composer.container.querySelectorAll('[data-testid="composer-submission-history"]'),
+    ).toHaveLength(1);
+    expect(onSubmit).not.toHaveBeenCalled();
+    const freshOccurrence = useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey;
+
+    disposeComposer(composer);
+    const reloaded = mountComposer();
+    reloaded.render({
+      agentId: "agent-a",
+      source: createTextSource(""),
+      persistedDraftKey: draftKey,
+      onSubmit,
+    });
+    await waitForReact(() => reloaded.container.querySelector("textarea")?.value === "");
+    expect(useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey).toBe(freshOccurrence);
+    // The large reminder is gone; the exact attempt stays in quiet history.
+    expect(
+      reloaded.container.querySelectorAll('[data-testid="composer-submission-needs-review"]'),
+    ).toHaveLength(0);
+    const history = reloaded.container.querySelector('[data-testid="composer-submission-history"]');
+    if (!(history instanceof HTMLElement)) throw new Error("Previous submissions action not found");
+    act(() => history.click());
+    await settleReact();
+    const historySheet = document.querySelector(
+      '[data-testid="composer-submission-history-sheet"]',
+    );
+    expect(historySheet).not.toBeNull();
+    const previous = [...document.querySelectorAll("button")].find((button) =>
+      button.getAttribute("aria-label")?.startsWith("Inspect previous submission"),
+    );
+    if (!(previous instanceof HTMLElement)) throw new Error("Previous submission row not found");
+    act(() => previous.click());
+    await settleReact();
+    expect(
+      document.querySelector('[data-testid="composer-submission-recovery-preview"]')?.textContent,
+    ).toBe("uncertain send");
+    const close = document.querySelector('[aria-label="Close"]');
+    if (close instanceof HTMLElement) act(() => close.click());
+    await settleReact();
+
+    await recoveryStore.markSettledFromReceipt({
+      id: uncertain.id,
+      clientMessageId: uncertain.clientMessageId,
+      draftOccurrenceKey: uncertain.draftOccurrenceKey,
+      acceptanceLevel: "delivery-completed",
+      now: 300,
+    });
+    await settleReact();
+    expect(useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey).toBe(freshOccurrence);
+    expect(reloaded.container.querySelector("textarea")?.value).toBe("");
+    expect(onSubmit).not.toHaveBeenCalled();
+    await expect(recoveryStore.get(checkpointId)).resolves.toMatchObject({
+      state: "settled",
+      acceptedAt: 300,
+      acceptanceLevel: "delivery-completed",
+    });
+    expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
   });
 
   it("keeps a recovery checkpoint inspectable in fullscreen without exposing ordinary attachments", async () => {
@@ -3704,7 +4224,7 @@ describe("Composer submission lifecycle", () => {
     }
   });
 
-  it("does not restore or bind a checkpoint from a different composer scope", async () => {
+  it("does not expose a checkpoint from a different composer scope", async () => {
     const checkpointId = "restore-wrong-workspace";
     const record = createSubmissionRecoveryRecord({
       id: checkpointId,
@@ -3745,23 +4265,12 @@ describe("Composer submission lifecycle", () => {
       persistedDraftKey: draftKey,
       onSubmit,
     });
-    await waitForReact(
-      () =>
-        composer.container.querySelectorAll('[data-testid="composer-submission-needs-review"]')
-          .length === 1,
-    );
-
-    const pill = composer.container.querySelector(
-      '[data-testid="composer-submission-needs-review"]',
-    );
-    if (!(pill instanceof HTMLElement)) throw new Error("Recovery pill not found");
-    act(() => pill.click());
-    await settleReact();
-    const restore = document.querySelector('[aria-label="Restore original draft snapshot"]');
-    if (!(restore instanceof HTMLElement)) throw new Error("Restore checkpoint button not found");
-    act(() => restore.click());
     await settleReact();
 
+    // Owner-scoped inspection does not surface another workspace's history.
+    expect(
+      composer.container.querySelectorAll('[data-testid="composer-submission-needs-review"]'),
+    ).toHaveLength(0);
     expect(useDraftStore.getState().getDraftInput(draftKey)).toEqual({ text: "", attachments: [] });
     expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
     expect(onClaim).not.toHaveBeenCalled();
@@ -4037,7 +4546,7 @@ describe("Composer submission lifecycle", () => {
     });
     expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
     await expect(recoveryStore.list()).resolves.toEqual([
-      expect.objectContaining({ state: "needs_review" }),
+      expect.objectContaining({ state: "retired", retirementReason: "pre-write" }),
     ]);
   });
 

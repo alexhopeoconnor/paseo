@@ -1,7 +1,7 @@
 import type { Logger } from "pino";
 import type { AgentManager } from "../../agent-manager.js";
 import type { AgentStorage, StoredAgentRecord } from "../../agent-storage.js";
-import { buildStoredAgentPayload } from "../../agent-projections.js";
+import { buildStoredAgentPayload, toAgentPayload } from "../../agent-projections.js";
 import { serializeSnapshotWithMetadata } from "../../mcp-shared.js";
 import { createHostObservationResolver, type ToolHosts } from "../../host-operations/index.js";
 import { openFinishObservation } from "./observation-stream.js";
@@ -18,6 +18,8 @@ export function createFinishObservation(input: {
   hosts(): ToolHosts;
   serverId: string;
   logger: Logger;
+  /** Whether a plugin may answer child permissions, so parents are told only after a grace period. */
+  holdPermissionNotices?: () => boolean;
 }): FinishObservation {
   const { agentManager, agentStorage } = input;
 
@@ -84,8 +86,23 @@ export function createFinishObservation(input: {
       },
       async observe(agentId, handler, signal, onError) {
         await input.waitForResume(agentId, signal);
+        const stored = await agentStorage.get(agentId);
         let updates = Promise.resolve();
         const publishCurrent = (event?: AgentStreamEvent) => {
+          const current = agentManager.getAgent(agentId);
+          if (current && !agentManager.mayHaveArchiveOperation(agentId, stored ?? null)) {
+            if (!event && current.lifecycle === "idle") return;
+            const snapshot = toAgentPayload(current, { title: stored?.title });
+            updates = updates
+              .then(async () => {
+                if (signal.aborted) return undefined;
+                const lastMessage = await agentManager.getLastAssistantMessage(agentId);
+                if (!signal.aborted) handler(snapshot, event, lastMessage);
+                return undefined;
+              })
+              .catch(onError);
+            return;
+          }
           updates = updates
             .then(async () => {
               if (signal.aborted) return undefined;
@@ -159,15 +176,27 @@ export function createFinishObservation(input: {
   });
   return {
     open: (record, signal, reportTracker) =>
-      openFinishObservation(resolver, record, signal, reportTracker),
+      openFinishObservation(
+        resolver,
+        record,
+        signal,
+        reportTracker,
+        (turnId) => agentManager.wasTurnNotificationOnly(record.childAgentId, turnId),
+        input.holdPermissionNotices,
+      ),
     pendingWork(record) {
       // Only this daemon can tell what will wake its own agents.
       if (record.serverId && record.serverId !== input.serverId) return [];
       const work: PendingWork[] = [];
-      if (agentManager.getAgent(record.childAgentId)?.lifecycle === "running") work.push("turn");
+      if (agentManager.hasPendingTurnWork(record.childAgentId)) work.push("turn");
       if (agentManager.hasPendingWakeup(record.childAgentId)) work.push("background work");
-      if (input.messages().hasPending(record.childAgentId)) work.push("queued messages");
+      if (input.messages().hasPending(record.childAgentId, { includeNotifications: false }))
+        work.push("queued messages");
       return work;
+    },
+    isTurnRunning(record) {
+      if (record.serverId && record.serverId !== input.serverId) return false;
+      return agentManager.hasInFlightRun(record.childAgentId);
     },
   };
 }

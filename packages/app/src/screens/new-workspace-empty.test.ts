@@ -22,13 +22,20 @@ function createRecordingNavigate() {
 describe("runCreateEmptyWorkspace", () => {
   it("creates a workspace without prompt or attachments and navigates to it", async () => {
     const workspace = { id: "workspace-123" };
-    const ensureWorkspace = vi.fn().mockResolvedValue(workspace);
+    const ensureWorkspace = vi.fn().mockResolvedValue({
+      workspace,
+      creationAttemptId: "attempt-1",
+    });
     const { navigate, recorded } = createRecordingNavigate();
 
-    await runCreateEmptyWorkspace({
+    const result = await runCreateEmptyWorkspace({
       payload: payload(),
       ensureWorkspace,
       serverId: "server-abc",
+      draftId: "draft-1",
+      worktreeSlug: "clever-fox",
+      draftOccurrenceKey: "occurrence-1",
+      clientMessageId: "message-1",
       navigate,
     });
 
@@ -38,8 +45,14 @@ describe("runCreateEmptyWorkspace", () => {
       prompt: "",
       attachments: [],
       withInitialAgent: false,
+      kind: "empty-workspace",
+      draftId: "draft-1",
+      worktreeSlug: "clever-fox",
+      draftOccurrenceKey: "occurrence-1",
+      clientMessageId: "message-1",
     });
     expect(recorded).toEqual([{ serverId: "server-abc", workspaceId: "workspace-123" }]);
+    expect(result).toEqual({ creationAttemptId: "attempt-1" });
   });
 });
 

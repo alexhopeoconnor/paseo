@@ -10,12 +10,29 @@ export const LEGACY_SUBMISSION_RECOVERY_SCHEMA_VERSION = 1;
 export const SUBMISSION_RECOVERY_V2_SCHEMA_VERSION = 2;
 export const SUBMISSION_RECOVERY_SCHEMA_VERSION = 3;
 const DATABASE_NAME = "paseo-composer-submission-recovery";
-const DATABASE_VERSION = 2;
+const DATABASE_VERSION = 4;
 const STORE_NAME = "submissions";
+const RETAINED_STORE_NAME = "retained";
+const QUARANTINE_STORE_NAME = "quarantine";
+const SERVER_AGENT_INDEX = "by_server_agent";
+const SERVER_AGENT_STATE_INDEX = "by_server_agent_state";
+const DRAFT_OCCURRENCE_INDEX = "by_draft_occurrence";
+const STATE_INDEX = "by_state";
+const QUARANTINE_OWNER_INDEX = "by_owner_scope";
 const NATIVE_STORAGE_KEY = "@paseo:composer-submission-recovery:v1";
+const RETAINED_PAGE_SIZE = 200;
 
-export type SubmissionRecoveryState = "queued" | "dispatching" | "needs_review" | "settled";
+export type SubmissionRecoveryState =
+  | "queued"
+  | "dispatching"
+  | "needs_review"
+  | "settled"
+  | "retired";
 export type SubmissionRecoveryKind = "agent_message" | "workspace_create";
+export type SubmissionRecoveryRetirementReason =
+  | "discard-queued"
+  | "discard-inspected"
+  | "pre-write";
 export type SubmissionRecoveryInspectionState =
   | "queued"
   | "needs_review"
@@ -77,10 +94,67 @@ export interface SubmissionRecoveryRecord {
    */
   dispatchLease?: SubmissionRecoveryLease | null;
   errorMessage?: string;
+  /** The exact authoritative acceptance level observed by a receipt. */
+  acceptanceLevel?: "queue-admitted" | "delivery-completed";
+  /** A presentation-only dismissal; delivery evidence remains retained. */
+  dismissedAt?: number;
+  /** A retired record is a compact tombstone, never a retryable checkpoint. */
+  retiredAt?: number;
+  retirementReason?: SubmissionRecoveryRetirementReason;
   createdAt: number;
   updatedAt: number;
   acceptedAt?: number;
 }
+
+export interface SubmissionRecoveryOwnerScope {
+  serverId: string;
+  agentId: string;
+  workspaceId: string | null;
+  cwd: string;
+}
+
+export interface SubmissionRecoveryUnreadableRecord {
+  id: string;
+  schemaVersion: number | null;
+  reason: "malformed" | "future";
+}
+
+export interface SubmissionRecoveryInspection {
+  records: SubmissionRecoveryRecord[];
+  unreadable: SubmissionRecoveryUnreadableRecord[];
+}
+
+export interface SubmissionRecoveryInspectionOptions {
+  /** Exact records the composer still owns (for example a settled bound checkpoint). */
+  includeIds?: readonly string[];
+  /** Exact occurrence whose related attempts should stay inspectable. */
+  includeDraftOccurrenceKey?: string;
+}
+
+interface QuarantinedRecoveryRecord extends SubmissionRecoveryUnreadableRecord {
+  ownerScope?: string;
+}
+
+export interface SubmissionRecoveryRetainedPage {
+  records: SubmissionRecoveryRecord[];
+  nextAfterId: string | null;
+}
+
+export type SubmissionRecoveryReceiptSettlement =
+  | { status: "settled"; record: SubmissionRecoveryRecord }
+  | { status: "missing" }
+  | { status: "mismatch"; record: SubmissionRecoveryRecord }
+  | { status: "not-dispatched"; record: SubmissionRecoveryRecord };
+
+export type SubmissionRecoveryRetireResult =
+  | { status: "retired"; record: SubmissionRecoveryRecord }
+  | { status: "missing" }
+  | { status: "changed"; record: SubmissionRecoveryRecord };
+
+export type SubmissionRecoveryDismissResult =
+  | { status: "dismissed"; record: SubmissionRecoveryRecord }
+  | { status: "missing" }
+  | { status: "changed"; record: SubmissionRecoveryRecord };
 
 const BoundingRectSchema = z.strictObject({
   x: z.number(),
@@ -176,7 +250,7 @@ const SubmissionRecoveryRecordFields = {
   // Records written before the discard fence existed are still readable. The
   // first later durable transition writes their explicit initial revision.
   revision: z.number().int().positive().optional().default(1),
-  state: z.enum(["queued", "dispatching", "needs_review", "settled"]),
+  state: z.enum(["queued", "dispatching", "needs_review", "settled", "retired"]),
   submission: z.strictObject({
     kind: z.enum(["agent_message", "workspace_create"]),
     serverId: z.string(),
@@ -199,6 +273,10 @@ const SubmissionRecoveryRecordFields = {
   lease: LeaseSchema.nullable(),
   dispatchLease: LeaseSchema.nullable().optional(),
   errorMessage: z.string().optional(),
+  acceptanceLevel: z.enum(["queue-admitted", "delivery-completed"]).optional(),
+  dismissedAt: z.number().finite().optional(),
+  retiredAt: z.number().finite().optional(),
+  retirementReason: z.enum(["discard-queued", "discard-inspected", "pre-write"]).optional(),
   createdAt: z.number().finite(),
   updatedAt: z.number().finite(),
   acceptedAt: z.number().finite().optional(),
@@ -233,6 +311,21 @@ export interface SubmissionRecoveryStore {
   get(id: string): Promise<SubmissionRecoveryRecord | null>;
   list(): Promise<SubmissionRecoveryRecord[]>;
   /**
+   * Reads only the records that belong to one composer owner. Malformed or
+   * future records stay in storage and are reported separately so one bad
+   * record cannot hide the rest of the owner's history.
+   */
+  inspectOwner(
+    scope: SubmissionRecoveryOwnerScope,
+    options?: SubmissionRecoveryInspectionOptions,
+  ): Promise<SubmissionRecoveryInspection>;
+  /** Paged reads of non-settled records, used by attachment reference collection. */
+  listRetainedPage(input?: {
+    afterId?: string;
+    limit?: number;
+  }): Promise<SubmissionRecoveryRetainedPage>;
+  listUnreadable(): Promise<SubmissionRecoveryUnreadableRecord[]>;
+  /**
    * Remove only an immutable record that is still known-unsent. This is used
    * when the in-memory queue is explicitly edited or discarded; it must never
    * erase a dispatching, uncertain, or accepted delivery provenance record.
@@ -243,7 +336,7 @@ export interface SubmissionRecoveryStore {
     submission: { text: string; attachments: ComposerAttachment[] };
   }): Promise<SubmissionRecoveryDiscardQueuedResult>;
   /**
-   * Atomically delete only the exact inspected, user-discardable checkpoint.
+   * Atomically retire only the exact inspected, user-discardable checkpoint.
    * This is deliberately separate from discardQueued(): an inspection can
    * show uncertain dispatch provenance, but must never erase an active or
    * newly-settled record observed by another tab.
@@ -254,6 +347,25 @@ export interface SubmissionRecoveryStore {
     expectedClientMessageId: string;
     now: number;
   }): Promise<SubmissionRecoveryDiscardInspectedResult>;
+  /**
+   * Retire a claimed attempt only when its owner proved that no wire frame was
+   * written. The exact revision, client identity and lease are checked, and the
+   * dispatch fence is retained on the tombstone.
+   */
+  retireBeforeWrite(input: {
+    id: string;
+    expectedRevision: number;
+    expectedClientMessageId: string;
+    lease: SubmissionRecoveryLease;
+    now: number;
+  }): Promise<SubmissionRecoveryRetireResult>;
+  /** Hides the reminder without changing delivery state or draft ownership. */
+  dismiss(input: {
+    id: string;
+    expectedRevision: number;
+    expectedClientMessageId: string;
+    now: number;
+  }): Promise<SubmissionRecoveryDismissResult>;
   claimForDispatch(input: {
     id: string;
     ownerId: string;
@@ -271,6 +383,19 @@ export interface SubmissionRecoveryStore {
     lease: SubmissionRecoveryLease | null;
     now: number;
   }): Promise<SubmissionRecoveryRecord | null>;
+  /**
+   * Settle the exact attempt named by an authoritative late receipt. A local
+   * dispatch fence proves only that this attempt was claimed for sending; it is
+   * not wire evidence. The supplied daemon receipt is the authority here, and
+   * its exact acceptance level is retained. It never changes draft content.
+   */
+  markSettledFromReceipt(input: {
+    id: string;
+    clientMessageId: string;
+    draftOccurrenceKey?: string;
+    acceptanceLevel: "queue-admitted" | "delivery-completed";
+    now: number;
+  }): Promise<SubmissionRecoveryReceiptSettlement>;
 }
 
 export type SubmissionRecoveryClaim =
@@ -278,7 +403,8 @@ export type SubmissionRecoveryClaim =
   | { status: "acquired"; record: SubmissionRecoveryRecord; lease: SubmissionRecoveryLease }
   | { status: "busy"; record: SubmissionRecoveryRecord }
   | { status: "needs_review"; record: SubmissionRecoveryRecord }
-  | { status: "settled"; record: SubmissionRecoveryRecord };
+  | { status: "settled"; record: SubmissionRecoveryRecord }
+  | { status: "retired"; record: SubmissionRecoveryRecord };
 
 export type SubmissionRecoveryDiscardQueuedResult =
   | { status: "removed" }
@@ -303,6 +429,33 @@ function parseStoredRecord(value: unknown, id: string): SubmissionRecoveryRecord
   throw new Error(
     `Submission recovery record ${id} is unreadable or from an unsupported schema. Keep the draft and resolve this record before retrying.`,
   );
+}
+
+type ClassifiedStoredRecord =
+  | { record: SubmissionRecoveryRecord }
+  | { unreadable: SubmissionRecoveryUnreadableRecord };
+
+function classifyStoredRecord(value: unknown, idHint?: string): ClassifiedStoredRecord {
+  const record = parseRecord(value);
+  if (record) return { record };
+  const id =
+    typeof (value as { id?: unknown } | null)?.id === "string"
+      ? (value as { id: string }).id
+      : (idHint ?? "unknown");
+  const schemaVersion =
+    typeof (value as { schemaVersion?: unknown } | null)?.schemaVersion === "number"
+      ? (value as { schemaVersion: number }).schemaVersion
+      : null;
+  return {
+    unreadable: {
+      id,
+      schemaVersion,
+      reason:
+        schemaVersion !== null && schemaVersion > SUBMISSION_RECOVERY_SCHEMA_VERSION
+          ? "future"
+          : "malformed",
+    },
+  };
 }
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
@@ -334,6 +487,15 @@ export function createSubmissionRecoveryOwnerKey(input: {
   cwd: string;
 }): string {
   return stableJson(input as unknown as JsonValue);
+}
+
+export function createSubmissionRecoveryOwnerScope(input: SubmissionRecoveryOwnerScope): string {
+  return stableJson({
+    serverId: input.serverId,
+    agentId: input.agentId,
+    workspaceId: input.workspaceId,
+    cwd: input.cwd,
+  });
 }
 
 export function createSubmissionRecoveryReservation(input: {
@@ -375,12 +537,17 @@ export function hasEquivalentSubmissionSnapshot(
   );
 }
 
-function discardQueuedRecord(input: {
+type DiscardQueuedDecision =
+  | { status: "retired"; record: SubmissionRecoveryRecord }
+  | Exclude<SubmissionRecoveryDiscardQueuedResult, { status: "removed" }>;
+
+function decideDiscardQueued(input: {
   record: SubmissionRecoveryRecord | null;
   clientMessageId: string;
   submission: { text: string; attachments: ComposerAttachment[] };
-}): SubmissionRecoveryDiscardQueuedResult {
-  const { record, clientMessageId, submission } = input;
+  now: number;
+}): DiscardQueuedDecision {
+  const { record, clientMessageId, submission, now } = input;
   if (!record) return { status: "missing" };
   if (record.state !== "queued" || record.lease || record.dispatchLease) {
     return { status: "not_queued", record };
@@ -391,7 +558,7 @@ function discardQueuedRecord(input: {
   ) {
     return { status: "mismatch", record };
   }
-  return { status: "removed" };
+  return { status: "retired", record: retireRecord(record, "discard-queued", now) };
 }
 
 function isUserDiscardableInspection(record: SubmissionRecoveryRecord, _now: number): boolean {
@@ -401,12 +568,16 @@ function isUserDiscardableInspection(record: SubmissionRecoveryRecord, _now: num
   return record.state === "queued" && record.lease === null && !record.dispatchLease;
 }
 
-function discardInspectedRecord(input: {
+type DiscardInspectedDecision =
+  | { status: "retired"; record: SubmissionRecoveryRecord }
+  | Exclude<SubmissionRecoveryDiscardInspectedResult, { status: "removed" }>;
+
+function decideDiscardInspected(input: {
   record: SubmissionRecoveryRecord | null;
   expectedRevision: number;
   expectedClientMessageId: string;
   now: number;
-}): SubmissionRecoveryDiscardInspectedResult {
+}): DiscardInspectedDecision {
   const { record, expectedRevision, expectedClientMessageId, now } = input;
   if (!record) return { status: "missing" };
   if (
@@ -416,7 +587,25 @@ function discardInspectedRecord(input: {
   ) {
     return { status: "changed", record };
   }
-  return { status: "removed" };
+  return { status: "retired", record: retireRecord(record, "discard-inspected", now) };
+}
+
+function retireRecord(
+  record: SubmissionRecoveryRecord,
+  reason: SubmissionRecoveryRetirementReason,
+  now: number,
+): SubmissionRecoveryRecord {
+  return {
+    ...record,
+    revision: record.revision + 1,
+    state: "retired",
+    lease: null,
+    dispatchLease: record.dispatchLease ?? record.lease,
+    errorMessage: undefined,
+    retiredAt: now,
+    retirementReason: reason,
+    updatedAt: now,
+  };
 }
 
 /**
@@ -432,6 +621,7 @@ export function getSubmissionRecoveryInspectionState(
   if (record.state === "queued") return "queued";
   if (record.state === "needs_review") return "needs_review";
   if (record.state === "settled") return "accepted";
+  if (record.state === "retired") return null;
   if (!record.lease || record.lease.expiresAt <= now) return "dispatching_unknown";
   return null;
 }
@@ -501,15 +691,28 @@ function transactionComplete(transaction: IDBTransaction): Promise<void> {
   });
 }
 
+interface RecoveryTransactionStores {
+  submissions: IDBObjectStore;
+  retained: IDBObjectStore;
+  quarantine: IDBObjectStore;
+}
+
 async function runTransaction<T>(
   database: IDBDatabase,
   mode: IDBTransactionMode,
-  operation: (store: IDBObjectStore) => Promise<T>,
+  operation: (stores: RecoveryTransactionStores) => Promise<T>,
 ): Promise<T> {
-  const transaction = database.transaction(STORE_NAME, mode);
+  const transaction = database.transaction(
+    [STORE_NAME, RETAINED_STORE_NAME, QUARANTINE_STORE_NAME],
+    mode,
+  );
   const complete = transactionComplete(transaction);
   try {
-    const result = await operation(transaction.objectStore(STORE_NAME));
+    const result = await operation({
+      submissions: transaction.objectStore(STORE_NAME),
+      retained: transaction.objectStore(RETAINED_STORE_NAME),
+      quarantine: transaction.objectStore(QUARANTINE_STORE_NAME),
+    });
     await complete;
     return result;
   } catch (error) {
@@ -523,24 +726,113 @@ async function runTransaction<T>(
   }
 }
 
-function openDatabase(databaseName: string): Promise<IDBDatabase> {
+function createRecoveryStores(transaction: IDBTransaction): void {
+  const submissions = transaction.objectStore(STORE_NAME);
+  if (!submissions.indexNames.contains(SERVER_AGENT_INDEX)) {
+    submissions.createIndex(SERVER_AGENT_INDEX, ["submission.serverId", "submission.agentId"], {
+      unique: false,
+    });
+  }
+  if (!submissions.indexNames.contains(SERVER_AGENT_STATE_INDEX)) {
+    submissions.createIndex(
+      SERVER_AGENT_STATE_INDEX,
+      ["submission.serverId", "submission.agentId", "state"],
+      { unique: false },
+    );
+  }
+  if (!submissions.indexNames.contains(DRAFT_OCCURRENCE_INDEX)) {
+    submissions.createIndex(DRAFT_OCCURRENCE_INDEX, "draftOccurrenceKey", { unique: false });
+  }
+  if (!submissions.indexNames.contains(STATE_INDEX)) {
+    submissions.createIndex(STATE_INDEX, "state", { unique: false });
+  }
+  const quarantine = transaction.objectStore(QUARANTINE_STORE_NAME);
+  if (!quarantine.indexNames.contains(QUARANTINE_OWNER_INDEX)) {
+    quarantine.createIndex(QUARANTINE_OWNER_INDEX, "ownerScope", { unique: false });
+  }
+}
+
+function migrateRecoveryIndexes(transaction: IDBTransaction): void {
+  const retained = transaction.objectStore(RETAINED_STORE_NAME);
+  const quarantine = transaction.objectStore(QUARANTINE_STORE_NAME);
+  const cursorRequest = transaction.objectStore(STORE_NAME).openCursor();
+  cursorRequest.addEventListener("success", () => {
+    const cursor = cursorRequest.result;
+    if (!cursor) return;
+    const value = cursor.value;
+    const id =
+      typeof (value as { id?: unknown } | null)?.id === "string"
+        ? (value as { id: string }).id
+        : "unknown";
+    const classified = classifyStoredRecord(value, id);
+    if ("record" in classified) {
+      quarantine.delete(id);
+      if (classified.record.state !== "settled") {
+        retained.put({ id, createdAt: classified.record.createdAt });
+      } else {
+        retained.delete(id);
+      }
+    } else {
+      retained.delete(id);
+      const scope = extractOwnerScope(value);
+      quarantine.put({
+        ...classified.unreadable,
+        ...(scope ? { ownerScope: createSubmissionRecoveryOwnerScope(scope) } : {}),
+      } satisfies QuarantinedRecoveryRecord);
+    }
+    cursor.continue();
+  });
+}
+
+function upgradeRecoveryDatabase(transaction: IDBTransaction, oldVersion: number): void {
+  if (!transaction.db.objectStoreNames.contains(STORE_NAME)) {
+    transaction.db.createObjectStore(STORE_NAME, { keyPath: "id" });
+  }
+  if (!transaction.db.objectStoreNames.contains(RETAINED_STORE_NAME)) {
+    transaction.db.createObjectStore(RETAINED_STORE_NAME, { keyPath: "id" });
+  }
+  if (!transaction.db.objectStoreNames.contains(QUARANTINE_STORE_NAME)) {
+    transaction.db.createObjectStore(QUARANTINE_STORE_NAME, { keyPath: "id" });
+  }
+  createRecoveryStores(transaction);
+  if (oldVersion < 4) {
+    migrateRecoveryIndexes(transaction);
+  }
+}
+
+function openDatabase(databaseName: string, onVersionChange: () => void): Promise<IDBDatabase> {
   if (!globalThis.indexedDB) {
     return Promise.reject(new Error("IndexedDB is unavailable in this runtime."));
   }
   return new Promise((resolve, reject) => {
     const request = globalThis.indexedDB.open(databaseName, DATABASE_VERSION);
-    request.addEventListener("upgradeneeded", () => {
-      if (!request.result.objectStoreNames.contains(STORE_NAME)) {
-        request.result.createObjectStore(STORE_NAME, { keyPath: "id" });
-      }
+    let blocked = false;
+    request.addEventListener("upgradeneeded", (event) => {
+      const transaction = request.transaction;
+      if (!transaction) return;
+      upgradeRecoveryDatabase(transaction, event.oldVersion);
     });
-    request.addEventListener("success", () => resolve(request.result));
+    request.addEventListener("success", () => {
+      if (blocked) {
+        // The blocked error already settled the promise. Never leak a late
+        // success into a handle no caller can close.
+        request.result.close();
+        return;
+      }
+      const database = request.result;
+      database.addEventListener("versionchange", () => {
+        database.close();
+        onVersionChange();
+      });
+      resolve(database);
+    });
     request.addEventListener("error", () =>
       reject(request.error ?? new Error("Failed to open submission recovery IndexedDB.")),
     );
-    request.addEventListener("blocked", () =>
-      reject(new Error("Submission recovery IndexedDB open was blocked.")),
-    );
+    request.addEventListener("blocked", () => {
+      blocked = true;
+      reject(new Error("Submission recovery IndexedDB open was blocked."));
+    });
   });
 }
 
@@ -579,6 +871,95 @@ function hasDispatchLease(
   );
 }
 
+function recordMatchesOwnerScope(
+  record: SubmissionRecoveryRecord,
+  scope: SubmissionRecoveryOwnerScope,
+): boolean {
+  return (
+    record.submission.serverId === scope.serverId &&
+    record.submission.agentId === scope.agentId &&
+    record.submission.workspaceId === scope.workspaceId &&
+    record.submission.cwd === scope.cwd
+  );
+}
+
+function extractOwnerScope(value: unknown): SubmissionRecoveryOwnerScope | null {
+  const submission = (value as { submission?: unknown } | null)?.submission;
+  if (typeof submission !== "object" || submission === null) return null;
+  const candidate = submission as {
+    serverId?: unknown;
+    agentId?: unknown;
+    workspaceId?: unknown;
+    cwd?: unknown;
+  };
+  if (
+    typeof candidate.serverId !== "string" ||
+    typeof candidate.agentId !== "string" ||
+    typeof candidate.cwd !== "string"
+  ) {
+    return null;
+  }
+  return {
+    serverId: candidate.serverId,
+    agentId: candidate.agentId,
+    workspaceId: typeof candidate.workspaceId === "string" ? candidate.workspaceId : null,
+    cwd: candidate.cwd,
+  };
+}
+
+function classifyOwnerValues(
+  values: readonly unknown[],
+  scope: SubmissionRecoveryOwnerScope,
+): SubmissionRecoveryInspection {
+  const records: SubmissionRecoveryRecord[] = [];
+  const unreadable: SubmissionRecoveryUnreadableRecord[] = [];
+  for (const value of values) {
+    const classified = classifyStoredRecord(value);
+    if ("record" in classified) {
+      if (recordMatchesOwnerScope(classified.record, scope)) {
+        records.push(classified.record);
+      }
+      continue;
+    }
+    const valueScope = extractOwnerScope(value);
+    if (
+      valueScope &&
+      createSubmissionRecoveryOwnerScope(valueScope) === createSubmissionRecoveryOwnerScope(scope)
+    ) {
+      unreadable.push(classified.unreadable);
+    }
+  }
+  records.sort((left, right) => left.createdAt - right.createdAt);
+  return { records, unreadable };
+}
+
+function classifyAllValues(values: readonly unknown[]): SubmissionRecoveryInspection {
+  const records: SubmissionRecoveryRecord[] = [];
+  const unreadable: SubmissionRecoveryUnreadableRecord[] = [];
+  for (const value of values) {
+    const classified = classifyStoredRecord(value);
+    if ("record" in classified) {
+      records.push(classified.record);
+    } else {
+      unreadable.push(classified.unreadable);
+    }
+  }
+  records.sort((left, right) => left.createdAt - right.createdAt);
+  return { records, unreadable };
+}
+
+function pageIds(ids: readonly string[], afterId: string | undefined, limit: number): string[] {
+  const sorted = [...new Set(ids)].sort();
+  const start = afterId === undefined ? 0 : sorted.findIndex((id) => id > afterId);
+  if (start < 0) return [];
+  return sorted.slice(start, start + limit);
+}
+
+function retainedPageLimit(limit: number | undefined): number {
+  if (limit === undefined) return RETAINED_PAGE_SIZE;
+  return Math.max(1, Math.min(500, Math.trunc(limit)));
+}
+
 function collectAttachmentIds(attachments: readonly ComposerAttachment[], ids: Set<string>): void {
   for (const attachment of attachments) {
     if (attachment.kind === "image" || attachment.kind === "pasted_text") {
@@ -596,6 +977,8 @@ export function collectRecoveryAttachmentIds(
 ): Set<string> {
   const ids = new Set<string>();
   for (const record of records) {
+    // Settled records are accepted provenance, not a retained local draft.
+    // Retired tombstones stay pinned until their references are collected.
     if (record.state === "settled") continue;
     collectAttachmentIds(record.submission.attachments, ids);
     collectAttachmentIds(record.originalDraft.attachments, ids);
@@ -633,15 +1016,175 @@ export function createSubmissionRecoveryRecord(input: {
   };
 }
 
+function settleFromReceipt(
+  record: SubmissionRecoveryRecord | null,
+  input: {
+    clientMessageId: string;
+    draftOccurrenceKey?: string;
+    acceptanceLevel: "queue-admitted" | "delivery-completed";
+    now: number;
+  },
+): SubmissionRecoveryReceiptSettlement {
+  if (!record) return { status: "missing" };
+  if (
+    record.clientMessageId !== input.clientMessageId ||
+    (input.draftOccurrenceKey !== undefined &&
+      record.draftOccurrenceKey !== input.draftOccurrenceKey)
+  ) {
+    return { status: "mismatch", record };
+  }
+  if (record.state === "settled") return { status: "settled", record };
+  if (record.state === "retired" || !record.dispatchLease) {
+    return { status: "not-dispatched", record };
+  }
+  return {
+    status: "settled",
+    record: {
+      ...record,
+      revision: record.revision + 1,
+      state: "settled",
+      lease: null,
+      errorMessage: undefined,
+      // Only the daemon receipt proves this level. A local dispatch claim never
+      // upgrades queued admission into provider completion.
+      acceptanceLevel: input.acceptanceLevel,
+      acceptedAt: input.now,
+      updatedAt: input.now,
+    },
+  };
+}
+
+function retireBeforeWriteDecision(
+  record: SubmissionRecoveryRecord | null,
+  input: {
+    expectedRevision: number;
+    expectedClientMessageId: string;
+    lease: SubmissionRecoveryLease;
+    now: number;
+  },
+): SubmissionRecoveryRetireResult {
+  if (!record) return { status: "missing" };
+  if (
+    record.revision !== input.expectedRevision ||
+    record.clientMessageId !== input.expectedClientMessageId ||
+    record.state !== "dispatching" ||
+    !hasLease(record, input.lease)
+  ) {
+    return { status: "changed", record };
+  }
+  return {
+    status: "retired",
+    record: retireRecord(record, "pre-write", input.now),
+  };
+}
+
+function dismissDecision(
+  record: SubmissionRecoveryRecord | null,
+  input: {
+    expectedRevision: number;
+    expectedClientMessageId: string;
+    now: number;
+  },
+): SubmissionRecoveryDismissResult {
+  if (!record) return { status: "missing" };
+  if (
+    record.revision !== input.expectedRevision ||
+    record.clientMessageId !== input.expectedClientMessageId
+  ) {
+    return { status: "changed", record };
+  }
+  return {
+    status: "dismissed",
+    record: {
+      ...record,
+      revision: record.revision + 1,
+      dismissedAt: input.now,
+      updatedAt: input.now,
+    },
+  };
+}
+
+async function putRecoveryRecord(
+  stores: RecoveryTransactionStores,
+  record: SubmissionRecoveryRecord,
+): Promise<void> {
+  await requestResult(stores.submissions.put(record));
+  if (record.state === "settled") {
+    await requestResult(stores.retained.delete(record.id));
+  } else {
+    await requestResult(stores.retained.put({ id: record.id, createdAt: record.createdAt }));
+  }
+  await requestResult(stores.quarantine.delete(record.id));
+}
+
+async function scanUnreadableRecords(
+  stores: RecoveryTransactionStores,
+): Promise<QuarantinedRecoveryRecord[]> {
+  const values = await requestResult<unknown[]>(stores.submissions.getAll());
+  const unreadable: QuarantinedRecoveryRecord[] = [];
+  for (const value of values) {
+    const id =
+      typeof (value as { id?: unknown } | null)?.id === "string"
+        ? (value as { id: string }).id
+        : "unknown";
+    const classified = classifyStoredRecord(value, id);
+    if ("record" in classified) {
+      await requestResult(stores.quarantine.delete(id));
+      continue;
+    }
+    const scope = extractOwnerScope(value);
+    const entry: QuarantinedRecoveryRecord = {
+      ...classified.unreadable,
+      ...(scope ? { ownerScope: createSubmissionRecoveryOwnerScope(scope) } : {}),
+    };
+    unreadable.push(entry);
+    await requestResult(stores.quarantine.put(entry));
+  }
+  return unreadable;
+}
+
+async function readRetainedPageIds(
+  stores: RecoveryTransactionStores,
+  afterId: string | undefined,
+  limit: number,
+): Promise<string[]> {
+  return await new Promise<string[]>((resolve, reject) => {
+    const ids: string[] = [];
+    const range =
+      afterId === undefined ? undefined : globalThis.IDBKeyRange.lowerBound(afterId, true);
+    const request = stores.retained.openCursor(range);
+    request.addEventListener("error", () =>
+      reject(request.error ?? new Error("Submission recovery retained cursor failed.")),
+    );
+    request.addEventListener("success", () => {
+      const cursor = request.result;
+      if (!cursor || ids.length >= limit) {
+        resolve(ids);
+        return;
+      }
+      ids.push(String(cursor.primaryKey));
+      if (ids.length >= limit) {
+        resolve(ids);
+        return;
+      }
+      cursor.continue();
+    });
+  });
+}
+
 /** A new local store wrapper can share an IndexedDB database with another tab. */
 export function createIndexedDbSubmissionRecoveryStore(input?: {
   databaseName?: string;
 }): SubmissionRecoveryStore {
   const databaseName = input?.databaseName ?? DATABASE_NAME;
   let opening: Promise<IDBDatabase> | null = null;
+  let unreadableChecked = false;
 
   const database = async () => {
-    opening ??= openDatabase(databaseName);
+    opening ??= openDatabase(databaseName, () => {
+      opening = null;
+      unreadableChecked = false;
+    });
     try {
       return await opening;
     } catch (error) {
@@ -650,42 +1193,127 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
     }
   };
 
+  const ensureUnreadableInventory = async (): Promise<void> => {
+    if (unreadableChecked) return;
+    const db = await database();
+    await runTransaction(db, "readwrite", async (stores) => {
+      await scanUnreadableRecords(stores);
+    });
+    unreadableChecked = true;
+  };
+
   return {
     async putIfAbsent(record) {
       const db = await database();
-      return await runTransaction(db, "readwrite", async (store) => {
-        const existing = parseStoredRecord(await requestResult(store.get(record.id)), record.id);
+      return await runTransaction(db, "readwrite", async (stores) => {
+        const existing = parseStoredRecord(
+          await requestResult(stores.submissions.get(record.id)),
+          record.id,
+        );
         if (existing) {
           assertEquivalentSubmissionPayload(existing, record);
           return existing;
         }
-        await requestResult(store.put(record));
+        await putRecoveryRecord(stores, record);
         return record;
       });
     },
 
     async get(id) {
       const db = await database();
-      return await runTransaction(db, "readonly", async (store) =>
-        parseStoredRecord(await requestResult(store.get(id)), id),
+      return await runTransaction(db, "readonly", async (stores) =>
+        parseStoredRecord(await requestResult(stores.submissions.get(id)), id),
       );
     },
 
     async list() {
       const db = await database();
-      return await runTransaction(db, "readonly", async (store) => {
-        const records = await requestResult<unknown[]>(store.getAll());
-        return records
-          .map((value) =>
-            parseStoredRecord(
-              value,
-              typeof (value as { id?: unknown } | null)?.id === "string"
-                ? (value as { id: string }).id
-                : "unknown",
-            ),
-          )
+      return await runTransaction(db, "readonly", async (stores) => {
+        const records = await requestResult<unknown[]>(stores.submissions.getAll());
+        return classifyAllValues(records).records;
+      });
+    },
+
+    async inspectOwner(scope, options) {
+      await ensureUnreadableInventory();
+      const db = await database();
+      return await runTransaction(db, "readonly", async (stores) => {
+        const records = new Map<string, SubmissionRecoveryRecord>();
+        const stateIndex = stores.submissions.index(SERVER_AGENT_STATE_INDEX);
+        for (const state of ["queued", "dispatching", "needs_review"] as const) {
+          const values = await requestResult<unknown[]>(
+            stateIndex.getAll(globalThis.IDBKeyRange.only([scope.serverId, scope.agentId, state])),
+          );
+          for (const value of values) {
+            const record = parseRecord(value);
+            if (record && recordMatchesOwnerScope(record, scope)) {
+              records.set(record.id, record);
+            }
+          }
+        }
+        if (options?.includeDraftOccurrenceKey) {
+          const occurrenceIndex = stores.submissions.index(DRAFT_OCCURRENCE_INDEX);
+          const values = await requestResult<unknown[]>(
+            occurrenceIndex.getAll(globalThis.IDBKeyRange.only(options.includeDraftOccurrenceKey)),
+          );
+          for (const value of values) {
+            const record = parseRecord(value);
+            if (record && recordMatchesOwnerScope(record, scope)) {
+              records.set(record.id, record);
+            }
+          }
+        }
+        for (const id of options?.includeIds ?? []) {
+          const value = await requestResult(stores.submissions.get(id));
+          const record = parseRecord(value);
+          if (record && recordMatchesOwnerScope(record, scope)) {
+            records.set(record.id, record);
+          }
+        }
+        const ownerScope = createSubmissionRecoveryOwnerScope(scope);
+        const unreadableRows = await requestResult<QuarantinedRecoveryRecord[]>(
+          stores.quarantine
+            .index(QUARANTINE_OWNER_INDEX)
+            .getAll(globalThis.IDBKeyRange.only(ownerScope)),
+        );
+        return {
+          records: Array.from(records.values()).sort(
+            (left, right) => left.createdAt - right.createdAt,
+          ),
+          unreadable: unreadableRows.map(({ id, schemaVersion, reason }) => ({
+            id,
+            schemaVersion,
+            reason,
+          })),
+        };
+      });
+    },
+
+    async listRetainedPage(pageInput) {
+      const limit = retainedPageLimit(pageInput?.limit);
+      const db = await database();
+      return await runTransaction(db, "readonly", async (stores) => {
+        const ids = await readRetainedPageIds(stores, pageInput?.afterId, limit);
+        const values = await Promise.all(
+          ids.map((id) => requestResult(stores.submissions.get(id))),
+        );
+        const records = values
+          .map((value) => parseRecord(value))
           .filter((record): record is SubmissionRecoveryRecord => record !== null)
           .sort((left, right) => left.createdAt - right.createdAt);
+        return {
+          records,
+          nextAfterId: ids.length === limit ? (ids[ids.length - 1] ?? null) : null,
+        };
+      });
+    },
+
+    async listUnreadable() {
+      await ensureUnreadableInventory();
+      const db = await database();
+      return await runTransaction(db, "readonly", async (stores) => {
+        const rows = await requestResult<QuarantinedRecoveryRecord[]>(stores.quarantine.getAll());
+        return rows.map(({ id, schemaVersion, reason }) => ({ id, schemaVersion, reason }));
       });
     },
 
@@ -694,13 +1322,19 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
       return await runTransaction(
         db,
         "readwrite",
-        async (store): Promise<SubmissionRecoveryDiscardQueuedResult> => {
-          const record = parseStoredRecord(await requestResult(store.get(id)), id);
-          const result = discardQueuedRecord({ record, clientMessageId, submission });
-          if (result.status === "removed") {
-            await requestResult(store.delete(id));
+        async (stores): Promise<SubmissionRecoveryDiscardQueuedResult> => {
+          const record = parseStoredRecord(await requestResult(stores.submissions.get(id)), id);
+          const decision = decideDiscardQueued({
+            record,
+            clientMessageId,
+            submission,
+            now: Date.now(),
+          });
+          if (decision.status === "retired") {
+            await putRecoveryRecord(stores, decision.record);
+            return { status: "removed" };
           }
-          return result;
+          return decision;
         },
       );
     },
@@ -710,20 +1344,51 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
       return await runTransaction(
         db,
         "readwrite",
-        async (store): Promise<SubmissionRecoveryDiscardInspectedResult> => {
-          const record = parseStoredRecord(await requestResult(store.get(id)), id);
-          const result = discardInspectedRecord({
+        async (stores): Promise<SubmissionRecoveryDiscardInspectedResult> => {
+          const record = parseStoredRecord(await requestResult(stores.submissions.get(id)), id);
+          const decision = decideDiscardInspected({
             record,
             expectedRevision,
             expectedClientMessageId,
             now,
           });
-          if (result.status === "removed") {
-            await requestResult(store.delete(id));
+          if (decision.status === "retired") {
+            await putRecoveryRecord(stores, decision.record);
+            return { status: "removed" };
           }
-          return result;
+          return decision;
         },
       );
+    },
+
+    async retireBeforeWrite(retireInput) {
+      const db = await database();
+      return await runTransaction(db, "readwrite", async (stores) => {
+        const record = parseStoredRecord(
+          await requestResult(stores.submissions.get(retireInput.id)),
+          retireInput.id,
+        );
+        const decision = retireBeforeWriteDecision(record, retireInput);
+        if (decision.status === "retired") {
+          await putRecoveryRecord(stores, decision.record);
+        }
+        return decision;
+      });
+    },
+
+    async dismiss(dismissInput) {
+      const db = await database();
+      return await runTransaction(db, "readwrite", async (stores) => {
+        const record = parseStoredRecord(
+          await requestResult(stores.submissions.get(dismissInput.id)),
+          dismissInput.id,
+        );
+        const decision = dismissDecision(record, dismissInput);
+        if (decision.status === "dismissed") {
+          await putRecoveryRecord(stores, decision.record);
+        }
+        return decision;
+      });
     },
 
     async claimForDispatch({ id, ownerId, now, leaseMs }) {
@@ -731,15 +1396,16 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
       return await runTransaction(
         db,
         "readwrite",
-        async (store): Promise<SubmissionRecoveryClaim> => {
-          const record = parseStoredRecord(await requestResult(store.get(id)), id);
+        async (stores): Promise<SubmissionRecoveryClaim> => {
+          const record = parseStoredRecord(await requestResult(stores.submissions.get(id)), id);
           if (!record) return { status: "missing" };
           if (record.state === "settled") return { status: "settled", record };
+          if (record.state === "retired") return { status: "retired", record };
           if (record.state === "needs_review") return { status: "needs_review", record };
           if (record.state === "dispatching") {
             if (record.lease && record.lease.expiresAt <= now) {
               const stale = staleDispatchRecord(record, now);
-              await requestResult(store.put(stale));
+              await putRecoveryRecord(stores, stale);
               return { status: "needs_review", record: stale };
             }
             return { status: "busy", record };
@@ -758,7 +1424,7 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
             errorMessage: undefined,
             updatedAt: now,
           };
-          await requestResult(store.put(claimed));
+          await putRecoveryRecord(stores, claimed);
           return { status: "acquired", record: claimed, lease };
         },
       );
@@ -766,9 +1432,16 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
 
     async markNeedsReview({ id, lease, errorMessage, now }) {
       const db = await database();
-      return await runTransaction(db, "readwrite", async (store) => {
-        const record = parseStoredRecord(await requestResult(store.get(id)), id);
-        if (!record || record.state === "settled" || !hasLease(record, lease)) return record;
+      return await runTransaction(db, "readwrite", async (stores) => {
+        const record = parseStoredRecord(await requestResult(stores.submissions.get(id)), id);
+        if (
+          !record ||
+          record.state === "settled" ||
+          record.state === "retired" ||
+          !hasLease(record, lease)
+        ) {
+          return record;
+        }
         const next: SubmissionRecoveryRecord = {
           ...record,
           revision: record.revision + 1,
@@ -778,19 +1451,19 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
           errorMessage,
           updatedAt: now,
         };
-        await requestResult(store.put(next));
+        await putRecoveryRecord(stores, next);
         return next;
       });
     },
 
     async markSettled({ id, lease, now }) {
       const db = await database();
-      return await runTransaction(db, "readwrite", async (store) => {
-        const record = parseStoredRecord(await requestResult(store.get(id)), id);
+      return await runTransaction(db, "readwrite", async (stores) => {
+        const record = parseStoredRecord(await requestResult(stores.submissions.get(id)), id);
         if (!record) return null;
         // Once accepted, no later cleanup or stale-lease path may make the
         // record retryable again.
-        if (record.state === "settled") return record;
+        if (record.state === "settled" || record.state === "retired") return record;
         // A settlement without the immutable dispatch fence is never
         // authoritative. In particular, an arbitrary reload must not turn a
         // queued or uncertain record into an accepted one.
@@ -806,8 +1479,23 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
           acceptedAt: now,
           updatedAt: now,
         };
-        await requestResult(store.put(next));
+        await putRecoveryRecord(stores, next);
         return next;
+      });
+    },
+
+    async markSettledFromReceipt(receiptInput) {
+      const db = await database();
+      return await runTransaction(db, "readwrite", async (stores) => {
+        const record = parseStoredRecord(
+          await requestResult(stores.submissions.get(receiptInput.id)),
+          receiptInput.id,
+        );
+        const decision = settleFromReceipt(record, receiptInput);
+        if (decision.status === "settled" && decision.record !== record) {
+          await putRecoveryRecord(stores, decision.record);
+        }
+        return decision;
       });
     },
   };
@@ -817,137 +1505,507 @@ interface AsyncKeyValueStorage {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
   removeItem(key: string): Promise<void>;
+  getAllKeys?(): Promise<readonly string[]>;
 }
 
-const NativeRecoveryDocumentSchema = z.union([
-  z.strictObject({
-    schemaVersion: z.literal(LEGACY_SUBMISSION_RECOVERY_SCHEMA_VERSION),
-    records: z.array(SubmissionRecoveryRecordSchema),
-  }),
-  z.strictObject({
-    schemaVersion: z.literal(SUBMISSION_RECOVERY_V2_SCHEMA_VERSION),
-    records: z.array(SubmissionRecoveryRecordSchema),
-  }),
-  z.strictObject({
-    schemaVersion: z.literal(SUBMISSION_RECOVERY_SCHEMA_VERSION),
-    records: z.array(SubmissionRecoveryRecordSchema),
-  }),
-]);
+interface NativeRecoveryKeys {
+  legacy: string;
+  recordPrefix: string;
+  all: string;
+  unresolved: string;
+  unreadable: string;
+  ownerPrefix: string;
+  ownerMetaPrefix: string;
+  occurrencePrefix: string;
+  quarantinePrefix: string;
+  indexReady: string;
+}
+
+function nativeRecoveryKeys(storageKey: string): NativeRecoveryKeys {
+  return {
+    legacy: storageKey,
+    recordPrefix: `${storageKey}:record:`,
+    all: `${storageKey}:index:all`,
+    unresolved: `${storageKey}:index:unresolved`,
+    unreadable: `${storageKey}:index:unreadable`,
+    ownerPrefix: `${storageKey}:index:owner:`,
+    ownerMetaPrefix: `${storageKey}:index:owner-meta:`,
+    occurrencePrefix: `${storageKey}:index:occurrence:`,
+    quarantinePrefix: `${storageKey}:quarantine:`,
+    indexReady: `${storageKey}:index:ready`,
+  };
+}
+
+function recordStorageKey(keys: NativeRecoveryKeys, id: string): string {
+  return `${keys.recordPrefix}${encodeURIComponent(id)}`;
+}
+
+function ownerIndexKey(keys: NativeRecoveryKeys, scope: string): string {
+  return `${keys.ownerPrefix}${encodeURIComponent(scope)}`;
+}
+
+function ownerMetaKey(keys: NativeRecoveryKeys, scope: string): string {
+  return `${keys.ownerMetaPrefix}${encodeURIComponent(scope)}`;
+}
+
+function occurrenceIndexKey(keys: NativeRecoveryKeys, occurrenceKey: string): string {
+  return `${keys.occurrencePrefix}${encodeURIComponent(occurrenceKey)}`;
+}
+
+type NativeOwnerRecordMeta = Record<string, SubmissionRecoveryState | "unreadable">;
+
+async function readOwnerRecordMeta(
+  storage: AsyncKeyValueStorage,
+  key: string,
+): Promise<NativeOwnerRecordMeta> {
+  const raw = await storage.getItem(key);
+  if (raw === null) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+  const meta: NativeOwnerRecordMeta = {};
+  for (const [id, state] of Object.entries(parsed)) {
+    if (
+      state === "queued" ||
+      state === "dispatching" ||
+      state === "needs_review" ||
+      state === "settled" ||
+      state === "retired" ||
+      state === "unreadable"
+    ) {
+      meta[id] = state;
+    }
+  }
+  return meta;
+}
+
+async function updateOwnerRecordMeta(input: {
+  storage: AsyncKeyValueStorage;
+  key: string;
+  id: string;
+  state: SubmissionRecoveryState | "unreadable";
+}): Promise<void> {
+  const meta = await readOwnerRecordMeta(input.storage, input.key);
+  if (meta[input.id] === input.state) return;
+  meta[input.id] = input.state;
+  await input.storage.setItem(input.key, JSON.stringify(meta));
+}
+
+async function readStringArray(storage: AsyncKeyValueStorage, key: string): Promise<string[]> {
+  const raw = await storage.getItem(key);
+  if (raw === null) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter((entry): entry is string => typeof entry === "string");
+}
+
+async function writeStringArray(
+  storage: AsyncKeyValueStorage,
+  key: string,
+  values: readonly string[],
+): Promise<void> {
+  if (values.length === 0) {
+    await storage.removeItem(key);
+    return;
+  }
+  await storage.setItem(key, JSON.stringify(values));
+}
+
+async function updateStringArrayIndex(input: {
+  storage: AsyncKeyValueStorage;
+  key: string;
+  id: string;
+  present: boolean;
+}): Promise<void> {
+  const ids = await readStringArray(input.storage, input.key);
+  const isPresent = ids.includes(input.id);
+  if (isPresent === input.present) return;
+  const next = input.present ? [...ids, input.id].sort() : ids.filter((id) => id !== input.id);
+  await writeStringArray(input.storage, input.key, next);
+}
+
+async function indexNativeRecord(input: {
+  storage: AsyncKeyValueStorage;
+  keys: NativeRecoveryKeys;
+  id: string;
+  raw: string;
+}): Promise<void> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input.raw);
+  } catch {
+    parsed = null;
+  }
+  const classified = classifyStoredRecord(parsed, input.id);
+  const scope = extractOwnerScope(parsed);
+  const ownerScope = scope ? createSubmissionRecoveryOwnerScope(scope) : null;
+  await updateStringArrayIndex({
+    storage: input.storage,
+    key: input.keys.all,
+    id: input.id,
+    present: true,
+  });
+  if (ownerScope) {
+    await updateStringArrayIndex({
+      storage: input.storage,
+      key: ownerIndexKey(input.keys, ownerScope),
+      id: input.id,
+      present: true,
+    });
+  }
+  if ("record" in classified) {
+    await updateStringArrayIndex({
+      storage: input.storage,
+      key: input.keys.unresolved,
+      id: input.id,
+      present: classified.record.state !== "settled",
+    });
+    await updateStringArrayIndex({
+      storage: input.storage,
+      key: input.keys.unreadable,
+      id: input.id,
+      present: false,
+    });
+    if (ownerScope) {
+      await updateOwnerRecordMeta({
+        storage: input.storage,
+        key: ownerMetaKey(input.keys, ownerScope),
+        id: input.id,
+        state: classified.record.state,
+      });
+    }
+    if (classified.record.draftOccurrenceKey) {
+      await updateStringArrayIndex({
+        storage: input.storage,
+        key: occurrenceIndexKey(input.keys, classified.record.draftOccurrenceKey),
+        id: input.id,
+        present: true,
+      });
+    }
+    return;
+  }
+  await updateStringArrayIndex({
+    storage: input.storage,
+    key: input.keys.unresolved,
+    id: input.id,
+    present: false,
+  });
+  await updateStringArrayIndex({
+    storage: input.storage,
+    key: input.keys.unreadable,
+    id: input.id,
+    present: true,
+  });
+  if (ownerScope) {
+    await updateOwnerRecordMeta({
+      storage: input.storage,
+      key: ownerMetaKey(input.keys, ownerScope),
+      id: input.id,
+      state: "unreadable",
+    });
+  }
+}
+
+async function writeNativeRecord(input: {
+  storage: AsyncKeyValueStorage;
+  keys: NativeRecoveryKeys;
+  id: string;
+  record: SubmissionRecoveryRecord;
+}): Promise<void> {
+  const raw = JSON.stringify(input.record);
+  await input.storage.setItem(recordStorageKey(input.keys, input.id), raw);
+  await indexNativeRecord({ ...input, raw });
+}
+
+async function migrateNativeLegacyDocument(input: {
+  storage: AsyncKeyValueStorage;
+  keys: NativeRecoveryKeys;
+}): Promise<void> {
+  const raw = await input.storage.getItem(input.keys.legacy);
+  if (raw === null) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    await input.storage.setItem(`${input.keys.quarantinePrefix}legacy`, raw);
+    await input.storage.removeItem(input.keys.legacy);
+    return;
+  }
+  const records =
+    typeof parsed === "object" &&
+    parsed !== null &&
+    Array.isArray((parsed as { records?: unknown }).records)
+      ? ((parsed as { records: unknown[] }).records as unknown[])
+      : null;
+  if (!records) {
+    await input.storage.setItem(`${input.keys.quarantinePrefix}legacy`, raw);
+    await input.storage.removeItem(input.keys.legacy);
+    return;
+  }
+  for (const [index, value] of records.entries()) {
+    const id =
+      typeof (value as { id?: unknown } | null)?.id === "string"
+        ? (value as { id: string }).id
+        : `legacy-unidentified:${stableHash(JSON.stringify(value) ?? "undefined")}:${index}`;
+    const recordRaw = JSON.stringify(value);
+    await input.storage.setItem(recordStorageKey(input.keys, id), recordRaw);
+    await indexNativeRecord({ ...input, id, raw: recordRaw });
+  }
+  await input.storage.removeItem(input.keys.legacy);
+}
 
 /**
- * Native has one JavaScript runtime rather than independently racing browser
- * tabs. Keep its recovery records in the same durable AsyncStorage policy as
- * drafts and serialize every local mutation before resolving it.
+ * Index writes are not one AsyncStorage transaction. Repair them from the
+ * per-record keys when the runtime can enumerate keys, so a crash between the
+ * record write and its index update cannot hide a draft forever.
  */
+async function reconcileNativeRecordIndexes(input: {
+  storage: AsyncKeyValueStorage;
+  keys: NativeRecoveryKeys;
+}): Promise<void> {
+  if (!input.storage.getAllKeys) return;
+  const storageKeys = await input.storage.getAllKeys();
+  for (const storageKey of storageKeys) {
+    if (!storageKey.startsWith(input.keys.recordPrefix)) continue;
+    const id = decodeURIComponent(storageKey.slice(input.keys.recordPrefix.length));
+    const raw = await input.storage.getItem(storageKey);
+    if (raw === null) continue;
+    await indexNativeRecord({ ...input, id, raw });
+  }
+}
+
 export function createNativeAsyncStorageSubmissionRecoveryStore(input?: {
   storage?: AsyncKeyValueStorage;
   storageKey?: string;
 }): SubmissionRecoveryStore {
   const storage = input?.storage ?? AsyncStorage;
   const storageKey = input?.storageKey ?? NATIVE_STORAGE_KEY;
+  const keys = nativeRecoveryKeys(storageKey);
   let tail: Promise<void> = Promise.resolve();
+  let migration: Promise<void> | null = null;
+
+  const ensureMigrated = (): Promise<void> => {
+    migration ??= (async () => {
+      await migrateNativeLegacyDocument({ storage, keys });
+      if ((await storage.getItem(keys.indexReady)) !== "1") {
+        await reconcileNativeRecordIndexes({ storage, keys });
+        await storage.setItem(keys.indexReady, "1");
+      }
+    })().catch((error: unknown) => {
+      migration = null;
+      throw error;
+    });
+    return migration;
+  };
 
   const runExclusive = <T>(operation: () => Promise<T>): Promise<T> => {
-    const result = tail.then(operation, operation);
+    const result = tail.then(
+      async () => {
+        await ensureMigrated();
+        return operation();
+      },
+      async () => {
+        await ensureMigrated();
+        return operation();
+      },
+    );
     tail = result.then(
       () => undefined,
       () => undefined,
     );
     return result;
   };
-  const readRecords = async (): Promise<Map<string, SubmissionRecoveryRecord>> => {
-    const raw = await storage.getItem(storageKey);
-    if (raw === null) return new Map();
+
+  const readRawRecord = async (id: string): Promise<string | null> =>
+    storage.getItem(recordStorageKey(keys, id));
+
+  const readRecords = async (ids: readonly string[]): Promise<unknown[]> => {
+    const values: unknown[] = [];
+    for (const id of ids) {
+      const raw = await readRawRecord(id);
+      if (raw === null) continue;
+      try {
+        values.push(JSON.parse(raw));
+      } catch {
+        values.push({ id });
+      }
+    }
+    return values;
+  };
+
+  const readRecord = async (id: string): Promise<SubmissionRecoveryRecord | null> => {
+    const raw = await readRawRecord(id);
+    if (raw === null) return null;
     let value: unknown;
     try {
       value = JSON.parse(raw);
     } catch {
-      throw new Error("The native submission recovery checkpoint is invalid.");
+      throw new Error(
+        `Submission recovery record ${id} is unreadable or from an unsupported schema. Keep the draft and resolve this record before retrying.`,
+      );
     }
-    const parsed = NativeRecoveryDocumentSchema.safeParse(value);
-    if (!parsed.success) {
-      throw new Error("The native submission recovery checkpoint is invalid.");
-    }
-    return new Map(parsed.data.records.map((record) => [record.id, record]));
+    return parseStoredRecord(value, id);
   };
-  const writeRecords = async (records: Map<string, SubmissionRecoveryRecord>): Promise<void> => {
-    const document = {
-      schemaVersion: SUBMISSION_RECOVERY_SCHEMA_VERSION,
-      records: Array.from(records.values()),
-    };
-    if (records.size === 0) {
-      await storage.removeItem(storageKey);
-      return;
-    }
-    await storage.setItem(storageKey, JSON.stringify(document));
-  };
-  const listRecords = (records: Map<string, SubmissionRecoveryRecord>) =>
-    Array.from(records.values()).sort((left, right) => left.createdAt - right.createdAt);
+
+  const listRecords = (values: readonly unknown[]) => classifyAllValues(values);
 
   return {
     putIfAbsent: (record) =>
       runExclusive(async () => {
-        const records = await readRecords();
-        const existing = records.get(record.id);
+        const existing = await readRecord(record.id);
         if (existing) {
           assertEquivalentSubmissionPayload(existing, record);
+          await indexNativeRecord({
+            storage,
+            keys,
+            id: record.id,
+            raw: JSON.stringify(existing),
+          });
           return existing;
         }
-        records.set(record.id, record);
-        await writeRecords(records);
+        await writeNativeRecord({ storage, keys, id: record.id, record });
         return record;
       }),
-    get: (id) =>
-      runExclusive(async () => {
-        const records = await readRecords();
-        return records.get(id) ?? null;
-      }),
+    get: (id) => runExclusive(() => readRecord(id)),
     list: () =>
       runExclusive(async () => {
-        const records = await readRecords();
-        return listRecords(records);
+        const ids = await readStringArray(storage, keys.all);
+        return listRecords(await readRecords(ids)).records;
+      }),
+    inspectOwner: (scope, options) =>
+      runExclusive(async () => {
+        const ownerScope = createSubmissionRecoveryOwnerScope(scope);
+        const meta = await readOwnerRecordMeta(storage, ownerMetaKey(keys, ownerScope));
+        const ids = new Set(
+          Object.entries(meta)
+            .filter(
+              ([, state]) =>
+                state === "queued" ||
+                state === "dispatching" ||
+                state === "needs_review" ||
+                state === "unreadable",
+            )
+            .map(([id]) => id),
+        );
+        for (const id of options?.includeIds ?? []) {
+          if (meta[id] !== undefined) ids.add(id);
+        }
+        if (options?.includeDraftOccurrenceKey) {
+          const occurrenceIds = await readStringArray(
+            storage,
+            occurrenceIndexKey(keys, options.includeDraftOccurrenceKey),
+          );
+          for (const id of occurrenceIds) {
+            if (meta[id] !== undefined) ids.add(id);
+          }
+        }
+        if (ids.size === 0 && Object.keys(meta).length === 0) {
+          // Legacy layout written before the owner metadata index.
+          for (const id of await readStringArray(storage, ownerIndexKey(keys, ownerScope))) {
+            ids.add(id);
+          }
+        }
+        return classifyOwnerValues(await readRecords([...ids]), scope);
+      }),
+    listRetainedPage: (pageInput) =>
+      runExclusive(async () => {
+        const limit = retainedPageLimit(pageInput?.limit);
+        const ids = await readStringArray(storage, keys.unresolved);
+        const page = pageIds(ids, pageInput?.afterId, limit);
+        const records = (await readRecords(page)).filter(
+          (record): record is SubmissionRecoveryRecord => parseRecord(record) !== null,
+        );
+        records.sort((left, right) => left.createdAt - right.createdAt);
+        return {
+          records,
+          nextAfterId: page.length === limit ? (page[page.length - 1] ?? null) : null,
+        };
+      }),
+    listUnreadable: () =>
+      runExclusive(async () => {
+        const ids = await readStringArray(storage, keys.unreadable);
+        if (ids.length === 0) return [];
+        const values = await readRecords(ids);
+        return classifyAllValues(values).unreadable;
       }),
     discardQueued: ({ id, clientMessageId, submission }) =>
       runExclusive(async (): Promise<SubmissionRecoveryDiscardQueuedResult> => {
-        const records = await readRecords();
-        const result = discardQueuedRecord({
-          record: records.get(id) ?? null,
+        const record = await readRecord(id);
+        const decision = decideDiscardQueued({
+          record,
           clientMessageId,
           submission,
+          now: Date.now(),
         });
-        if (result.status === "removed") {
-          records.delete(id);
-          await writeRecords(records);
+        if (decision.status === "retired") {
+          await writeNativeRecord({ storage, keys, id, record: decision.record });
+          return { status: "removed" };
         }
-        return result;
+        return decision;
       }),
     discardInspected: ({ id, expectedRevision, expectedClientMessageId, now }) =>
       runExclusive(async (): Promise<SubmissionRecoveryDiscardInspectedResult> => {
-        const records = await readRecords();
-        const result = discardInspectedRecord({
-          record: records.get(id) ?? null,
+        const record = await readRecord(id);
+        const decision = decideDiscardInspected({
+          record,
           expectedRevision,
           expectedClientMessageId,
           now,
         });
-        if (result.status === "removed") {
-          records.delete(id);
-          await writeRecords(records);
+        if (decision.status === "retired") {
+          await writeNativeRecord({ storage, keys, id, record: decision.record });
+          return { status: "removed" };
         }
-        return result;
+        return decision;
+      }),
+    retireBeforeWrite: (retireInput) =>
+      runExclusive(async () => {
+        const record = await readRecord(retireInput.id);
+        const decision = retireBeforeWriteDecision(record, retireInput);
+        if (decision.status === "retired") {
+          await writeNativeRecord({
+            storage,
+            keys,
+            id: retireInput.id,
+            record: decision.record,
+          });
+        }
+        return decision;
+      }),
+    dismiss: (dismissInput) =>
+      runExclusive(async () => {
+        const record = await readRecord(dismissInput.id);
+        const decision = dismissDecision(record, dismissInput);
+        if (decision.status === "dismissed") {
+          await writeNativeRecord({
+            storage,
+            keys,
+            id: dismissInput.id,
+            record: decision.record,
+          });
+        }
+        return decision;
       }),
     claimForDispatch: ({ id, ownerId, now, leaseMs }) =>
       runExclusive(async (): Promise<SubmissionRecoveryClaim> => {
-        const records = await readRecords();
-        const record = records.get(id);
+        const record = await readRecord(id);
         if (!record) return { status: "missing" };
         if (record.state === "settled") return { status: "settled", record };
+        if (record.state === "retired") return { status: "retired", record };
         if (record.state === "needs_review") return { status: "needs_review", record };
         if (record.state === "dispatching") {
           if (record.lease && record.lease.expiresAt <= now) {
             const stale = staleDispatchRecord(record, now);
-            records.set(id, stale);
-            await writeRecords(records);
+            await writeNativeRecord({ storage, keys, id, record: stale });
             return { status: "needs_review", record: stale };
           }
           return { status: "busy", record };
@@ -966,15 +2024,20 @@ export function createNativeAsyncStorageSubmissionRecoveryStore(input?: {
           errorMessage: undefined,
           updatedAt: now,
         };
-        records.set(id, claimed);
-        await writeRecords(records);
+        await writeNativeRecord({ storage, keys, id, record: claimed });
         return { status: "acquired", record: claimed, lease };
       }),
     markNeedsReview: ({ id, lease, errorMessage, now }) =>
       runExclusive(async () => {
-        const records = await readRecords();
-        const record = records.get(id) ?? null;
-        if (!record || record.state === "settled" || !hasLease(record, lease)) return record;
+        const record = await readRecord(id);
+        if (
+          !record ||
+          record.state === "settled" ||
+          record.state === "retired" ||
+          !hasLease(record, lease)
+        ) {
+          return record;
+        }
         const next: SubmissionRecoveryRecord = {
           ...record,
           revision: record.revision + 1,
@@ -984,22 +2047,21 @@ export function createNativeAsyncStorageSubmissionRecoveryStore(input?: {
           errorMessage,
           updatedAt: now,
         };
-        records.set(id, next);
-        await writeRecords(records);
+        await writeNativeRecord({ storage, keys, id, record: next });
         return next;
       }),
     markSettled: ({ id, lease, now }) =>
       runExclusive(async () => {
-        const records = await readRecords();
-        const record = records.get(id) ?? null;
+        const record = await readRecord(id);
         if (
           !record ||
+          record.state === "settled" ||
+          record.state === "retired" ||
           lease === null ||
           (!hasLease(record, lease) && !hasDispatchLease(record, lease))
         ) {
           return record;
         }
-        if (record.state === "settled") return record;
         const next: SubmissionRecoveryRecord = {
           ...record,
           revision: record.revision + 1,
@@ -1009,9 +2071,22 @@ export function createNativeAsyncStorageSubmissionRecoveryStore(input?: {
           acceptedAt: now,
           updatedAt: now,
         };
-        records.set(id, next);
-        await writeRecords(records);
+        await writeNativeRecord({ storage, keys, id, record: next });
         return next;
+      }),
+    markSettledFromReceipt: (receipt) =>
+      runExclusive(async () => {
+        const record = await readRecord(receipt.id);
+        const decision = settleFromReceipt(record, receipt);
+        if (decision.status === "settled" && decision.record !== record) {
+          await writeNativeRecord({
+            storage,
+            keys,
+            id: receipt.id,
+            record: decision.record,
+          });
+        }
+        return decision;
       }),
   };
 }
@@ -1027,11 +2102,17 @@ export function createUnavailableSubmissionRecoveryStore(): SubmissionRecoverySt
     putIfAbsent: unavailable,
     get: unavailable,
     list: unavailable,
+    inspectOwner: unavailable,
+    listRetainedPage: unavailable,
+    listUnreadable: unavailable,
     discardQueued: unavailable,
     discardInspected: unavailable,
+    retireBeforeWrite: unavailable,
+    dismiss: unavailable,
     claimForDispatch: unavailable,
     markNeedsReview: unavailable,
     markSettled: unavailable,
+    markSettledFromReceipt: unavailable,
   };
 }
 

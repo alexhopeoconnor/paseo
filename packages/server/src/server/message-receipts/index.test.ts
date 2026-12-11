@@ -104,3 +104,21 @@ test("a send that defers to the queue does not write a completed receipt until c
   await new MessageReceipts(directory).send(input);
   expect(attempts).toBe(2);
 });
+
+test("inspection is scoped to the exact durable completion across restart", async () => {
+  const { requests, directory } = await fixture();
+  const id = { agentId: "agent", messageId: "message" };
+  expect(await requests.hasCompleted(id)).toBe(false);
+  await requests.send({
+    ...id,
+    request: { text: "one" },
+    async send(beforeDispatch) {
+      await beforeDispatch();
+      expect(await requests.hasCompleted(id)).toBe(false);
+    },
+  });
+  const reopened = new MessageReceipts(directory);
+  expect(await reopened.hasCompleted(id)).toBe(true);
+  expect(await reopened.hasCompleted({ ...id, agentId: "other" })).toBe(false);
+  expect(await reopened.hasCompleted({ ...id, messageId: "other" })).toBe(false);
+});

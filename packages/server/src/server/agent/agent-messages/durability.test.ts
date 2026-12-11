@@ -334,7 +334,9 @@ test("uncertain dispatch stays fenced across a second restart, a fresh prompt an
   });
 
   // Only an explicit promote of the uncertain item may release it.
-  expect(await secondRestart.delivery.promote("parent", "uncertain", "steer")).toBe("promoted");
+  expect(await secondRestart.delivery.promote("parent", "uncertain", "steer")).toMatchObject({
+    status: "promoted",
+  });
   await secondRestart.settle();
   expect(secondRestart.sent.map((dispatch) => dispatch.ids)).toContainEqual(["uncertain"]);
   await secondRestart.delivery.close();
@@ -435,22 +437,24 @@ test("Stop holds the queue across a restart until it is promoted", async () => {
     items: [{ id: "one" }, { id: "two" }],
   });
 
-  await expect(second.delivery.promote("parent", "two", "steer")).resolves.toBe("promoted");
+  await expect(second.delivery.promote("parent", "two", "steer")).resolves.toMatchObject({
+    status: "promoted",
+  });
   await second.settle();
   expect(second.sent).toMatchObject([{ ids: ["one", "two"], behavior: "steer" }]);
   await second.delivery.close();
 });
 
-test("a prompt sent after a restart carries the held messages", async () => {
+test("a prompt sent after a restart runs alone, clears the hold, and delivers held messages after the turn ends", async () => {
   const home = await createHome();
   const first = openDaemon(home, { running: true });
   await queue(first.delivery, "held");
   await first.stop();
   await first.delivery.close();
 
-  const second = openDaemon(home);
-  await second.delivery.start();
   let prompt: AgentPromptInput = "";
+  const second = openDaemon(home, { running: true });
+  await second.delivery.start();
   await second.delivery.sendDirect(
     { recipientId: "parent", prompt: "continue", messageId: "next" },
     async (joined) => {
@@ -459,8 +463,13 @@ test("a prompt sent after a restart carries the held messages", async () => {
     },
   );
   await second.settle();
-  expect(String(prompt)).toContain('message-id="held"');
-  expect(await second.savedDetailed("parent")).toEqual([]);
+  expect(prompt).toBe("continue");
+  expect(await second.saved("parent")).toEqual([{ id: "held", state: "queued", held: false }]);
+  expect(second.ids()).toEqual([]);
+
+  await second.endTurn();
+  expect(second.ids()).toEqual([["held"]]);
+  expect(await second.saved("parent")).toEqual([]);
   await second.delivery.close();
 });
 
@@ -470,12 +479,16 @@ test("promoting releases the message and everything admitted before it, and noth
   await queue(daemon.delivery, "two");
   await queue(daemon.delivery, "three");
 
-  await expect(daemon.delivery.promote("parent", "two", "interrupt")).resolves.toBe("promoted");
+  await expect(daemon.delivery.promote("parent", "two", "interrupt")).resolves.toMatchObject({
+    status: "promoted",
+  });
   await daemon.settle();
 
   expect(daemon.sent).toMatchObject([{ ids: ["one", "two"], behavior: "interrupt" }]);
-  expect(await daemon.savedDetailed("parent")).toMatchObject([{ id: "three", state: "queued" }]);
-  await expect(daemon.delivery.promote("parent", "one", "steer")).resolves.toBe("not_found");
+  expect(await daemon.saved("parent")).toMatchObject([{ id: "three", state: "queued" }]);
+  await expect(daemon.delivery.promote("parent", "one", "steer")).resolves.toEqual({
+    status: "not_found",
+  });
   await daemon.delivery.close();
 });
 
@@ -515,9 +528,9 @@ test("a message the provider is receiving can no longer be withdrawn or promoted
   await expect(daemon.delivery.withdraw("parent", "going")).resolves.toEqual({
     status: "already_dispatching",
   });
-  await expect(daemon.delivery.promote("parent", "going", "interrupt")).resolves.toBe(
-    "already_dispatching",
-  );
+  await expect(daemon.delivery.promote("parent", "going", "interrupt")).resolves.toEqual({
+    status: "already_dispatching",
+  });
   expect(daemon.withdrawn).toEqual([]);
 });
 
@@ -634,4 +647,40 @@ test("splitting an urgent release persists the urgency downgrade so a restart wa
   await second.endTurn();
   expect(second.sent.map(({ ids }) => ids)).toEqual([["direct-1"]]);
   await second.delivery.close();
+});
+
+test("restored agent-notification source in SQLite still excludes finish notices from non-notification pending work", async () => {
+  const home = await createHome();
+  const first = openDaemon(home, { running: true });
+  await queue(first.delivery, "notice-1", {
+    source: { kind: "agent-notification", agentId: "child-1", event: "finished" },
+    activeTurnBehavior: "queue",
+  });
+  await first.settle();
+  await first.delivery.close();
+
+  const second = openDaemon(home, { running: true });
+  let resolveResume!: () => void;
+  const resume = new Promise<void>((resolve) => {
+    resolveResume = resolve;
+  });
+  await second.delivery.start({ waitForResume: () => resume });
+  expect(second.delivery.hasPending("parent")).toBe(true);
+  expect(second.delivery.hasPending("parent", { includeNotifications: false })).toBe(false);
+
+  // Adding a persisted peer message alongside or in another inbox marks non-notification work as pending across restart too.
+  await queue(second.delivery, "peer-after-restart", {
+    recipientId: "other",
+    activeTurnBehavior: "queue",
+  });
+  await second.settle();
+  await second.delivery.close();
+
+  const third = openDaemon(home, { running: true });
+  await third.delivery.start();
+  expect(third.delivery.hasPending("parent", { includeNotifications: false })).toBe(false);
+  expect(third.delivery.hasPending("other", { includeNotifications: false })).toBe(true);
+
+  resolveResume();
+  await third.delivery.close();
 });

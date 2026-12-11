@@ -1,6 +1,41 @@
+import { retainAttachmentForGarbageCollection } from "@/attachments/gc-retention";
 import { i18n } from "@/i18n/i18next";
 
 export type AgentInputSubmitResult = "noop" | "queued" | "submitted" | "failed";
+
+function collectManagedAttachmentIds(attachments: readonly unknown[]): string[] {
+  const ids: string[] = [];
+  for (const attachment of attachments) {
+    if (typeof attachment !== "object" || attachment === null || !("kind" in attachment)) {
+      continue;
+    }
+    if (
+      attachment.kind === "image" &&
+      "metadata" in attachment &&
+      typeof attachment.metadata === "object" &&
+      attachment.metadata !== null &&
+      "id" in attachment.metadata &&
+      typeof attachment.metadata.id === "string"
+    ) {
+      ids.push(attachment.metadata.id);
+      continue;
+    }
+    if (
+      attachment.kind === "browser_element" &&
+      "attachment" in attachment &&
+      typeof attachment.attachment === "object" &&
+      attachment.attachment !== null &&
+      "screenshot" in attachment.attachment &&
+      typeof attachment.attachment.screenshot === "object" &&
+      attachment.attachment.screenshot !== null &&
+      "id" in attachment.attachment.screenshot &&
+      typeof attachment.attachment.screenshot.id === "string"
+    ) {
+      ids.push(attachment.attachment.screenshot.id);
+    }
+  }
+  return ids;
+}
 
 export interface AgentInputSubmitActionInput<TAttachment> {
   message: string;
@@ -100,33 +135,39 @@ export async function submitAgentInput<TAttachment>(
   }
 
   const shouldQueue = input.isAgentRunning && !input.forceSend;
-
-  // Clear immediately so the submitted timeline row and composer state stay in sync.
-  if (shouldClearOnSubmit) {
-    input.setUserInput("");
-    input.setAttachments([]);
-  }
-  const submittedRevision = shouldClearOnSubmit ? input.getDraftRevision() : null;
-  input.setSendError(null);
-  input.setIsProcessing(true);
-
+  const releaseAttachments = collectManagedAttachmentIds(attachments).map(
+    retainAttachmentForGarbageCollection,
+  );
   try {
-    const deliver = shouldQueue ? input.queueMessage : input.submitMessage;
-    await deliver({ message: trimmedMessage, attachments });
-  } catch (error) {
-    input.onSubmitError?.(error);
-    if (shouldRestoreRejectedSnapshot(input, error, shouldClearOnSubmit, submittedRevision)) {
-      restoreRejectedSnapshot(input, trimmedMessage, attachments);
+    // Clear immediately so the submitted timeline row and composer state stay in sync.
+    if (shouldClearOnSubmit) {
+      input.setUserInput("");
+      input.setAttachments([]);
     }
-    input.setSendError(rejectedSubmitMessage(input, error));
-    input.setIsProcessing(false);
-    return "failed";
-  }
+    const submittedRevision = shouldClearOnSubmit ? input.getDraftRevision() : null;
+    input.setSendError(null);
+    input.setIsProcessing(true);
 
-  // Delivery has been accepted (including durable host-queue acceptance).
-  // A later local draft-clear/storage failure must not restore the source or
-  // report a failed send: either could replay an accepted message.
-  await clearAcceptedDraft(input, shouldClearOnSubmit, submittedRevision);
-  input.setIsProcessing(false);
-  return shouldQueue ? "queued" : "submitted";
+    try {
+      const deliver = shouldQueue ? input.queueMessage : input.submitMessage;
+      await deliver({ message: trimmedMessage, attachments });
+    } catch (error) {
+      input.onSubmitError?.(error);
+      if (shouldRestoreRejectedSnapshot(input, error, shouldClearOnSubmit, submittedRevision)) {
+        restoreRejectedSnapshot(input, trimmedMessage, attachments);
+      }
+      input.setSendError(rejectedSubmitMessage(input, error));
+      input.setIsProcessing(false);
+      return "failed";
+    }
+
+    // Delivery has been accepted (including durable host-queue acceptance).
+    // A later local draft-clear/storage failure must not restore the source or
+    // report a failed send: either could replay an accepted message.
+    await clearAcceptedDraft(input, shouldClearOnSubmit, submittedRevision);
+    input.setIsProcessing(false);
+    return shouldQueue ? "queued" : "submitted";
+  } finally {
+    for (const release of releaseAttachments) release();
+  }
 }

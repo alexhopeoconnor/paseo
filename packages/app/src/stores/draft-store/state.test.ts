@@ -4,14 +4,17 @@ import {
   beginFreshDraftRecordOccurrence,
   bindDraftRecordSubmissionCheckpoint,
   detachDraftRecordSubmissionCheckpoint,
+  mergeDraftStoreStates,
   pruneFinalizedDraftRecords,
   replaceDraftRecordForSubmission,
   restoreDraftRecordForSubmission,
   saveDraftRecordInput,
+  startFreshDraftRecord,
   toDraftInputIfReady,
   editDraftRecordText,
   normalizeComposerAttachment,
   type DraftRecord,
+  type DraftStoreState,
 } from "./state";
 import type { UserComposerAttachment } from "@/attachments/types";
 
@@ -272,6 +275,172 @@ describe("draft-store lifecycle", () => {
         now: 3,
       }),
     ).toBeNull();
+  });
+
+  it("merges drafts from another window without clobbering local drafts and honors newer tombstones", () => {
+    const imgA = {
+      kind: "image" as const,
+      metadata: {
+        id: "att_window_a",
+        mimeType: "image/png",
+        storageType: "desktop-file" as const,
+        storageKey: "/tmp/att_window_a.png",
+        createdAt: 1,
+      },
+    };
+    const imgB = {
+      kind: "image" as const,
+      metadata: {
+        id: "att_window_b",
+        mimeType: "image/png",
+        storageType: "desktop-file" as const,
+        storageKey: "/tmp/att_window_b.png",
+        createdAt: 2,
+      },
+    };
+    const local: DraftStoreState = {
+      drafts: {
+        agentA: {
+          input: { text: "from A", attachments: [imgA] },
+          lifecycle: "active",
+          updatedAt: 100,
+          version: 1,
+        },
+        agentShared: {
+          input: { text: "old draft", attachments: [imgA] },
+          lifecycle: "active",
+          updatedAt: 50,
+          version: 1,
+        },
+      },
+      createModalDraft: null,
+    };
+    const incoming: DraftStoreState = {
+      drafts: {
+        agentB: {
+          input: { text: "from B", attachments: [imgB] },
+          lifecycle: "active",
+          updatedAt: 120,
+          version: 1,
+        },
+        agentShared: {
+          input: { text: "", attachments: [] },
+          lifecycle: "sent",
+          updatedAt: 200,
+          version: 2,
+        },
+      },
+      createModalDraft: null,
+    };
+
+    const merged = mergeDraftStoreStates(local, incoming);
+    expect(merged.drafts.agentA).toBe(local.drafts.agentA);
+    expect(merged.drafts.agentB).toBe(incoming.drafts.agentB);
+    expect(merged.drafts.agentShared).toBe(incoming.drafts.agentShared);
+    // Re-merging identical or older state is a referential no-op.
+    expect(mergeDraftStoreStates(merged, incoming)).toBe(merged);
+    expect(mergeDraftStoreStates(merged, local)).toBe(merged);
+  });
+
+  it("does not let an older completion clear a newer cross-window draft", () => {
+    const local: DraftStoreState = {
+      drafts: {
+        agentShared: {
+          input: { text: "newer text from window B", attachments: [] },
+          lifecycle: "active",
+          updatedAt: 300,
+          version: 5,
+          draftOccurrenceKey: "occurrence-b",
+        },
+      },
+      createModalDraft: null,
+    };
+    const olderCompletion: DraftStoreState = {
+      drafts: {
+        agentShared: {
+          input: { text: "", attachments: [] },
+          lifecycle: "sent",
+          updatedAt: 200,
+          version: 4,
+          draftOccurrenceKey: "occurrence-a",
+        },
+      },
+      createModalDraft: null,
+    };
+
+    expect(mergeDraftStoreStates(local, olderCompletion)).toBe(local);
+  });
+
+  it("starts a fresh empty occurrence only while the observed occurrence is still current", () => {
+    const bound: DraftRecord = {
+      input: { text: "uncertain send", attachments: [] },
+      lifecycle: "active",
+      updatedAt: 10,
+      version: 4,
+      draftOccurrenceKey: "occurrence-a",
+      submissionCheckpointId: "attempt-x",
+    };
+    const expected = {
+      expectedDraftOccurrenceKey: bound.draftOccurrenceKey,
+      expectedRevision: bound.version,
+      expectedSubmissionCheckpointId: bound.submissionCheckpointId,
+    };
+
+    const started = startFreshDraftRecord({ record: bound, ...expected, now: 11 });
+    expect(started.status).toBe("started");
+    if (started.status !== "started") throw new Error("Expected a fresh occurrence");
+    expect(started.record).toMatchObject({
+      input: { text: "", attachments: [] },
+      lifecycle: "active",
+      updatedAt: 11,
+      version: 5,
+    });
+    expect(started.record.draftOccurrenceKey).not.toBe(bound.draftOccurrenceKey);
+    expect(started.record.draftOccurrenceKey).toEqual(expect.any(String));
+    expect(started.record.submissionCheckpointId).toBeUndefined();
+    // The previous attempt's source snapshot is not rewritten by the clear.
+    expect(bound.input.text).toBe("uncertain send");
+    expect(bound.draftOccurrenceKey).toBe("occurrence-a");
+    expect(bound.submissionCheckpointId).toBe("attempt-x");
+
+    const newer: DraftRecord = {
+      ...bound,
+      input: { text: "newer text", attachments: [] },
+      updatedAt: 12,
+      version: 5,
+      draftOccurrenceKey: "occurrence-b",
+    };
+    const changed = startFreshDraftRecord({ record: newer, ...expected, now: 13 });
+    expect(changed).toEqual({ status: "changed", record: newer });
+  });
+
+  it("starts a fresh occurrence for a missing empty draft without inventing a checkpoint", () => {
+    const started = startFreshDraftRecord({
+      record: undefined,
+      expectedDraftOccurrenceKey: undefined,
+      expectedRevision: null,
+      expectedSubmissionCheckpointId: undefined,
+      now: 20,
+    });
+    expect(started.status).toBe("started");
+    if (started.status !== "started") throw new Error("Expected a fresh occurrence");
+    expect(started.record).toMatchObject({
+      input: { text: "", attachments: [] },
+      lifecycle: "active",
+      updatedAt: 20,
+      version: 1,
+    });
+    expect(started.record.draftOccurrenceKey).toEqual(expect.any(String));
+    expect(started.record.submissionCheckpointId).toBeUndefined();
+
+    const changed = startFreshDraftRecord({
+      record: started.record,
+      expectedDraftOccurrenceKey: undefined,
+      expectedRevision: null,
+      expectedSubmissionCheckpointId: undefined,
+      now: 21,
+    });
+    expect(changed).toEqual({ status: "changed", record: started.record });
   });
 });
 

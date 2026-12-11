@@ -196,5 +196,17 @@
     "sha256": "04f902a3638ff3c33f78ee3dacba72a1a9e87034f00d8eded5f65acf2adc0f3a",
     "rule": "generic-api-key",
     "reason": "Zod 4.6.7 URL-preservation regression uses example.com with an inert key-shaped query parameter and asserts exact round-trip bytes; no authentication is performed."
+  },
+  {
+    "path": "packages/server/src/server/websocket-server.daemon-password.test.ts",
+    "sha256": "8e6cfca5b664cf416221ae6907f4cfdf81d15c2a442b48480582f0f50e02d1b1",
+    "rule": "generic-api-key",
+    "reason": "Released v0.21.1 synthetic password used by a private in-memory daemon/client session identity test."
+  },
+  {
+    "path": "packages/server/src/server/plugins/usage-sources.e2e.test.ts",
+    "sha256": "66e867f9d4b24ed7c103b764d68adef2c2d79801e4ce6850e9a9a3895f70f91f",
+    "rule": "generic-api-key",
+    "reason": "Released v0.21.1 synthetic expired OAuth fixture for the isolated usage-source test."
   }
 ]

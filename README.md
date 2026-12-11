@@ -68,9 +68,8 @@ Retain your pinned builder image or an exported copy if you need to reproduce it
 
 These plugins currently target this workstation fork; stock Paseo compatibility is not
 the supported installation path. They are installed from pinned source revisions and built
-locally, without a shared artifact registry or published binary bundles. The v0.19
-candidate pins below are separate from the installed release; use them only with
-the reviewed v0.19 package and deployment plan.
+locally, without a shared artifact registry or published binary bundles. The following pins identify the v0.21.1 candidate. Git-source installation requires
+publication of both revisions. For local acceptance, use their signed source clones.
 
 Open **Settings → Plugins** and enable plugins for this host. Git is needed for
 source installs; Docker prepares Overview dependencies and the Codium companion without
@@ -78,14 +77,14 @@ installing Node on your host. Install the reviewed Codium revision:
 
 ```bash
 paseo_cli=/opt/Paseo/resources/bin/paseo
-"$paseo_cli" plugin add github:alexhopeoconnor/paseo-codium --ref 37a80c9d0f1b49cb6c5129f4ffe2fd68c7e50f42
+"$paseo_cli" plugin add github:alexhopeoconnor/paseo-codium --ref 8f6d04274f1f226a8bcb9fbfa8fd6dfbdb4c4a97
 ```
 
 Overview has locked runtime dependencies. Prepare a separate directory for its reviewed
 revision before registering it; a direct Git-source install does not run `npm ci`:
 
 ```bash
-overview_revision=dc6a7752e0435005706d376f4ef5874aadef2225
+overview_revision=5e4065ad0e37a2d91f1453fcf3db894b47183221
 overview_directory="$HOME/.local/share/paseo-plugins/overview-$overview_revision"
 mkdir -p "$(dirname "$overview_directory")"
 git clone --no-checkout https://github.com/alexhopeoconnor/paseo-overview.git "$overview_directory"
@@ -101,12 +100,12 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 Require both plugins to be enabled and running. Keep the registered Overview directory
 in place; prepare a new directory when deliberately selecting a later source revision.
-In the v0.19 app, review and approve client plugin execution for the selected host.
+In the v0.21.1 app, review and approve client plugin execution for the selected host.
 Enabling the daemon plugin does not grant the app's execution consent.
-Overview 0.11.4 admits both 0.17.6 and 0.19.0 hosts; Codium 0.4.3 requires 0.19.0.
+Overview 0.12.3 admits 0.17.6, 0.19.0 and 0.21.1. Codium 0.4.4 admits ^0.19.0 and 0.21.1.
 
 For Codium, follow its [setup guide](https://github.com/alexhopeoconnor/paseo-codium#setup) and
-[companion instructions](https://github.com/alexhopeoconnor/paseo-codium/tree/37a80c9d0f1b49cb6c5129f4ffe2fd68c7e50f42/companion).
+[companion instructions](https://github.com/alexhopeoconnor/paseo-codium/tree/8f6d04274f1f226a8bcb9fbfa8fd6dfbdb4c4a97/companion).
 Build the companion from the same source revision. Both services need the same filesystem paths;
 embedded mode also requires the same Unix user, the companion, and a framing policy that permits your
 Paseo origin. Enter your own HTTPS origin, such as `https://codium.example.com`, in Connection settings.
@@ -175,7 +174,7 @@ Paseo is an open source agentic development environment for desktop, mobile, web
   <tr valign="top">
     <td align="center" width="33%"><a href="https://hoplite.sh/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/hoplite-on-dark.svg"><img src="packages/website/public/sponsors/hoplite-on-light.svg" alt="Hoplite" height="56"></picture></a><br><sub>Hoplite runs swarms of coding agents in the cloud.</sub></td>
     <td align="center" width="33%"><a href="https://encore.dev/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/encore-on-dark.svg"><img src="packages/website/public/sponsors/encore-on-light.svg" alt="Encore" height="56"></picture></a><br><sub>Encore lets AI agents ship to production safely, at scale, in your own cloud.</sub></td>
-    <td align="center" width="33%"><a href="https://logits.com/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/logits-on-dark.svg"><img src="packages/website/public/sponsors/logits-on-light.svg" alt="Logits" height="56"></picture></a><br><sub>Optimized intelligence per token, second, dollar.</sub></td>
+    <td align="center" width="33%"><a href="https://logits.com/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/logits-on-dark.svg"><img src="packages/website/public/sponsors/logits-on-light.svg" alt="Logits" height="56"></picture></a><br><sub>Logits is a neolab that trains custom models and offers optimized inference for enterprises.</sub></td>
   </tr>
 </table>
 

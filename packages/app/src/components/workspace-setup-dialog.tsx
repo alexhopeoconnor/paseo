@@ -386,6 +386,7 @@ export function WorkspaceSetupDialog() {
         if (!getIsStillActive()) {
           toast.error(message);
         }
+        throw error;
       } finally {
         if (getIsStillActive()) {
           setPendingAction(null);

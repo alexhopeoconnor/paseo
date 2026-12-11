@@ -1,9 +1,11 @@
+import { getOpenAgentTabLabel, isOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import { test, expect } from "../support/fixtures";
 import {
   closeWorkspaceAgentTab,
   createMockIdleAgent,
   expectWorkspaceTabHidden,
   expectWorkspaceTabVisible,
+  primeAdditionalPage,
 } from "../support/helpers/archive-tab";
 import {
   expectComposerEditable,
@@ -32,7 +34,14 @@ import { expectWorkspaceHeader, waitForSidebarHydration } from "../support/helpe
 import { getVisibleWorkspaceAgentTabIds } from "../support/helpers/workspace-tabs";
 
 type NewWorkspaceDaemonClient = Awaited<ReturnType<typeof connectNewWorkspaceDaemonClient>>;
-type WorkspaceIndicator = "attention" | "done" | "failed" | "loading" | "needs_input" | "running";
+type WorkspaceIndicator =
+  | "attention"
+  | "done"
+  | "failed"
+  | "loading"
+  | "needs_input"
+  | "running"
+  | "waiting";
 
 interface CreatedAgentAssertion {
   workspaceId: string;
@@ -40,6 +49,17 @@ interface CreatedAgentAssertion {
   cwd: string;
   modeId: string | null;
   model: string | null;
+}
+
+async function fetchOpenTabLabelValues(
+  seeded: SeededWorkspace,
+  agentId: string,
+): Promise<string[]> {
+  const result = await seeded.client.fetchAgent({ agentId });
+  const labels = (result?.agent as { labels?: Record<string, string> } | undefined)?.labels;
+  return Object.entries(labels ?? {})
+    .filter(([key]) => isOpenAgentTabLabel(key))
+    .map(([, value]) => value);
 }
 
 async function fetchCreatedAgentForWorkspace(
@@ -131,6 +151,7 @@ async function expectWorkspaceRowHasOnlyIndicator(
     "loading",
     "needs_input",
     "running",
+    "waiting",
   ] satisfies WorkspaceIndicator[]) {
     const locator = row.locator(`[data-testid="workspace-status-indicator-${indicator}"]`);
     if (indicator === input.indicator) {
@@ -572,6 +593,11 @@ test.describe("Workspace model regressions", () => {
 
       await page.getByTestId(`workspace-tab-agent_${agents.child.id}`).hover();
       await closeWorkspaceAgentTab(page, agents.child.id);
+      await expect
+        .poll(async () =>
+          (await fetchOpenTabLabelValues(seeded, agents.child.id)).includes("false"),
+        )
+        .toBe(true);
       await page.reload();
       // A newly discovered root proves tab reconciliation has run after the reload.
       const sibling = await createMockIdleAgent(seeded.client, {
@@ -582,12 +608,83 @@ test.describe("Workspace model regressions", () => {
       await expectWorkspaceTabVisible(page, sibling.id);
       await expectWorkspaceTabHidden(page, agents.child.id);
 
+      // Reopening the workspace via the sidebar must not undo the child's close.
+      await page.getByTestId(parentRowTestId).click();
+      await page.getByTestId(childRowTestId).click();
+      await expectWorkspaceTabVisible(page, sibling.id);
+      await expectWorkspaceTabHidden(page, agents.child.id);
+
       await gotoWorkspace(page, agents.parent.workspaceId);
       await openSubagentsTrack(page);
       await expectSubagentRowVisible(page, agents.child.id);
       await page.getByTestId(`subagents-track-row-${agents.child.id}`).click();
       await expectWorkspaceTabVisible(page, agents.child.id);
+      // The explicit reopen writes the open label back to true and survives another reload.
+      await expect
+        .poll(async () => (await fetchOpenTabLabelValues(seeded, agents.child.id)).includes("true"))
+        .toBe(true);
+      await page.reload();
+      await expectWorkspaceTabVisible(page, agents.child.id);
+      await gotoWorkspace(page, agents.parent.workspaceId);
+      await openSubagentsTrack(page);
+      await expectSubagentRowVisible(page, agents.child.id);
     } finally {
+      await seeded.cleanup();
+    }
+  });
+
+  test("a second page cannot undo a child close on remount, but can explicitly reopen it", async ({
+    page,
+  }) => {
+    const seeded = await seedWorkspace({ repoPrefix: "workspace-child-two-pages-", git: false });
+    const second = await page.context().newPage();
+    try {
+      const agents = await seedParentWithCrossWorkspaceSubagent(seeded, {
+        parentTitle: "Two-page parent",
+        childTitle: "Two-page child",
+      });
+      await gotoWorkspace(page, agents.child.workspaceId);
+      await expectWorkspaceTabVisible(page, agents.child.id);
+      await primeAdditionalPage(second);
+      await gotoWorkspace(second, agents.child.workspaceId);
+      await expectWorkspaceTabVisible(second, agents.child.id);
+      const clientId = await page.evaluate(() => localStorage.getItem("@paseo:client-id-v1"));
+      expect(clientId).toBeTruthy();
+      expect(await second.evaluate(() => localStorage.getItem("@paseo:client-id-v1"))).toBe(
+        clientId,
+      );
+      const label = getOpenAgentTabLabel(clientId!);
+      const labelValue = async () =>
+        (await seeded.client.fetchAgent({ agentId: agents.child.id }))?.agent.labels?.[label];
+
+      await page.getByTestId(`workspace-tab-agent_${agents.child.id}`).hover();
+      await closeWorkspaceAgentTab(page, agents.child.id);
+      await expect.poll(labelValue).toBe("false");
+
+      // The other page still owns a stale open layout. Remounting it must not
+      // publish true over the first page's durable close intent.
+      await gotoWorkspace(second, agents.parent.workspaceId);
+      await gotoWorkspace(second, agents.child.workspaceId);
+      await second.reload();
+      const sibling = await createMockIdleAgent(seeded.client, {
+        cwd: seeded.repoPath,
+        workspaceId: agents.child.workspaceId,
+        title: "Two-page reconciliation witness",
+      });
+      await expectWorkspaceTabVisible(second, sibling.id);
+      await expectWorkspaceTabHidden(second, agents.child.id);
+      await expect.poll(labelValue).toBe("false");
+
+      await gotoWorkspace(second, agents.parent.workspaceId);
+      await openSubagentsTrack(second);
+      await expectSubagentRowVisible(second, agents.child.id);
+      await second.getByTestId(`subagents-track-row-${agents.child.id}`).click();
+      await expectWorkspaceTabVisible(second, agents.child.id);
+      await expect.poll(labelValue).toBe("true");
+      await page.reload();
+      await expectWorkspaceTabVisible(page, agents.child.id);
+    } finally {
+      await second.close();
       await seeded.cleanup();
     }
   });

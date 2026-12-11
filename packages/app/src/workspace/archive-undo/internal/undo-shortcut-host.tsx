@@ -1,9 +1,6 @@
-import { useKeyboardActionHandler } from "@/hooks/use-keyboard-action-handler";
-import type { KeyboardActionId } from "@/keyboard/keyboard-action-dispatcher";
+import { useActionHandler } from "@/actions";
 import { WorkspaceUndoRecoverySurface } from "./workspace-undo-recovery-surface";
 import { hasUndoableWorkspaceArchive, undoLatestWorkspaceArchive } from "./undo-window";
-
-const UNDO_ARCHIVE_ACTIONS: readonly KeyboardActionId[] = ["workspace.archive.undo"];
 
 /**
  * Cmd/Ctrl+Z for the archive toast and the persistent failed-Undo recovery surface.
@@ -12,13 +9,10 @@ const UNDO_ARCHIVE_ACTIONS: readonly KeyboardActionId[] = ["workspace.archive.un
  * owner can be retried.
  */
 export function WorkspaceArchiveUndoShortcutHost() {
-  useKeyboardActionHandler({
-    handlerId: "workspace-archive-undo-global",
-    actions: UNDO_ARCHIVE_ACTIONS,
-    enabled: true,
-    priority: 0,
-    isActive: hasUndoableWorkspaceArchive,
-    handle: undoLatestWorkspaceArchive,
-  });
+  useActionHandler(
+    "paseo/workspace.archive.undo",
+    () => (undoLatestWorkspaceArchive() ? undefined : { handled: false }),
+    { enabled: hasUndoableWorkspaceArchive },
+  );
   return <WorkspaceUndoRecoverySurface />;
 }
