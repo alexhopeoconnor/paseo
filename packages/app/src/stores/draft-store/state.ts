@@ -288,6 +288,44 @@ export type StartFreshDraftRecordResult =
   | { status: "started"; record: DraftRecord }
   | { status: "changed"; record: DraftRecord | undefined };
 
+export type ReleaseAcceptedDraftRecordResult =
+  | { status: "released"; record: DraftRecord }
+  | { status: "changed"; record: DraftRecord | undefined };
+
+/**
+ * Release exactly the consumed source snapshot of a proven accepted attempt
+ * through the normal sent tombstone. The version, occurrence, checkpoint and
+ * input must all still match; a newer edit or another owner wins without being
+ * rewritten.
+ */
+export function releaseAcceptedDraftRecord(input: {
+  record: DraftRecord | undefined;
+  expectedVersion: number;
+  expectedDraftOccurrenceKey: string;
+  expectedSubmissionCheckpointId: string;
+  expectedInput: DraftInput;
+  now: number;
+}): ReleaseAcceptedDraftRecordResult {
+  const { record, expectedInput, now } = input;
+  // The backing row is decoded by the draft schema. Decode the captured input
+  // with that schema too so property insertion order cannot strand an attachment.
+  const expected = CanonicalDraftInputSchema.safeParse(expectedInput);
+  if (
+    !record ||
+    record.lifecycle !== "active" ||
+    record.version !== input.expectedVersion ||
+    record.draftOccurrenceKey !== input.expectedDraftOccurrenceKey ||
+    record.submissionCheckpointId !== input.expectedSubmissionCheckpointId ||
+    !expected.success ||
+    record.input.text !== expected.data.text ||
+    JSON.stringify(record.input.attachments) !== JSON.stringify(expected.data.attachments)
+  ) {
+    return { status: "changed", record };
+  }
+  const released = applyClearDraftRecord({ record, lifecycle: "sent", nowMs: now });
+  return released ? { status: "released", record: released } : { status: "changed", record };
+}
+
 /**
  * Replace exactly the observed occurrence with an empty editable one. A newer
  * record or a different binding wins without being rewritten; the previous

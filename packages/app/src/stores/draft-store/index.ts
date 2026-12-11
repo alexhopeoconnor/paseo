@@ -33,6 +33,7 @@ import {
   mergeDraftStoreStates,
   normalizeComposerAttachment,
   pruneFinalizedDraftRecords,
+  releaseAcceptedDraftRecord,
   replaceDraftRecordForSubmission,
   restoreDraftRecordForSubmission,
   saveDraftRecordInput,
@@ -88,6 +89,11 @@ export type StartFreshDraftResult =
   | { status: "changed"; snapshot: DraftSubmissionSnapshot | null }
   | { status: "persistence_failed"; error: unknown };
 
+export type ReleaseAcceptedDraftResult =
+  | { status: "released"; record: DraftRecord }
+  | { status: "changed"; record: DraftRecord | undefined }
+  | { status: "persistence_failed"; error: unknown };
+
 interface DraftStoreActions {
   getDraftRevision: (draftKey: string) => number;
   getDraftInput: (draftKey: string) => DraftInput | undefined;
@@ -131,6 +137,18 @@ interface DraftStoreActions {
     draft: DraftInput;
   }) => DraftSubmissionSnapshot | null;
   startFreshDraft: (expected: DraftSubmissionRestoreSnapshot) => Promise<StartFreshDraftResult>;
+  /**
+   * Durable CAS release for a proven accepted attempt. It only clears the
+   * exact consumed version, occurrence, checkpoint and input. The adapter must
+   * confirm the write before the composer clears its current input.
+   */
+  releaseAcceptedDraft: (input: {
+    draftKey: string;
+    expectedVersion: number;
+    expectedDraftOccurrenceKey: string;
+    expectedSubmissionCheckpointId: string;
+    expectedInput: DraftInput;
+  }) => Promise<ReleaseAcceptedDraftResult>;
   detachDraftSubmissionCheckpoint: (input: {
     draftKey: string;
     expectedVersion?: number;
@@ -640,11 +658,71 @@ export function flushDraftPersistStorageOrThrow(): Promise<void> {
   return draftPersistStorage?.flushOrThrow() ?? Promise.resolve();
 }
 
-let draftPersistFlushForFreshDraft: () => Promise<void> = flushDraftPersistStorageOrThrow;
+let draftPersistFlushForDraftCas: () => Promise<void> = flushDraftPersistStorageOrThrow;
 
-/** Test seam: keep fresh-draft CAS independent from a file's mocked persistence. */
+/** Test seam: keep draft CAS durable writes independent from a file's mocked persistence. */
 export function __setDraftPersistFlushForTests(flush: () => Promise<void>): void {
-  draftPersistFlushForFreshDraft = flush;
+  draftPersistFlushForDraftCas = flush;
+}
+
+type DurableAcceptedRelease =
+  | { status: "released"; raw: string; record: DraftRecord }
+  | { status: "changed"; raw: string | null }
+  | { status: "persistence_failed"; error: unknown };
+
+let draftPersistReleaseAcceptedDraft: typeof releaseAcceptedDraftDurably =
+  releaseAcceptedDraftDurably;
+
+/** Test seam for the durable raw CAS; production uses the real backing bytes. */
+export function __setDraftPersistReleaseAcceptedDraftForTests(
+  release: typeof releaseAcceptedDraftDurably | null,
+): void {
+  draftPersistReleaseAcceptedDraft = release ?? releaseAcceptedDraftDurably;
+}
+
+/**
+ * Accepted cleanup is a durable CAS against the raw candidate envelope. The
+ * preserving-storage flush/hydration wait stays outside the raw lock; inside
+ * it, re-read the peer-visible bytes and replace only the matching record.
+ */
+async function releaseAcceptedDraftDurably(input: {
+  draftKey: string;
+  expectedVersion: number;
+  expectedDraftOccurrenceKey: string;
+  expectedSubmissionCheckpointId: string;
+  expectedInput: DraftInput;
+  now: number;
+}): Promise<DurableAcceptedRelease> {
+  try {
+    await flushDraftPersistStorageOrThrow();
+    return await withCandidateDraftRawWriteLock(async (): Promise<DurableAcceptedRelease> => {
+      const raw = await AsyncStorage.getItem(DRAFT_PERSISTENCE_KEY);
+      if (raw === null) return { status: "changed", raw };
+      const envelope = parsePersistedDraftEnvelope(raw);
+      if (!envelope) throw new Error("The current draft envelope could not be read.");
+
+      const outcome = releaseAcceptedDraftRecord({
+        ...input,
+        record: envelope.state.drafts[input.draftKey],
+      });
+      if (outcome.status === "changed") return { status: "changed", raw };
+
+      const nextRaw = JSON.stringify({
+        ...envelope,
+        state: {
+          ...envelope.state,
+          drafts: { ...envelope.state.drafts, [input.draftKey]: outcome.record },
+        },
+      });
+      await AsyncStorage.setItem(DRAFT_PERSISTENCE_KEY, nextRaw);
+      if ((await AsyncStorage.getItem(DRAFT_PERSISTENCE_KEY)) !== nextRaw) {
+        throw new Error("The accepted draft cleanup could not be confirmed in storage.");
+      }
+      return { status: "released", raw: nextRaw, record: outcome.record };
+    });
+  } catch (error) {
+    return { status: "persistence_failed", error };
+  }
 }
 
 function createDraftRecord(input: {
@@ -1388,7 +1466,7 @@ export const useDraftStore = create<DraftStore>()(
         recordDraftHydrationMutation(draftKey, "updated");
         scheduleAttachmentGc();
         try {
-          await draftPersistFlushForFreshDraft();
+          await draftPersistFlushForDraftCas();
         } catch (error) {
           return { status: "persistence_failed", error };
         }
@@ -1401,6 +1479,43 @@ export const useDraftStore = create<DraftStore>()(
           return { status: "changed", snapshot: current };
         }
         return { status: "started", snapshot: startedSnapshot };
+      },
+
+      releaseAcceptedDraft: async (input): Promise<ReleaseAcceptedDraftResult> => {
+        const { draftKey } = input;
+        get().flushDraftText(draftKey);
+        const durable = await draftPersistReleaseAcceptedDraft({
+          ...input,
+          now: Date.now(),
+        });
+        if (durable.status === "persistence_failed") {
+          return durable;
+        }
+        const replacementBefore = get().textReplacementRequestByDraftKey[draftKey] ?? 0;
+        if (durable.raw) applyPersistedDraftStorageUpdate(durable.raw);
+        const current = get().drafts[draftKey];
+        if (durable.status === "changed") {
+          return { status: "changed", record: current };
+        }
+        if (
+          current?.lifecycle !== "sent" ||
+          current.version !== durable.record.version ||
+          current.draftOccurrenceKey !== durable.record.draftOccurrenceKey ||
+          current.submissionCheckpointId !== durable.record.submissionCheckpointId
+        ) {
+          return { status: "changed", record: current };
+        }
+        recordDraftHydrationMutation(draftKey, "updated");
+        scheduleAttachmentGc();
+        if ((get().textReplacementRequestByDraftKey[draftKey] ?? 0) === replacementBefore) {
+          set((state) => ({
+            textReplacementRequestByDraftKey: {
+              ...state.textReplacementRequestByDraftKey,
+              [draftKey]: (state.textReplacementRequestByDraftKey[draftKey] ?? 0) + 1,
+            },
+          }));
+        }
+        return { status: "released", record: current };
       },
 
       markDraftLifecycle: ({ draftKey, lifecycle }) => {
@@ -1593,7 +1708,9 @@ export const useDraftStore = create<DraftStore>()(
   ),
 );
 
-function parsePersistedDraftEnvelope(rawValue: string | null): DraftStoreState | null {
+function parsePersistedDraftEnvelope(
+  rawValue: string | null,
+): { version: number; state: DraftStoreState } | null {
   if (!rawValue) {
     return null;
   }
@@ -1613,7 +1730,9 @@ function parsePersistedDraftEnvelope(rawValue: string | null): DraftStoreState |
     return null;
   }
   const parsedState = DraftStoreStateSchema.safeParse(parsedEnvelope.state);
-  return parsedState.success ? parsedState.data : null;
+  return parsedState.success
+    ? { ...parsedEnvelope, version: DRAFT_STORE_VERSION, state: parsedState.data }
+    : null;
 }
 
 /**
@@ -1623,7 +1742,7 @@ function parsePersistedDraftEnvelope(rawValue: string | null): DraftStoreState |
  * merged after bootstrap; see the one-way import contract above.
  */
 export function applyPersistedDraftStorageUpdate(rawValue: string | null): boolean {
-  const incoming = parsePersistedDraftEnvelope(rawValue);
+  const incoming = parsePersistedDraftEnvelope(rawValue)?.state;
   if (!incoming) {
     return false;
   }

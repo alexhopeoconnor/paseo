@@ -2019,6 +2019,7 @@ export function NewWorkspaceScreen({
       clearDraft={chatDraft.clear}
       submissionBinding={chatDraft.submissionBinding}
       submissionSnapshot={chatDraft.submissionSnapshot}
+      isDraftHydrated={chatDraft.isHydrated}
       autoFocus
       autoFocusKey={launchFocusKey}
       onFocusInput={handleComposerFocusInput}

@@ -1,4 +1,5 @@
 import {
+  useAcceptedDraftCleanup,
   useSubmissionRecovery,
   type RecoveryInspectionState,
 } from "@/composer/submission/use-recovery";
@@ -1793,6 +1794,8 @@ interface ComposerProps {
   /** Optional persisted draft owner for durable submission recovery binding. */
   submissionBinding?: DraftSubmissionBinding;
   submissionSnapshot?: DraftSubmissionSnapshot | null;
+  /** False until the persisted draft has hydrated; recovery readiness waits. */
+  isDraftHydrated?: boolean;
   /** When true, auto-focuses the text input on web. */
   autoFocus?: boolean;
   /** Changing this value requests focus again while autoFocus remains true. */
@@ -2128,6 +2131,7 @@ function ComposerContentImpl({
   clearDraft,
   submissionBinding,
   submissionSnapshot = null,
+  isDraftHydrated = true,
   autoFocus = false,
   autoFocusKey,
   onFocusInput,
@@ -2412,6 +2416,28 @@ function ComposerContentImpl({
       }),
     [composerOwner, submissionRecoveryRecords, submissionSnapshot],
   );
+  const clearAcceptedInput = useCallback(() => {
+    messageInputRef.current?.replaceTextInternally("", { start: 0, end: 0 });
+    setSelectedAttachments([]);
+    setSendError(null);
+  }, [setSelectedAttachments]);
+  const reportAcceptedCleanupError = useCallback(() => {
+    setSendError("Paseo could not save the cleared draft. Reload to check it again.");
+  }, []);
+  const acceptedCleanup = useAcceptedDraftCleanup({
+    ownerEpoch: composerOwner.epoch,
+    binding: submissionBinding,
+    snapshot: submissionSnapshot,
+    record: boundSubmissionRecovery,
+    canInspect:
+      isDraftHydrated && recoveryInspectionState === "ready" && !isExecutingSubmissionCheckpoint,
+    onCleared: clearAcceptedInput,
+    onStorageError: reportAcceptedCleanupError,
+  });
+  const acceptedCleanupPending = acceptedCleanup === "loading";
+  const acceptedCleanupPendingRef = useRef(acceptedCleanupPending);
+  acceptedCleanupPendingRef.current = acceptedCleanupPending;
+
   const occurrenceSubmissionRecoveries = useMemo(
     () =>
       findOccurrenceSubmissionRecoveries({
@@ -2509,7 +2535,10 @@ function ComposerContentImpl({
     hasLatentSubmissionPresentation || (isPreparingSubmission && !hasOwnedDirectSubmission);
   sourceLockRef.current = isSourceLocked;
   const isComposerLocked =
-    resolveIsComposerLocked(submitBehavior, isSubmitLoading) || isSourceLocked;
+    resolveIsComposerLocked(submitBehavior, isSubmitLoading) ||
+    isSourceLocked ||
+    !isDraftHydrated ||
+    acceptedCleanupPending;
   const setUserInput = useCallback(
     (text: string) => {
       if (isSourceLocked) return;
@@ -2961,6 +2990,7 @@ function ComposerContentImpl({
       originalInput?: { text: string; selection: { start: number; end: number } },
       forceQueue = false,
     ) => {
+      if (acceptedCleanupPendingRef.current) return;
       const fullscreenExit = fullscreenSubmitExitRef.current;
       fullscreenSubmitExitRef.current = null;
       const restoreFullscreenForRecoveryBlock = () => {
@@ -5110,9 +5140,12 @@ function ComposerContentImpl({
   const githubEmptyText = githubSearchResultsQuery.isFetching
     ? t("composer.github.searching")
     : t("composer.github.noResults");
+  const recoveryStateForData = isDraftHydrated
+    ? (acceptedCleanup ?? recoveryInspectionState)
+    : "loading";
   const recoveryInspectionDataSet = useMemo(
-    () => (isWeb ? { submissionRecoveryState: recoveryInspectionState } : undefined),
-    [recoveryInspectionState],
+    () => (isWeb ? { submissionRecoveryState: recoveryStateForData } : undefined),
+    [recoveryStateForData],
   );
 
   const stagedSwitchBannerNode = useMemo(() => {

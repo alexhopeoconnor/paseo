@@ -478,6 +478,7 @@ export function WorkspaceSetupDialog() {
             clearDraft={chatDraft.clear}
             submissionBinding={chatDraft.submissionBinding}
             submissionSnapshot={chatDraft.submissionSnapshot}
+            isDraftHydrated={chatDraft.isHydrated}
             autoFocus
             commandDraft={composerState?.commandDraft}
             agentControls={agentControlsWithDisabled}

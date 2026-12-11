@@ -692,6 +692,7 @@ export function WorkspaceDraftComposer({
         clearDraft={draftInput.clear}
         submissionBinding={draftInput.submissionBinding}
         submissionSnapshot={draftInput.submissionSnapshot}
+        isDraftHydrated={draftInput.isHydrated}
         editingSession={editingSession}
         autoFocus={shouldAutoFocusWorkspaceDraftComposer({ isPaneFocused, isSubmitting })}
         autoFocusKey={String(draftInput.attachmentFocusRequestId)}

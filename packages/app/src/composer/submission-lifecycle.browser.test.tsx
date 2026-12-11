@@ -173,11 +173,12 @@ import { persistPastedTextAttachment } from "./pasted-text-attachment";
 import { useAgentInputDraft } from "./draft/input-draft";
 import {
   __setDraftPersistFlushForTests,
+  __setDraftPersistReleaseAcceptedDraftForTests,
   CANDIDATE_DRAFT_PERSISTENCE_KEY,
   LEGACY_DRAFT_PERSISTENCE_KEY,
   useDraftStore,
 } from "@/stores/draft-store";
-import { DRAFT_STORE_VERSION } from "@/stores/draft-store/state";
+import { DRAFT_STORE_VERSION, releaseAcceptedDraftRecord } from "@/stores/draft-store/state";
 import { selectAgentTurnPresentation, useSessionStore, type Agent } from "@/stores/session-store";
 import { useWorkspaceAttachmentsStore } from "@/attachments/workspace-attachments-store";
 import { i18n } from "@/i18n/i18next";
@@ -700,6 +701,7 @@ function PersistedDraftComposer({
       clearDraft={draft.clear}
       submissionBinding={draft.submissionBinding}
       submissionSnapshot={draft.submissionSnapshot}
+      isDraftHydrated={draft.isHydrated}
       {...(runtimeSubmit ? {} : { onSubmitMessage: onSubmit })}
       allowEmptySubmit={allowEmptySubmit}
       hasExternalContent={hasExternalContent}
@@ -1085,6 +1087,7 @@ beforeEach(() => {
 afterEach(() => {
   __setSubmissionRecoveryStoreForTests(null);
   __setAttachmentStoreForTests(null);
+  __setDraftPersistReleaseAcceptedDraftForTests(null);
   for (const entry of mounted.splice(0)) {
     act(() => entry.root.unmount());
     entry.container.remove();
@@ -4854,19 +4857,24 @@ describe("Composer submission lifecycle", () => {
     ).toHaveLength(1);
   });
 
-  it("keeps a bound accepted snapshot settled across a failed draft-clear flush and reload", async () => {
+  it("releases a bound accepted agent message after reload without replaying it", async () => {
     const recoveryStore = createRecoveryStore({ putGate: Promise.resolve(), onPut: () => {} });
     __setSubmissionRecoveryStoreForTests(recoveryStore);
+    makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const sendAgentMessage = vi.fn(async () => undefined);
+    hostRuntimeTestState.client = { sendAgentMessage };
+    hostRuntimeTestState.isConnected = true;
     const originalText = "accepted before draft cleanup";
     const draftKey = "test:accepted-checkpoint-after-clear-flush-failure";
     useDraftStore
       .getState()
       .saveDraftInput({ draftKey, draft: { text: originalText, attachments: [] } });
-    const initialSubmit = vi.fn(async () => undefined);
     const firstComposer = mountComposer();
     // Provider acceptance is authoritative. Only the subsequent local cleanup
     // barrier fails, leaving the durable checkpoint binding for the simulated
-    // reload below.
+    // reload below. The accepted release's raw write is held so readiness is
+    // observable while the durable CAS is still in flight.
     flushDraftPersistStorageOrThrowMock.mockResolvedValueOnce(undefined);
     flushDraftPersistStorageOrThrowMock.mockRejectedValueOnce(
       new Error("draft clear storage unavailable"),
@@ -4875,12 +4883,16 @@ describe("Composer submission lifecycle", () => {
       agentId: "agent-a",
       source: createTextSource(""),
       persistedDraftKey: draftKey,
-      onSubmit: initialSubmit,
+      onSubmit: vi.fn(async () => undefined),
+      runtimeSubmit: true,
     });
     await settleReact();
-
-    act(() => submitButton(firstComposer.container).click());
-    await waitForReact(() => initialSubmit.mock.calls.length === 1);
+    const firstTextarea = firstComposer.container.querySelector("textarea");
+    if (!(firstTextarea instanceof HTMLTextAreaElement)) {
+      throw new Error("composer textarea not found");
+    }
+    await queueWithKeyboard(firstTextarea);
+    await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
     await waitForReact(() => useDraftStore.getState().drafts[draftKey]?.lifecycle === "sent");
     const sentRecord = useDraftStore.getState().drafts[draftKey];
     if (!sentRecord?.submissionCheckpointId) {
@@ -4903,42 +4915,191 @@ describe("Composer submission lifecycle", () => {
     act(() => {
       useDraftStore.setState({ drafts: reloadedDrafts });
     });
-    const reloadedSubmit = vi.fn(async () => undefined);
+    const releaseGate = createDeferred<void>();
+    __setDraftPersistReleaseAcceptedDraftForTests(async (input) => {
+      await releaseGate.promise;
+      const state = useDraftStore.getState();
+      const outcome = releaseAcceptedDraftRecord({
+        record: state.drafts[input.draftKey],
+        expectedVersion: input.expectedVersion,
+        expectedDraftOccurrenceKey: input.expectedDraftOccurrenceKey,
+        expectedSubmissionCheckpointId: input.expectedSubmissionCheckpointId,
+        expectedInput: input.expectedInput,
+        now: Date.now(),
+      });
+      if (outcome.status !== "released") return { status: "changed", raw: null };
+      return {
+        status: "released",
+        raw: JSON.stringify({
+          version: DRAFT_STORE_VERSION,
+          state: {
+            drafts: { ...state.drafts, [input.draftKey]: outcome.record },
+            createModalDraft: state.createModalDraft,
+          },
+        }),
+        record: outcome.record,
+      };
+    });
     const reloadedComposer = mountComposer();
     reloadedComposer.render({
       agentId: "agent-a",
       source: createTextSource(""),
       persistedDraftKey: draftKey,
-      onSubmit: reloadedSubmit,
+      onSubmit: vi.fn(async () => undefined),
+      runtimeSubmit: true,
     });
     await settleReact();
+    await waitForReact(
+      () =>
+        reloadedComposer.container
+          .querySelector('[data-testid="composer-root"]')
+          ?.getAttribute("data-submission-recovery-state") === "loading",
+    );
+    expect(useDraftStore.getState().drafts[draftKey]).toMatchObject({
+      lifecycle: "active",
+      input: { text: originalText, attachments: [] },
+      submissionCheckpointId: sentRecord.submissionCheckpointId,
+      draftOccurrenceKey: sentRecord.draftOccurrenceKey,
+    });
+    expect(reloadedComposer.container.querySelector("textarea")?.value).toBe(originalText);
+    expect(sendAgentMessage).toHaveBeenCalledTimes(1);
 
-    expect(
-      reloadedComposer.container.querySelectorAll(
-        '[data-testid="composer-submission-needs-review"]',
-      ),
-    ).toHaveLength(1);
-    act(() => submitButton(reloadedComposer.container).click());
+    releaseGate.resolve();
     await settleReact();
-    expect(reloadedSubmit).not.toHaveBeenCalled();
-    expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(originalText);
+    await waitForReact(
+      () =>
+        reloadedComposer.container
+          .querySelector('[data-testid="composer-root"]')
+          ?.getAttribute("data-submission-recovery-state") === "ready" &&
+        reloadedComposer.container.querySelector("textarea")?.value === "",
+    );
 
-    // A genuine edit detaches the checkpoint before the after-paint
-    // publication. Returning to the same bytes never rebinds it.
-    replaceInputText(reloadedComposer.container, `${originalText} detour`);
-    await settleReact();
-    expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
-    replaceInputText(reloadedComposer.container, originalText);
-    await settleReact();
-    expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
+    expect(sendAgentMessage).toHaveBeenCalledTimes(1);
+    expect(useDraftStore.getState().getDraftInput(draftKey)).toBeUndefined();
+    expect(useDraftStore.getState().drafts[draftKey]).toMatchObject({
+      lifecycle: "sent",
+      input: { text: "", attachments: [] },
+      submissionCheckpointId: sentRecord.submissionCheckpointId,
+      draftOccurrenceKey: sentRecord.draftOccurrenceKey,
+    });
     expect(
       reloadedComposer.container.querySelectorAll(
         '[data-testid="composer-submission-needs-review"]',
       ),
     ).toHaveLength(0);
-    act(() => submitButton(reloadedComposer.container).click());
-    await waitForReact(() => reloadedSubmit.mock.calls.length === 1);
-    expect(reloadedSubmit).toHaveBeenCalledWith(expect.objectContaining({ text: originalText }));
+    expect(
+      (await recoveryStore.list()).find((record) => record.id === sentRecord.submissionCheckpointId)
+        ?.state,
+    ).toBe("settled");
+
+    // The release is a fresh occurrence. Retyping sends exactly once and does
+    // not reclaim the accepted attempt.
+    replaceInputText(reloadedComposer.container, originalText);
+    await settleReact();
+    const releasedOccurrence = sentRecord.draftOccurrenceKey;
+    expect(useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey).not.toBe(
+      releasedOccurrence,
+    );
+    const reloadedTextarea = reloadedComposer.container.querySelector("textarea");
+    if (!(reloadedTextarea instanceof HTMLTextAreaElement)) {
+      throw new Error("reloaded composer textarea not found");
+    }
+    await queueWithKeyboard(reloadedTextarea);
+    await waitForReact(() => sendAgentMessage.mock.calls.length === 2);
+    useSessionStore.getState().clearSession("server");
+  });
+
+  it("retains and blocks a bound accepted agent message when its durable release fails", async () => {
+    const recoveryStore = createRecoveryStore({ putGate: Promise.resolve(), onPut: () => {} });
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
+    makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const sendAgentMessage = vi.fn(async () => undefined);
+    hostRuntimeTestState.client = { sendAgentMessage };
+    hostRuntimeTestState.isConnected = true;
+    const originalText = "accepted before draft cleanup";
+    const draftKey = "test:accepted-release-persistence-failure";
+    useDraftStore
+      .getState()
+      .saveDraftInput({ draftKey, draft: { text: originalText, attachments: [] } });
+    const firstComposer = mountComposer();
+    flushDraftPersistStorageOrThrowMock.mockResolvedValueOnce(undefined);
+    flushDraftPersistStorageOrThrowMock.mockRejectedValueOnce(
+      new Error("draft clear storage unavailable"),
+    );
+    firstComposer.render({
+      agentId: "agent-a",
+      source: createTextSource(""),
+      persistedDraftKey: draftKey,
+      onSubmit: vi.fn(async () => undefined),
+      runtimeSubmit: true,
+    });
+    await settleReact();
+    const firstTextarea = firstComposer.container.querySelector("textarea");
+    if (!(firstTextarea instanceof HTMLTextAreaElement)) {
+      throw new Error("composer textarea not found");
+    }
+    await queueWithKeyboard(firstTextarea);
+    await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
+    await waitForReact(() => useDraftStore.getState().drafts[draftKey]?.lifecycle === "sent");
+    const sentRecord = useDraftStore.getState().drafts[draftKey];
+    if (!sentRecord?.submissionCheckpointId) {
+      throw new Error("Expected accepted draft checkpoint binding");
+    }
+    disposeComposer(firstComposer);
+    act(() => {
+      useDraftStore.setState({
+        drafts: {
+          ...useDraftStore.getState().drafts,
+          [draftKey]: {
+            ...sentRecord,
+            input: { text: originalText, attachments: [] },
+            lifecycle: "active" as const,
+            version: sentRecord.version + 1,
+          },
+        },
+      });
+    });
+    __setDraftPersistReleaseAcceptedDraftForTests(async () => ({
+      status: "persistence_failed",
+      error: new Error("release storage unavailable"),
+    }));
+    const reloadedComposer = mountComposer();
+    reloadedComposer.render({
+      agentId: "agent-a",
+      source: createTextSource(""),
+      persistedDraftKey: draftKey,
+      onSubmit: vi.fn(async () => undefined),
+      runtimeSubmit: true,
+    });
+    await settleReact();
+    await waitForReact(
+      () =>
+        reloadedComposer.container
+          .querySelector('[data-testid="composer-root"]')
+          ?.getAttribute("data-submission-recovery-state") === "error",
+    );
+
+    expect(useDraftStore.getState().drafts[draftKey]).toMatchObject({
+      lifecycle: "active",
+      input: { text: originalText, attachments: [] },
+      submissionCheckpointId: sentRecord.submissionCheckpointId,
+      draftOccurrenceKey: sentRecord.draftOccurrenceKey,
+    });
+    expect(reloadedComposer.container.querySelector("textarea")?.value).toBe(originalText);
+    expect(
+      reloadedComposer.container.querySelectorAll(
+        '[data-testid="composer-submission-needs-review"]',
+      ),
+    ).toHaveLength(1);
+    expect(sendAgentMessage).toHaveBeenCalledTimes(1);
+    const reloadedTextarea = reloadedComposer.container.querySelector("textarea");
+    if (reloadedTextarea instanceof HTMLTextAreaElement) {
+      await queueWithKeyboard(reloadedTextarea);
+    }
+    await settleReact();
+    expect(sendAgentMessage).toHaveBeenCalledTimes(1);
+    useSessionStore.getState().clearSession("server");
   });
 
   it("keeps a successful file upload singular when its draft-reference flush fails", async () => {

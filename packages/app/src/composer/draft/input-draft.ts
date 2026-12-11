@@ -28,6 +28,7 @@ import {
   type DraftInput,
   type DraftSubmissionRestoreSnapshot,
   type DraftSubmissionSnapshot,
+  type ReleaseAcceptedDraftResult,
   type StartFreshDraftResult,
 } from "@/stores/draft-store";
 import { useShallow } from "zustand/shallow";
@@ -120,6 +121,7 @@ export interface DraftSubmissionBinding {
     draft: { text: string; attachments: UserComposerAttachment[] };
   }) => DraftSubmissionSnapshot | null;
   detach: (snapshot: DraftSubmissionSnapshot) => boolean;
+  releaseAccepted: (snapshot: DraftSubmissionSnapshot) => Promise<ReleaseAcceptedDraftResult>;
 }
 
 export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDraft {
@@ -360,6 +362,18 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
           draftKey,
           expectedVersion: snapshot.version,
           submissionCheckpointId: snapshot.submissionCheckpointId,
+        });
+      },
+      releaseAccepted: (snapshot) => {
+        if (snapshot.draftKey !== draftKey || !snapshot.submissionCheckpointId) {
+          return Promise.resolve({ status: "changed", record: undefined });
+        }
+        return useDraftStore.getState().releaseAcceptedDraft({
+          draftKey,
+          expectedVersion: snapshot.version,
+          expectedDraftOccurrenceKey: snapshot.draftOccurrenceKey,
+          expectedSubmissionCheckpointId: snapshot.submissionCheckpointId,
+          expectedInput: snapshot.input,
         });
       },
     }),

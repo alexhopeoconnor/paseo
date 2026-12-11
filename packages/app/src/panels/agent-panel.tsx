@@ -2158,6 +2158,7 @@ function AgentComposer({
         clearDraft={agentInputDraft.clear}
         submissionBinding={agentInputDraft.submissionBinding}
         submissionSnapshot={agentInputDraft.submissionSnapshot}
+        isDraftHydrated={agentInputDraft.isHydrated}
         editingSession={editingSession}
         autoFocus={autoFocus}
         autoFocusKey={String(agentInputDraft.attachmentFocusRequestId)}

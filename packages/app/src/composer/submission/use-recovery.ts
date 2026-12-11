@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { DraftSubmissionSnapshot } from "@/stores/draft-store";
+import { useDraftStore, type DraftSubmissionSnapshot } from "@/stores/draft-store";
+import type { DraftSubmissionBinding } from "@/composer/draft/input-draft";
 import { useAppVisible } from "@/hooks/use-app-visible";
 import { useHostFeature } from "@/runtime/host-features";
 import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import {
   getSubmissionRecoveryStore,
+  hasEquivalentOriginalDraftSnapshot,
   type SubmissionRecoveryOwnerScope,
   type SubmissionRecoveryRecord,
 } from "@/stores/workspace-draft-submission-recovery";
@@ -153,4 +155,100 @@ export function useSubmissionRecovery({
   }, [refresh]);
   const refreshCurrent = useCallback(() => currentRefresh.current(), []);
   return { records, state, refresh: refreshCurrent, inspectPendingDraft };
+}
+
+/** Complete an interrupted accepted send before exposing its consumed draft as editable. */
+export function useAcceptedDraftCleanup({
+  ownerEpoch,
+  binding,
+  snapshot,
+  record,
+  canInspect,
+  onCleared,
+  onStorageError,
+}: {
+  ownerEpoch: number;
+  binding?: DraftSubmissionBinding | null;
+  snapshot?: DraftSubmissionSnapshot | null;
+  record: SubmissionRecoveryRecord | null;
+  canInspect: boolean;
+  onCleared: () => void;
+  onStorageError: () => void;
+}): "loading" | "error" | null {
+  const eligible =
+    canInspect &&
+    binding &&
+    snapshot?.submissionCheckpointId &&
+    record?.id === snapshot.submissionCheckpointId &&
+    record.state === "settled" &&
+    record.submission.kind === "agent_message" &&
+    record.draftOccurrenceKey === snapshot.draftOccurrenceKey &&
+    hasEquivalentOriginalDraftSnapshot(record, snapshot.input);
+  const key = eligible
+    ? JSON.stringify([
+        ownerEpoch,
+        snapshot.draftKey,
+        snapshot.version,
+        snapshot.draftOccurrenceKey,
+        snapshot.submissionCheckpointId,
+      ])
+    : null;
+  const lastAttempt = useRef<string | null>(null);
+  const currentEpoch = useRef<number | null>(ownerEpoch);
+  const [operation, setOperation] = useState<{
+    key: string;
+    epoch: number;
+    status: RecoveryInspectionState;
+  } | null>(null);
+  useLayoutEffect(() => {
+    currentEpoch.current = ownerEpoch;
+    return () => {
+      currentEpoch.current = null;
+    };
+  }, [ownerEpoch]);
+
+  useEffect(() => {
+    if (
+      !key ||
+      !snapshot ||
+      !binding ||
+      lastAttempt.current === key ||
+      !binding.isCurrent(snapshot)
+    )
+      return;
+    lastAttempt.current = key;
+    const target = { key, epoch: ownerEpoch };
+    setOperation({ ...target, status: "loading" });
+    void (async () => {
+      const result = await binding.releaseAccepted(snapshot).catch((error: unknown) => ({
+        status: "persistence_failed" as const,
+        error,
+      }));
+      if (lastAttempt.current !== key || currentEpoch.current !== ownerEpoch) return;
+      if (result.status === "persistence_failed") {
+        if (binding.isCurrent(snapshot)) onStorageError();
+        setOperation({ ...target, status: "error" });
+        return;
+      }
+      const current = useDraftStore.getState().drafts[snapshot.draftKey];
+      if (
+        result.status === "released" &&
+        current?.lifecycle === "sent" &&
+        current.version === result.record.version &&
+        current.draftOccurrenceKey === snapshot.draftOccurrenceKey &&
+        current.submissionCheckpointId === snapshot.submissionCheckpointId
+      )
+        onCleared();
+      // A peer or newer occurrence may already own the draft. Only the old,
+      // still-bound snapshot needs to remain blocked after a lost compare-and-set.
+      setOperation({
+        ...target,
+        status: result.status === "changed" && binding.isCurrent(snapshot) ? "error" : "ready",
+      });
+    })();
+  }, [key, snapshot, binding, ownerEpoch, onCleared, onStorageError]);
+
+  if (operation?.epoch === ownerEpoch && operation.status === "loading") return "loading";
+  if (!key) return null;
+  return operation?.key === key && operation.status === "error" ? "error" : "loading";
 }
