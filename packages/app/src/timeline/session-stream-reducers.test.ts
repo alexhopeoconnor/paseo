@@ -4279,6 +4279,39 @@ describe("processAgentStreamEvent", () => {
 });
 
 describe("processAgentStreamEvents", () => {
+  it("keeps a pending live continuation distinct from the displayed tail during catch-up", () => {
+    const messageId = "assistant-catch-up";
+    const currentTail = [
+      { ...makeAssistantItem("Published prefix", messageId), messageId },
+      { ...makeAssistantItem("Prior continuation", messageId + ":segment:earlier"), messageId },
+    ];
+    const first = processAgentStreamEvents({
+      events: [makeStreamReducerEvent(makeAssistantTimelineEvent("Fresh", messageId), 153)],
+      currentTail,
+      currentHead: [],
+      currentCursor: undefined,
+      hasAuthoritativeBaseline: false,
+    });
+    const next = processAgentStreamEvents({
+      events: [makeStreamReducerEvent(makeAssistantTimelineEvent(" continuation", messageId), 154)],
+      currentTail: first.tail,
+      currentHead: first.head,
+      currentCursor: undefined,
+      hasAuthoritativeBaseline: false,
+    });
+    expect(next.tail).toBe(currentTail);
+    expect(first.head).toHaveLength(1);
+    expect(next.head).toHaveLength(1);
+    expect(next.head[0]).toMatchObject({
+      id: first.head[0]!.id,
+      messageId,
+      text: "Fresh continuation",
+      timelineCursor: { epoch: "epoch-1", anchorSeq: 153, seq: 154 },
+    });
+    const ids = [...next.tail, ...next.head].map((row) => row.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
   it("keeps a live reply in one row across a steer", () => {
     const live = receiveSteer();
     const result = processAgentStreamEvents({

@@ -2081,6 +2081,9 @@ export function processAgentStreamEvent(
       const overlay = reduceStreamUpdate(currentHead, event, timestamp, {
         source: "live",
         timelineCursor,
+        // A catch-up can leave a displayed tail beneath the live overlay.
+        // Consult its row IDs only when allocating a new assistant segment.
+        reservedItemIds: { has: (id) => currentTail.some((item) => item.id === id) },
       });
       streamResult = {
         tail: currentTail,

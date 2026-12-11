@@ -3209,7 +3209,7 @@ describe("Composer submission lifecycle", () => {
     }
   });
 
-  it("keeps a bound draft blocked when its checkpoint belongs to another composer scope", async () => {
+  it("blocks submission but allows a fresh draft without dismissing a different workspace’s reminder", async () => {
     const checkpointId = "bound-checkpoint-in-other-workspace";
     const foreignRecord = createSubmissionRecoveryRecord({
       id: checkpointId,
@@ -3234,14 +3234,14 @@ describe("Composer submission lifecycle", () => {
     });
     const onPut = vi.fn();
     const onClaim = vi.fn();
-    __setSubmissionRecoveryStoreForTests(
-      createRecoveryStore({
-        putGate: Promise.resolve(),
-        onPut,
-        onClaim,
-        initialRecords: [foreignRecord],
-      }),
-    );
+    const recoveryStore = createRecoveryStore({
+      putGate: Promise.resolve(),
+      onPut,
+      onClaim,
+      initialRecords: [foreignRecord],
+    });
+    const dismiss = vi.spyOn(recoveryStore, "dismiss");
+    __setSubmissionRecoveryStoreForTests(recoveryStore);
     const draftKey = "test:bound-checkpoint-in-other-workspace";
     useDraftStore.getState().saveDraftInput({
       draftKey,
@@ -3281,6 +3281,19 @@ describe("Composer submission lifecycle", () => {
 
     expect(onPut).not.toHaveBeenCalled();
     expect(onClaim).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+    const notice = composer.container.querySelector(
+      '[data-testid="composer-submission-checkpoint-unresolved"]',
+    );
+    const fresh = [...(notice?.querySelectorAll("button") ?? [])].find(
+      (button) => button.textContent === "Start a fresh draft",
+    );
+    if (!fresh) throw new Error("Expected a fresh draft action");
+    act(() => fresh.click());
+    await waitForReact(() => composer.container.querySelector("textarea")?.value === "");
+    expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
+    expect(await recoveryStore.get(checkpointId)).toEqual(foreignRecord);
+    expect(dismiss).not.toHaveBeenCalled();
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
@@ -3359,8 +3372,7 @@ describe("Composer submission lifecycle", () => {
       attachments: [],
     });
     expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
-    expect(requestedIds).toContain(checkpointId);
-    expect(requestedIds.every((id) => typeof id === "string")).toBe(true);
+    expect(requestedIds).toEqual([]);
     expect(
       composer.container.querySelectorAll(
         '[data-testid="composer-submission-checkpoint-unresolved"]',

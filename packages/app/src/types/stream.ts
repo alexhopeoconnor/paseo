@@ -55,12 +55,14 @@ function createUniqueTimelineId(
   return `${base}_${suffixSeed.toString(36)}`;
 }
 
+type ReservedItemIds = Pick<ReadonlySet<string>, "has">;
+
 function createAssistantItemId(
   state: StreamItem[],
   messageId: string | undefined,
   text: string,
   timestamp: Date,
-  reservedItemIds?: ReadonlySet<string>,
+  reservedItemIds?: ReservedItemIds,
 ): string {
   if (!messageId) {
     return createUniqueTimelineId(state, "assistant", text, timestamp);
@@ -1149,7 +1151,7 @@ export type StreamUpdateSource = "live" | "canonical";
 
 interface StreamUpdateOptions {
   source?: StreamUpdateSource;
-  reservedItemIds?: ReadonlySet<string>;
+  reservedItemIds?: ReservedItemIds;
   timelineCursor?: TimelinePosition;
 }
 
@@ -1246,7 +1248,7 @@ function appendAssistantMessage(
   timestamp: Date,
   source: StreamUpdateSource,
   messageId?: string,
-  reservedItemIds?: ReadonlySet<string>,
+  reservedItemIds?: ReservedItemIds,
   timelineCursor?: TimelinePosition,
   turnId?: string,
 ): StreamItem[] {
@@ -1924,7 +1926,7 @@ function reduceTimelineEvent(
   event: Extract<AgentStreamEventPayload, { type: "timeline" }>,
   timestamp: Date,
   source: StreamUpdateSource,
-  reservedItemIds?: ReadonlySet<string>,
+  reservedItemIds?: ReservedItemIds,
   timelineCursor?: TimelinePosition,
 ): StreamItem[] {
   const item = event.item;

@@ -2126,7 +2126,7 @@ async function runForkComposerCheckpointSmoke({
     });
     const composerPage = await webBrowser.newPage();
     state.composerPage = composerPage;
-    state.artifactPage = state.artifactPage ?? composerPage;
+    state.artifactPage = composerPage;
     composerPage.on("pageerror", (error) =>
       stderr.push(`Composer browser renderer: ${error.stack ?? error}\n`),
     );

@@ -10,7 +10,7 @@ import {
 import type { ComposerTextSource } from "./text-source";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { DraftSubmissionBinding } from "./draft/input-draft";
-import type { DraftSubmissionRestoreSnapshot, DraftSubmissionSnapshot } from "@/stores/draft-store";
+import type { DraftSubmissionSnapshot } from "@/stores/draft-store";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { useStore } from "zustand";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
@@ -1183,27 +1183,6 @@ function UnresolvedSubmissionCheckpointNotice({
   );
 }
 
-function collectPreviousSubmissionIds(input: {
-  dismissRecordId: string | undefined;
-  inspectorRecord: SubmissionRecoveryRecord | null;
-  expected: DraftSubmissionRestoreSnapshot;
-  records: readonly SubmissionRecoveryRecord[];
-}): Set<string> {
-  const ids = new Set<string>();
-  if (input.dismissRecordId) ids.add(input.dismissRecordId);
-  if (input.inspectorRecord) ids.add(input.inspectorRecord.id);
-  if (input.expected.submissionCheckpointId) ids.add(input.expected.submissionCheckpointId);
-  for (const record of input.records) {
-    if (
-      record.id === input.expected.submissionCheckpointId ||
-      record.draftOccurrenceKey === input.expected.draftOccurrenceKey
-    ) {
-      ids.add(record.id);
-    }
-  }
-  return ids;
-}
-
 function renderSubmissionRecoveryAttachments(input: {
   reviewableSubmissions: readonly SubmissionRecoveryRecord[];
   historicalSubmissionCount: number;
@@ -2363,19 +2342,6 @@ function ComposerContentImpl({
     boundCheckpointId: recoveryRestoreSnapshot?.submissionCheckpointId ?? null,
     boundDraftOccurrenceKey: recoveryRestoreSnapshot?.draftOccurrenceKey ?? null,
   });
-  const [submissionRecoveryInspectorTarget, setSubmissionRecoveryInspectorTarget] =
-    useState<SubmissionRecoveryRecord | null>(null);
-  const [submissionRecoveryHistoryOpen, setSubmissionRecoveryHistoryOpen] = useState(false);
-  const submissionRecoveryInspectorRecord = useMemo(() => {
-    const target = submissionRecoveryInspectorTarget;
-    if (!target) return null;
-    return submissionRecoveryRecords.find((record) => record.id === target.id) ?? target;
-  }, [submissionRecoveryInspectorTarget, submissionRecoveryRecords]);
-  const submissionRecoveryInspectorRef = useRef<SubmissionRecoveryRecord | null>(null);
-  submissionRecoveryInspectorRef.current = submissionRecoveryInspectorRecord;
-  const inspectorCanStartFresh = Boolean(submissionRecoveryInspectorRecord && submissionBinding);
-  const attachButtonRef = useRef<View | null>(null);
-  const messageInputRef = useRef<MessageInputRef>(null);
   const composerOwnerIdentity = createComposerOwnerIdentity({
     serverId,
     agentId,
@@ -2393,6 +2359,17 @@ function ComposerContentImpl({
     };
   }
   const composerOwner = composerOwnerRef.current;
+  const [submissionRecoveryInspectorTarget, setSubmissionRecoveryInspectorTarget] =
+    useState<SubmissionRecoveryRecord | null>(null);
+  const [submissionRecoveryHistoryOpen, setSubmissionRecoveryHistoryOpen] = useState(false);
+  const submissionRecoveryInspectorRecord = useMemo(() => {
+    const target = submissionRecoveryInspectorTarget;
+    if (!target || !matchesComposerOwner(target, composerOwner)) return null;
+    return submissionRecoveryRecords.find((record) => record.id === target.id) ?? target;
+  }, [composerOwner, submissionRecoveryInspectorTarget, submissionRecoveryRecords]);
+  const inspectorCanStartFresh = Boolean(submissionRecoveryInspectorRecord && submissionBinding);
+  const attachButtonRef = useRef<View | null>(null);
+  const messageInputRef = useRef<MessageInputRef>(null);
   const fullscreenSubmitExitRef = useRef<{
     owner: ComposerOwnerSnapshot;
     session: typeof editingSession;
@@ -4111,6 +4088,7 @@ function ComposerContentImpl({
 
   const handleDismissSubmissionRecovery = useCallback(
     async (record: SubmissionRecoveryRecord) => {
+      if (!matchesComposerOwner(record, composerOwner)) return;
       try {
         const result = await getSubmissionRecoveryStore().dismiss({
           id: record.id,
@@ -4118,6 +4096,7 @@ function ComposerContentImpl({
           expectedClientMessageId: record.clientMessageId,
           now: Date.now(),
         });
+        if (composerOwnerRef.current !== composerOwner) return;
         if (result.status === "changed") {
           setSubmissionRecoveryInspectorTarget(result.record);
           setSendError("The previous submission changed. Review its latest status.");
@@ -4127,10 +4106,11 @@ function ComposerContentImpl({
         }
         await refreshReviewableSubmissions();
       } catch (error) {
+        if (composerOwnerRef.current !== composerOwner) return;
         setSendError(error instanceof Error ? error.message : "Could not dismiss the reminder.");
       }
     },
-    [refreshReviewableSubmissions],
+    [composerOwner, refreshReviewableSubmissions],
   );
 
   const applyFreshDraftToComposer = useCallback(
@@ -4149,12 +4129,6 @@ function ComposerContentImpl({
   const handleStartFresh = useCallback(
     async (dismissRecord?: SubmissionRecoveryRecord) => {
       if (!submissionBinding) return;
-      // This callback is also exposed through press handlers. Only an exact
-      // recovery record may name evidence to dismiss; never a press event.
-      const dismissRecordId =
-        typeof dismissRecord?.id === "string" && dismissRecord.id.length > 0
-          ? dismissRecord.id
-          : undefined;
       const owner = composerOwner;
       // Capture the exact durable occurrence at click time. The store CAS, not a
       // render-time memo, decides whether this attempt still owns the draft.
@@ -4180,18 +4154,21 @@ function ComposerContentImpl({
         );
         return;
       }
-      const previousIds = collectPreviousSubmissionIds({
-        dismissRecordId,
-        inspectorRecord: submissionRecoveryInspectorRef.current,
-        expected,
-        records: submissionRecoveryRecords,
-      });
-      if (previousIds.size > 0) {
+      // A draft can retain a checkpoint ID from another workspace. Only an
+      // inspected record from this owner can authorize a reminder change.
+      const previousRecords = submissionRecoveryRecords.filter(
+        (record) =>
+          matchesComposerOwner(record, owner) &&
+          record.dismissedAt === undefined &&
+          (record.id === dismissRecord?.id ||
+            record.id === expected.submissionCheckpointId ||
+            (expected.draftOccurrenceKey != null &&
+              record.draftOccurrenceKey === expected.draftOccurrenceKey)),
+      );
+      if (previousRecords.length > 0) {
         await Promise.all(
-          [...previousIds].map(async (id) => {
+          previousRecords.map(async (current) => {
             try {
-              const current = await getSubmissionRecoveryStore().get(id);
-              if (!current || current.dismissedAt !== undefined) return;
               await getSubmissionRecoveryStore().dismiss({
                 id: current.id,
                 expectedRevision: current.revision,
