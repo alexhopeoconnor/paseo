@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { DraftSubmissionSnapshot } from "@/stores/draft-store";
 import { useAppVisible } from "@/hooks/use-app-visible";
 import { useHostFeature } from "@/runtime/host-features";
 import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
@@ -35,14 +36,36 @@ export function useSubmissionRecovery({
   const invalidateInspection = useCallback(() => {
     epoch.current += 1;
   }, []);
+  const read = useCallback(
+    (checkpointId?: string | null, occurrenceKey?: string | null) =>
+      getSubmissionRecoveryStore().inspectOwner(
+        { serverId, agentId, workspaceId, cwd },
+        {
+          ...(checkpointId ? { includeIds: [checkpointId] } : {}),
+          ...(occurrenceKey ? { includeDraftOccurrenceKey: occurrenceKey } : {}),
+        },
+      ),
+    [agentId, cwd, serverId, workspaceId],
+  );
+  // A new occurrence can reach the submit handler before its display query
+  // finishes. Resolve the explicit gesture against that exact draft.
+  const inspectPendingDraft = useCallback(
+    (snapshot: DraftSubmissionSnapshot | null) => {
+      if (!snapshot) return null;
+      if (
+        state !== "loading" &&
+        (boundCheckpointId ?? null) === (snapshot.submissionCheckpointId ?? null) &&
+        boundDraftOccurrenceKey === snapshot.draftOccurrenceKey
+      )
+        return null;
+      return read(snapshot.submissionCheckpointId, snapshot.draftOccurrenceKey).catch(() => null);
+    },
+    [boundCheckpointId, boundDraftOccurrenceKey, read, state],
+  );
   const refresh = useCallback(async () => {
     const reading = ++epoch.current;
     try {
-      const scope = { serverId, agentId, workspaceId, cwd };
-      const result = await getSubmissionRecoveryStore().inspectOwner(scope, {
-        ...(boundCheckpointId ? { includeIds: [boundCheckpointId] } : {}),
-        ...(boundDraftOccurrenceKey ? { includeDraftOccurrenceKey: boundDraftOccurrenceKey } : {}),
-      });
+      const result = await read(boundCheckpointId, boundDraftOccurrenceKey);
       if (epoch.current !== reading) return;
       setRecords(result.records);
       setState("ready");
@@ -51,7 +74,7 @@ export function useSubmissionRecovery({
       console.warn("[Composer] Could not read saved submissions", error);
       setState("error");
     }
-  }, [agentId, boundCheckpointId, boundDraftOccurrenceKey, cwd, serverId, workspaceId]);
+  }, [boundCheckpointId, boundDraftOccurrenceKey, read]);
 
   useEffect(() => {
     setRecords([]);
@@ -122,5 +145,5 @@ export function useSubmissionRecovery({
     };
   }, [agentId, canInspect, client, connected, records, refresh, serverId, visible]);
 
-  return { records, state, refresh };
+  return { records, state, refresh, inspectPendingDraft };
 }

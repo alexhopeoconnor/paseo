@@ -2334,6 +2334,7 @@ function ComposerContentImpl({
     records: submissionRecoveryRecords,
     state: recoveryInspectionState,
     refresh: refreshReviewableSubmissions,
+    inspectPendingDraft,
   } = useSubmissionRecovery({
     serverId,
     agentId,
@@ -3045,11 +3046,36 @@ function ComposerContentImpl({
         draftId: onSubmitMessage ? agentId : null,
         cwd,
       });
+      const inspectDraftForSend = (snapshot: DraftSubmissionSnapshot | null) => {
+        const pending = inspectPendingDraft(snapshot);
+        if (!snapshot || !pending)
+          return { inspectionState: recoveryInspectionState, records: submissionRecoveryRecords };
+        return pending.then((inspection) => {
+          submissionBinding?.flushAfterPaint();
+          if (
+            composerOwnerRef.current !== composerOwner ||
+            !messageInputRef.current ||
+            !submissionBinding?.isCurrent(snapshot) ||
+            !hasCurrentWorkspaceAttachmentSnapshot()
+          )
+            return null;
+          if (!inspection) {
+            restoreFullscreenForRecoveryBlock();
+            setSendError(
+              "Could not check previous submissions. Your draft is still in the composer. Try again.",
+            );
+            return null;
+          }
+          return { inspectionState: "ready" as const, records: inspection.records };
+        });
+      };
+      const read = inspectDraftForSend(draftSnapshot);
+      const inspection = read instanceof Promise ? await read : read;
       if (
+        !inspection ||
         rejectComposerSubmissionBeforePresentation({
-          inspectionState: recoveryInspectionState,
+          ...inspection,
           snapshot: draftSnapshot,
-          records: submissionRecoveryRecords,
           owner: composerOwner,
           session: useSessionStore.getState().sessions[serverId],
           agentId,
@@ -3843,6 +3869,7 @@ function ComposerContentImpl({
       hasExternalContent,
       isAgentRunning,
       recoveryInspectionState,
+      inspectPendingDraft,
       agentId,
       agentState.model,
       agentState.provider,

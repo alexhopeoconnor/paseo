@@ -3113,6 +3113,86 @@ describe("Composer submission lifecycle", () => {
     expect(reservedRecords[1]?.clientMessageId).not.toBe(reservedRecords[0]?.clientMessageId);
   });
 
+  it.each(["unchanged", "edited", "unmounted", "accepted", "read-error"] as const)(
+    "checks a new occurrence before honoring one explicit send (%s)",
+    async (action) => {
+      const gate = createDeferred<void>();
+      const onPut = vi.fn();
+      const onSubmit = vi.fn(async () => undefined);
+      const store = createRecoveryStore({ putGate: Promise.resolve(), onPut });
+      const inspect = store.inspectOwner.bind(store);
+      vi.spyOn(store, "inspectOwner").mockImplementation(async (scope, options) => {
+        const occurrence = options?.includeDraftOccurrenceKey;
+        if (!occurrence) return inspect(scope, options);
+        await gate.promise;
+        if (action === "read-error") throw new Error("draft inspection failed");
+        if (action === "accepted") {
+          const record = createSubmissionRecoveryRecord({
+            id: "known-attempt",
+            clientMessageId: "known-message",
+            draftOccurrenceKey: occurrence,
+            originalDraft: {
+              ownerKey: "server:agent-a",
+              text: "original",
+              attachments: [],
+              selection: { start: 0, end: 0 },
+            },
+            submission: {
+              ...scope,
+              kind: "agent_message",
+              draftId: null,
+              text: "original",
+              attachments: [],
+            },
+          });
+          return { records: [{ ...record, state: "settled", acceptedAt: 100 }], unreadable: [] };
+        }
+        return inspect(scope, options);
+      });
+      __setSubmissionRecoveryStoreForTests(store);
+      const draftKey = "test:immediate-submit-" + action;
+      const composer = mountComposer();
+      composer.render({
+        agentId: "agent-a",
+        source: createTextSource(""),
+        persistedDraftKey: draftKey,
+        onSubmit,
+      });
+      const state = () =>
+        composer.container
+          .querySelector('[data-testid="composer-root"]')
+          ?.getAttribute("data-submission-recovery-state");
+      await settleReact();
+      expect(state()).toBe("ready");
+      replaceInputText(composer.container, "Send after checking this occurrence");
+      act(() => useDraftStore.getState().flushDraftText(draftKey));
+      await settleReact();
+      expect(state()).toBe("loading");
+      act(() => submitButton(composer.container).click());
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(onPut).not.toHaveBeenCalled();
+      if (action === "edited") replaceInputText(composer.container, "Keep this newer text");
+      if (action === "unmounted") disposeComposer(composer);
+      await act(async () => gate.resolve());
+      if (action === "unchanged") {
+        await waitForReact(() => onSubmit.mock.calls.length === 1);
+        expect(onPut).toHaveBeenCalledTimes(1);
+      } else {
+        await settleReact();
+        expect(onPut).not.toHaveBeenCalled();
+        expect(onSubmit).not.toHaveBeenCalled();
+        if (action === "edited")
+          expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(
+            "Keep this newer text",
+          );
+        if (action === "read-error")
+          expect(composer.container.textContent).toContain("Could not check previous submissions");
+        if (action === "accepted")
+          expect(composer.container.textContent).toContain("already accepted");
+      }
+    },
+  );
+
   it("keeps an unbound draft usable when another recovery record is malformed or future", async () => {
     const onSubmit = vi.fn(async () => undefined);
     const records: SubmissionRecoveryRecord[] = [];
