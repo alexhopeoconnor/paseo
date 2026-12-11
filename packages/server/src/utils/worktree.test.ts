@@ -91,6 +91,8 @@ describe("paseo worktree manager", () => {
 
   function getTemplateRepoDir(): string {
     if (templateRepoDir) return templateRepoDir;
+    const prepared = process.env.PASEO_CHECKOUT_TEST_GIT_TEMPLATE;
+    if (prepared) return prepared;
     templateRoot = realpathSync(mkdtempSync(join(tmpdir(), "worktree-manager-template-")));
     templateRepoDir = join(templateRoot, "test-repo");
     mkdirSync(templateRepoDir, { recursive: true });

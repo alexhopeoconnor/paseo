@@ -50,6 +50,7 @@
   {
     "path": "package.deb!data.tar.xz!opt/Paseo/resources/app.asar!node_modules/@anthropic-ai/claude-agent-sdk/bridge.mjs",
     "sha256": "f230ea93ce198da102556cc3a34e84f38c41041dd76c8d69d436ce2a64e4fd42",
+    "asarLineSha256": "ac82f4b2bbb48e05c14f943da443c73fac5d9fc88336891ca5e2760de6c1987a",
     "rule": "generic-api-key",
     "reason": "Anthropic SDK 0.3.326 bundled Node crypto import specifiers after createPrivateKey produce a generic-key false positive; no credential value."
   },

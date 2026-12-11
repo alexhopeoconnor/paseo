@@ -20,6 +20,13 @@ function createReleaseRepoWithBareRemote(version = "0.17.0-beta.2") {
   git(repo, ["config", "user.name", "Test"]);
   git(repo, ["config", "user.email", "test@example.com"]);
   git(repo, ["remote", "add", "origin", remote]);
+  const template = process.env.PASEO_RELEASE_TEST_GIT_TEMPLATE;
+  if (template) {
+    git(repo, ["fetch", "--no-tags", template, "HEAD"]);
+    const nextCommit = git(repo, ["rev-parse", "FETCH_HEAD"]);
+    git(repo, ["checkout", "-b", `release/v${version}`, `${nextCommit}^`]);
+    return { root, remote, repo, nextCommit };
+  }
   git(repo, ["checkout", "-b", `release/v${version}`]);
   writeFileSync(
     path.join(repo, "package.json"),
@@ -27,7 +34,7 @@ function createReleaseRepoWithBareRemote(version = "0.17.0-beta.2") {
   );
   git(repo, ["add", "package.json"]);
   git(repo, ["commit", "-q", "-m", `chore(release): cut ${version}`]);
-  return { root, remote, repo };
+  return { root, remote, repo, nextCommit: null };
 }
 
 test("accepts release/* branches for release pushes", () => {
@@ -44,7 +51,7 @@ test("refuses main and non-release branches for release pushes", () => {
 });
 
 test("refuses to ship when HEAD has not been pushed to the remote release branch", () => {
-  const { root, repo } = createReleaseRepoWithBareRemote("0.17.0-beta.2");
+  const { root, repo, nextCommit } = createReleaseRepoWithBareRemote("0.17.0-beta.2");
   try {
     // Never pushed yet: --check and full push both fail before publishing or tagging.
     assert.throws(() => pushCurrentReleaseTag(["--check"], { cwd: repo }), /does not match origin/);
@@ -54,9 +61,13 @@ test("refuses to ship when HEAD has not been pushed to the remote release branch
     git(repo, ["push", "-q", "-u", "origin", "HEAD"]);
     assert.doesNotThrow(() => pushCurrentReleaseTag(["--check"], { cwd: repo }));
 
-    writeFileSync(path.join(repo, "extra.txt"), "unverified\n");
-    git(repo, ["add", "extra.txt"]);
-    git(repo, ["commit", "-q", "-m", "extra local commit"]);
+    if (nextCommit) {
+      git(repo, ["merge", "--ff-only", nextCommit]);
+    } else {
+      writeFileSync(path.join(repo, "extra.txt"), "unverified\n");
+      git(repo, ["add", "extra.txt"]);
+      git(repo, ["commit", "-q", "-m", "extra local commit"]);
+    }
 
     assert.throws(() => pushCurrentReleaseTag(["--check"], { cwd: repo }), /does not match origin/);
   } finally {

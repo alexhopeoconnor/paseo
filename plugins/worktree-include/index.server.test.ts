@@ -19,25 +19,16 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "worktree-include-plugin-"));
   source = join(root, "source");
   worktree = join(root, "worktree");
-  await mkdir(source);
-  git(source, ["init", "-b", "main", "-q"]);
-  await writeFile(join(source, ".gitignore"), ".env\n");
-  await writeFile(join(source, ".worktreeinclude"), ".env\n");
-  git(source, ["add", ".gitignore", ".worktreeinclude"]);
-  git(source, [
-    "-c",
-    "user.name=Test",
-    "-c",
-    "user.email=test@example.com",
-    "-c",
-    "commit.gpgsign=false",
-    "commit",
-    "-q",
-    "-m",
-    "initial",
-  ]);
+  // The hook receives both checkout paths. Exercise the real ignore rules and
+  // tracked indexes in each, including the absent destination file on entry.
+  for (const checkout of [source, worktree]) {
+    await mkdir(checkout);
+    git(checkout, ["init", "-b", "main", "-q"]);
+    await writeFile(join(checkout, ".gitignore"), ".env\n");
+    await writeFile(join(checkout, ".worktreeinclude"), ".env\n");
+    git(checkout, ["add", ".gitignore", ".worktreeinclude"]);
+  }
   await writeFile(join(source, ".env"), "SECRET=local");
-  git(source, ["worktree", "add", "-q", "-b", "feature", worktree]);
 });
 
 afterEach(async () => {

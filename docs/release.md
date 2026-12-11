@@ -285,7 +285,7 @@ only scanner resources, not its rules, exceptions or report validation.
 Use `snapshot` for tracked source and `history --all --repository /absolute/mirror.git`
 for every reachable historical blob. Reports redact values and distinguish scan errors
 from reviewed findings. Generic scanner rules belong in `.gitleaks.toml`; reviewed findings require exact
-path/hash/rule entries in `scripts/publication-exceptions.json`. Actual private
+path/hash/rule entries in `scripts/publication-exceptions.json`. An ASAR member entry can also pin the SHA-256 of a complete interior line. The inspector attributes an aggregate match to that member only at its verified byte location, on that single line, with the matched text present. Actual private
 host identifiers belong in `~/.config/paseo/publication-policy.json` (or the
 corresponding `XDG_CONFIG_HOME` directory), selected explicitly with `--policy` or
 `PASEO_PUBLICATION_POLICY` when needed. Keep policies and reports outside Git. Do not bypass a

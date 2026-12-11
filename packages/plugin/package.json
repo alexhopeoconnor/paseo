@@ -84,7 +84,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
-    "i18next": "^26.3.4",
+    "i18next": "26.3.4",
     "use-sync-external-store": "1.6.0"
   },
   "devDependencies": {
@@ -96,14 +96,14 @@
     "react-native": "0.86.3",
     "typescript": "^5.9.3",
     "vitest": "^4.1.6",
-    "zod": "^4.6.7"
+    "zod": "4.6.7"
   },
   "peerDependencies": {
     "@getpaseo/client": "0.21.1",
     "@getpaseo/protocol": "0.21.1",
     "react": ">=19.1.0 <20",
     "react-native": ">=0.81.5",
-    "zod": "^4.6.7"
+    "zod": "4.6.7"
   },
   "peerDependenciesMeta": {
     "react-native": {

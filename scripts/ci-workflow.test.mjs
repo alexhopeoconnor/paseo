@@ -196,6 +196,14 @@ test("publication policy inputs stay wired to the real inspector", () => {
   assert.match(installer, /exec bash scripts\/check-publication\.sh staged/);
 });
 
+test("ASAR findings stay bound to the exact reviewed member and source line", () => {
+  const result = spawnSync("python3", ["-B", "scripts/test-support/publication-asar-test.py"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test("inherited workflows cannot publish or deploy from the workstation fork", () => {
   for (const path of filesUnder(".github/workflows", (candidate) => candidate.endsWith(".yml"))) {
     if (path.endsWith("/ci.yml")) continue;

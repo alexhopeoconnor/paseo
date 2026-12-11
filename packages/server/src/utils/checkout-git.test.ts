@@ -104,6 +104,8 @@ let templateRepoDir: string | null = null;
 
 function getTemplateRepoDir(): string {
   if (templateRepoDir) return templateRepoDir;
+  const prepared = process.env.PASEO_CHECKOUT_TEST_GIT_TEMPLATE;
+  if (prepared) return prepared;
   templateRepoRoot = realpathSync.native(mkdtempSync(join(tmpdir(), "checkout-git-template-")));
   templateRepoDir = join(templateRepoRoot, "repo");
   mkdirSync(templateRepoDir, { recursive: true });

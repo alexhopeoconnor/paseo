@@ -20,6 +20,17 @@ describe("worktree base refs", () => {
   let repo: string;
   const git = (cwd: string, ...args: string[]) =>
     execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const template = process.env.PASEO_RELEASE_TEST_GIT_TEMPLATE;
+  function advanceBranch(cwd: string, file: string, value: string, message: string) {
+    if (template) {
+      git(cwd, "fetch", "--no-tags", template, "HEAD");
+      git(cwd, "merge", "--ff-only", git(cwd, "rev-parse", "FETCH_HEAD"));
+      return;
+    }
+    writeFileSync(join(cwd, file), value);
+    git(cwd, "add", file);
+    git(cwd, "-c", "commit.gpgsign=false", "commit", "-m", message);
+  }
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "base-ref-"));
     repo = join(dir, "repo");
@@ -27,6 +38,11 @@ describe("worktree base refs", () => {
     git(repo, "init", "-b", "main");
     git(repo, "config", "user.name", "Test");
     git(repo, "config", "user.email", "test@example.com");
+    if (template) {
+      git(repo, "fetch", "--no-tags", template, "HEAD");
+      git(repo, "checkout", "-b", "main", "FETCH_HEAD^");
+      return;
+    }
     writeFileSync(join(repo, "file"), "initial");
     git(repo, "add", "file");
     git(repo, "-c", "commit.gpgsign=false", "commit", "-m", "initial");
@@ -86,9 +102,7 @@ describe("worktree base refs", () => {
     git(repo, "remote", "add", "origin", remote);
     git(repo, "fetch", "origin");
     git(repo, "checkout", "feature");
-    writeFileSync(join(repo, "local"), "unpushed");
-    git(repo, "add", "local");
-    git(repo, "-c", "commit.gpgsign=false", "commit", "-m", "unpushed");
+    advanceBranch(repo, "local", "unpushed", "unpushed");
     expect(await resolveBaseRefInput(repo, "feature")).toBe("refs/remotes/origin/feature");
     expect(await resolveBaseRefInput(repo, "refs/heads/feature")).toBe("refs/heads/feature");
   });
@@ -118,9 +132,7 @@ describe("worktree base refs", () => {
     git(repo, "remote", "add", "origin", remote);
     git(repo, "fetch", "origin");
     git(repo, "checkout", "-b", "feature", "origin/main");
-    writeFileSync(join(repo, "feature"), "feature work");
-    git(repo, "add", "feature");
-    git(repo, "-c", "commit.gpgsign=false", "commit", "-m", "feature");
+    advanceBranch(repo, "feature", "feature work", "feature");
     git(repo, "checkout", "-b", "dev", "origin/main");
     git(repo, "branch", "-D", "main");
     expect(await resolveBaseRefInput(repo, "feature")).toBe("refs/heads/feature");
@@ -136,9 +148,7 @@ describe("worktree base refs", () => {
     git(dir, "clone", remote, writer);
     git(writer, "config", "user.name", "Test");
     git(writer, "config", "user.email", "test@example.com");
-    writeFileSync(join(writer, "new"), "new");
-    git(writer, "add", "new");
-    git(writer, "-c", "commit.gpgsign=false", "commit", "-m", "new");
+    advanceBranch(writer, "new", "new", "new");
     git(writer, "push", "origin", "main");
     const old = git(repo, "rev-parse", "refs/remotes/team/company/main");
     await refreshRemoteBaseRef(repo, "refs/heads/main");

@@ -150,11 +150,15 @@ def read_policy(path):
 def checked_allow(entries):
     if not isinstance(entries, list):
         raise InspectionError("Invalid publication exceptions")
+    required = {"path", "sha256", "rule", "reason"}
     for entry in entries:
-        if (not isinstance(entry, dict) or set(entry) != {"path", "sha256", "rule", "reason"}
+        if (not isinstance(entry, dict) or set(entry) not in (required, required | {"asarLineSha256"})
                 or any(not isinstance(value, str) or not value for value in entry.values())
                 or not re.fullmatch(r"[a-f0-9]{64}", entry["sha256"])):
             raise InspectionError("Exceptions require an exact path, SHA-256, rule and reason")
+        if "asarLineSha256" in entry and (".asar!" not in entry["path"]
+                or not re.fullmatch(r"[a-f0-9]{64}", entry["asarLineSha256"])):
+            raise InspectionError("An ASAR line exception requires a member path and line SHA-256")
     return entries
 
 
@@ -172,6 +176,11 @@ class Inspector:
         self.containers = 0
         self.archive_stack = []
         self.duplicate_container_findings = 0
+        self.reviewed_asar_lines = {}
+        self.asar_line_allowances = {
+            (entry["path"], entry["sha256"]): entry
+            for entry in self.allowances if "asarLineSha256" in entry
+        }
         self.package_architectures = {}
 
     def finding(self, record, rule, line=None):
@@ -460,8 +469,34 @@ class Inspector:
                         raise InspectionError("ASAR member exceeds its file")
                     source.seek(base + offset)
                     data = source.read(length)
+                    member_number = len(self.records)
                     self.inspect(io.BytesIO(data), child, length, depth + 1)
+                    allow = self.asar_line_allowances.get((child, self.records[member_number]["sha256"]))
+                    if allow:
+                        self.index_reviewed_asar_line(source, base + offset, member_number, data, allow)
         visit(header)
+
+    def index_reviewed_asar_line(self, source, member_offset, member_number, data, allow):
+        # Gitleaks can split a minified line at different positions in the ASAR
+        # and the extracted module. Attribute a match only inside a complete,
+        # separately reviewed line with both delimiters inside the exact member.
+        member = io.BytesIO(data)
+        for index, line in enumerate(member):
+            if index == 0 or not line.endswith(b"\n"):
+                continue
+            if hashlib.sha256(line[:-1]).hexdigest() != allow["asarLineSha256"]:
+                continue
+            remaining = member_offset + member.tell() - len(line)
+            source.seek(0)
+            absolute_line = 1
+            while remaining:
+                block = source.read(min(remaining, CHUNK))
+                if not block:
+                    raise InspectionError("Truncated ASAR line mapping")
+                absolute_line += block.count(b"\n")
+                remaining -= len(block)
+            key = (self.archive_stack[-1], absolute_line, allow["rule"])
+            self.reviewed_asar_lines[key] = (member_number, line[:-1])
 
     def finish_archives(self):
         missing = sorted(self.unpacked - self.seen)
@@ -522,6 +557,11 @@ class Inspector:
                 raise InspectionError("Scanner returned an unknown input")
             secret = finding.get("Secret")
             fingerprint = hashlib.sha256(secret.encode()).hexdigest() if secret else None
+            line = finding.get("StartLine")
+            reviewed = self.reviewed_asar_lines.get((number, line, finding["RuleID"]))
+            if (reviewed and line == finding.get("EndLine") and secret
+                    and secret.encode() in reviewed[1]):
+                number = reviewed[0]
             findings.append({"record": number, "rule": finding["RuleID"],
                              "line": finding.get("StartLine"), "fingerprint": fingerprint})
         del raw_findings, result

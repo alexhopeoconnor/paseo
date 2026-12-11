@@ -130,6 +130,7 @@ const publicationPolicyPaths = new Set([
   ".gitleaks.toml",
   "lefthook.yml",
   "scripts/check-publication.py",
+  "scripts/test-support/publication-asar-test.py",
   "scripts/check-publication.sh",
   "scripts/install-publication-hook.sh",
   "scripts/publication-exceptions.json",
@@ -579,8 +580,12 @@ const reportFormats = new Map([
 
 function withTestReport(check, format, reportDirectory) {
   const path = join(reportDirectory, `${check.id}.json`);
+  // Vitest's JSON totals can all pass even when an unhandled error exits the process.
+  // Keep the error diagnostic in the build log alongside the machine-readable receipt.
   const reportArgs =
-    format === "vitest" ? ["--reporter=json", "--outputFile", path] : ["--reporter=json"];
+    format === "vitest"
+      ? ["--reporter=default", "--reporter=json", "--outputFile", path]
+      : ["--reporter=json"];
   const separator = check.argv.indexOf("--");
   let argv;
   if (separator !== -1) argv = [...check.argv, ...reportArgs];
