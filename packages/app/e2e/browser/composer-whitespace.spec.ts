@@ -45,9 +45,9 @@ import {
 type TimelineClient = SeedDaemonClient & Pick<DaemonClient, "fetchAgentTimeline">;
 
 const RECOVERY_CHECKPOINT_ALERT =
-  "This draft occurrence is linked to a recovery checkpoint. Inspect it, then edit the draft to begin a new attempt; the prior attempt remains recorded.";
+  "This draft occurrence is linked to a recovery checkpoint. Review the previous submission or start a fresh draft.";
 const RECOVERY_CHECKPOINT_DETAIL =
-  "This checkpoint has dispatch provenance and must remain available so a late acknowledgement cannot be lost.";
+  "The previous message may have been delivered. Its contents will stay available for review.";
 
 async function composerHeight(page: Page): Promise<number> {
   return composerLocator(page).evaluate((element) => element.getBoundingClientRect().height);

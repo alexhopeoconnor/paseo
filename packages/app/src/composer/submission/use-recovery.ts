@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DraftSubmissionSnapshot } from "@/stores/draft-store";
 import { useAppVisible } from "@/hooks/use-app-visible";
 import { useHostFeature } from "@/runtime/host-features";
@@ -145,5 +145,12 @@ export function useSubmissionRecovery({
     };
   }, [agentId, canInspect, client, connected, records, refresh, serverId, visible]);
 
-  return { records, state, refresh, inspectPendingDraft };
+  // A submit can finish after this composer has advanced to a different
+  // occurrence. Its completion must inspect the currently displayed binding.
+  const currentRefresh = useRef(refresh);
+  useLayoutEffect(() => {
+    currentRefresh.current = refresh;
+  }, [refresh]);
+  const refreshCurrent = useCallback(() => currentRefresh.current(), []);
+  return { records, state, refresh: refreshCurrent, inspectPendingDraft };
 }

@@ -1429,6 +1429,38 @@ async function waitForComposerRecoveryReady(page) {
   throw new Error(`Composer recovery inspection did not become ready; last state ${lastState}`);
 }
 
+// Read the input, painted notices and persisted identity in the same browser task.
+async function readComposerReloadState(composer, agentId) {
+  return composer.evaluate((input, targetAgentId) => {
+    const { drafts } = JSON.parse(localStorage.getItem("paseo-drafts-owned")).state;
+    const entries = Object.entries(drafts).filter(
+      ([key]) => key.startsWith("agent:") && key.endsWith(`:${targetAgentId}`),
+    );
+    if (entries.length !== 1) throw new Error(`Expected one agent draft, found ${entries.length}`);
+    const [, draft] = entries[0];
+    const root = input.closest('[data-testid="composer-root"]');
+    const rows = Array.from(
+      document.querySelectorAll('[data-testid="composer-submission-needs-review"]'),
+    );
+    return {
+      input: input.value,
+      inspection: root?.getAttribute("data-submission-recovery-state"),
+      lifecycle: draft.lifecycle,
+      revision: draft.version,
+      occurrence: draft.draftOccurrenceKey,
+      checkpoint: draft.submissionCheckpointId ?? null,
+      draftText: draft.input.text,
+      rows: rows.map((row) => ({
+        label:
+          row.getAttribute("aria-label") ??
+          row.querySelector("[aria-label]")?.getAttribute("aria-label"),
+        text: row.textContent,
+        visible: row.getClientRects().length > 0 && getComputedStyle(row).visibility !== "hidden",
+      })),
+    };
+  }, agentId);
+}
+
 async function readComposerClientMessageIds({ client, agentId, text }) {
   const timeline = await client.fetchAgentTimeline(agentId, { direction: "tail", limit: 100 });
   return timeline.entries
@@ -1603,15 +1635,16 @@ async function smokeComposerRepeatAcceptance({
   if (secondFinish.status !== "idle") {
     throw new Error(`Second composer smoke turn did not finish idle: ${secondFinish.status}`);
   }
+  let acceptedIds;
   await waitForCondition({
     label: "two distinct composer clientMessageIds",
     condition: async () => {
-      const ids = await readComposerClientMessageIds({
+      acceptedIds = await readComposerClientMessageIds({
         client,
         agentId,
         text: COMPOSER_SMOKE_PROMPT,
       });
-      return ids.length === 2 && new Set(ids).size === 2;
+      return acceptedIds.length === 2 && new Set(acceptedIds).size === 2;
     },
   });
 
@@ -1626,6 +1659,10 @@ async function smokeComposerRepeatAcceptance({
     condition: async () => (await messages.count()) === 2,
   });
   await waitForComposerRecoveryReady(page);
+  const beforeRetype = await readComposerReloadState(composer, agentId);
+  assert.ok(beforeRetype.occurrence, JSON.stringify(beforeRetype));
+  assert.equal(beforeRetype.input, "", JSON.stringify(beforeRetype));
+  assert.equal(beforeRetype.draftText, "", JSON.stringify(beforeRetype));
   await composer.fill(COMPOSER_SMOKE_PROMPT);
   await waitForCondition({
     label: "reloaded fresh draft",
@@ -1633,25 +1670,42 @@ async function smokeComposerRepeatAcceptance({
       (await composer.inputValue().catch(() => null)) === COMPOSER_SMOKE_PROMPT,
   });
   await waitForBrowserPaint(page);
+  const firstPaint = await readComposerReloadState(composer, agentId);
   assert.equal(
-    await recoveryPill.count(),
+    firstPaint.rows.length,
     0,
-    "reloaded fresh draft must not associate with the old accepted checkpoint",
+    `Fresh draft showed an old checkpoint after reload: ${JSON.stringify({ beforeRetype, firstPaint })}`,
   );
+  let persisted;
+  await waitForCondition({
+    label: "retyped draft has a new durable occurrence and its inspection has finished",
+    condition: async () => {
+      persisted = await readComposerReloadState(composer, agentId);
+      const detail = JSON.stringify(persisted);
+      assert.equal(persisted.inspection, "ready", detail);
+      assert.equal(persisted.lifecycle, "active", detail);
+      assert.equal(persisted.draftText, COMPOSER_SMOKE_PROMPT, detail);
+      assert.ok(persisted.occurrence && persisted.occurrence !== beforeRetype.occurrence, detail);
+      assert.equal(persisted.checkpoint, null, detail);
+      return true;
+    },
+  });
+  assert.equal(persisted.rows.length, 0, JSON.stringify(persisted));
   await waitForCondition({
     label: "reloaded fresh draft must not submit",
     condition: async () => (await messages.count()) === 2,
   });
   await waitForCondition({
     label: "reloaded fresh draft timeline",
-    condition: async () =>
-      (
-        await readComposerClientMessageIds({
-          client,
-          agentId,
-          text: COMPOSER_SMOKE_PROMPT,
-        })
-      ).length === 2,
+    condition: async () => {
+      const ids = await readComposerClientMessageIds({
+        client,
+        agentId,
+        text: COMPOSER_SMOKE_PROMPT,
+      });
+      assert.deepEqual(ids, acceptedIds);
+      return true;
+    },
   });
 
   // Let the editor flush on navigation before writing the isolated missing-record fixture.

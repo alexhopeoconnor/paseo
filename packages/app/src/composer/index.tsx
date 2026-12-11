@@ -2308,7 +2308,7 @@ function ComposerContentImpl({
   const [isPreparingSubmission, setIsPreparingSubmission] = useState(false);
   const directSubmissionOwnersRef = useRef(new Set<string>());
   const [executingSubmissionCheckpointIds, setExecutingSubmissionCheckpointIds] = useState(
-    () => new Map<ComposerOwnerSnapshot, string>(),
+    () => new Set<string>(),
   );
   const [pendingFiles, setPendingFiles] = useState<PendingFileAttachment[]>([]);
   const [failedFiles, setFailedFiles] = useState<FailedFileAttachment[]>([]);
@@ -2400,11 +2400,9 @@ function ComposerContentImpl({
     (submissionPresentationController !== undefined && isSubmitLoading);
   const hasOwnedDirectSubmission =
     directPresentation !== null || directSubmissionOwnersRef.current.has(composerOwner.identity);
-  const executingSubmissionCheckpointId =
-    executingSubmissionCheckpointIds.get(composerOwner) ?? null;
   const isExecutingSubmissionCheckpoint =
-    executingSubmissionCheckpointId !== null &&
-    submissionSnapshot?.submissionCheckpointId === executingSubmissionCheckpointId;
+    submissionSnapshot?.submissionCheckpointId != null &&
+    executingSubmissionCheckpointIds.has(submissionSnapshot.submissionCheckpointId);
   const boundSubmissionRecovery = useMemo(
     () =>
       findBoundSubmissionRecovery({
@@ -2453,11 +2451,11 @@ function ComposerContentImpl({
     );
     const visible = [...unresolved, ...inspectableOccurrences];
     return Array.from(new Map(visible.map((record) => [record.id, record])).values())
-      .filter((record) => record.id !== executingSubmissionCheckpointId)
+      .filter((record) => !executingSubmissionCheckpointIds.has(record.id))
       .filter((record) => record.dismissedAt === undefined);
   }, [
     agentId,
-    executingSubmissionCheckpointId,
+    executingSubmissionCheckpointIds,
     occurrenceSubmissionRecoveries,
     serverId,
     submissionRecoveryRecords,
@@ -3596,11 +3594,6 @@ function ComposerContentImpl({
         if (!preparedRecovery) return false;
         const draftBinding = origin.submissionBinding;
         if (draftSnapshot && draftBinding) {
-          setExecutingSubmissionCheckpointIds((current) => {
-            const next = new Map(current);
-            next.set(origin.owner, preparedRecovery.record.id);
-            return next;
-          });
           const boundSnapshot = draftBinding.bind({
             snapshot: draftSnapshot,
             submissionCheckpointId: preparedRecovery.record.id,
@@ -3657,7 +3650,6 @@ function ComposerContentImpl({
             ? "This draft occurrence was already observed. This attempt was not sent; inspect the checkpoint or edit the draft to start a new message."
             : "This draft occurrence was already observed. This attempt was not sent, and its retained checkpoint could not be marked for review.",
         );
-        if (markedNeedsReview && isOriginCurrent()) void refreshReviewableSubmissions();
       };
 
       const dispatchPreparedSubmission = async () => {
@@ -3715,7 +3707,6 @@ function ComposerContentImpl({
                   // post-attempt record or turn it back into a fresh send.
                   const review = await markComposerSubmissionNeedsReview({ recovery, error });
                   if (review === "retired") recoveryRetiredBeforeRestore = recovery;
-                  if (isOriginCurrent()) void refreshReviewableSubmissions();
                 } catch (recoveryError) {
                   console.warn(
                     "[Composer] Failed to retain a failed queued submission",
@@ -3736,7 +3727,6 @@ function ComposerContentImpl({
                 // settle must not make the draft retryable or delete it.
                 console.warn("[Composer] Failed to settle an accepted queued submission", error);
               }
-              if (isOriginCurrent()) void refreshReviewableSubmissions();
             }
           },
           submitMessage: async ({ message: submitText, attachments: submitAttachments }) => {
@@ -3759,14 +3749,12 @@ function ComposerContentImpl({
                   // marker cannot be cleaned up immediately.
                   console.warn("[Composer] Failed to settle accepted submission recovery", error);
                 }
-                if (isOriginCurrent()) void refreshReviewableSubmissions();
               }
             } catch (error) {
               if (recovery) {
                 try {
                   const review = await markComposerSubmissionNeedsReview({ recovery, error });
                   if (review === "retired") recoveryRetiredBeforeRestore = recovery;
-                  if (isOriginCurrent()) void refreshReviewableSubmissions();
                 } catch (recoveryError) {
                   console.warn("[Composer] Failed to retain submission for review", recoveryError);
                 }
@@ -3819,6 +3807,11 @@ function ComposerContentImpl({
       };
 
       const runSubmissionLifecycle = async () => {
+        // Inspection may see the queued row as soon as its reservation commits,
+        // before bindAndClaimRecovery resumes. That row belongs to this send.
+        setExecutingSubmissionCheckpointIds((current) =>
+          new Set(current).add(recoveryIdentity.recoveryId),
+        );
         try {
           preparingSubmissionOwnersRef.current.add(origin.owner.identity);
           if (isOriginCurrent()) setIsPreparingSubmission(true);
@@ -3834,21 +3827,20 @@ function ComposerContentImpl({
           abortPresentation();
           directSubmissionOwnersRef.current.delete(origin.owner.identity);
           preparingSubmissionOwnersRef.current.delete(origin.owner.identity);
-          const executingCheckpointId = recovery?.record.id;
-          if (executingCheckpointId) {
-            setExecutingSubmissionCheckpointIds((current) => {
-              if (current.get(origin.owner) !== executingCheckpointId) return current;
-              const next = new Map(current);
-              next.delete(origin.owner);
-              return next;
-            });
-          }
           if (isOriginCurrent()) {
             setIsPreparingSubmission(
               preparingSubmissionOwnersRef.current.has(origin.owner.identity),
             );
           }
           submissionInFlightOwnersRef.current.delete(origin.owner.identity);
+          // A subsequent gesture can proceed while this read replaces the
+          // old reservation with its durable outcome. Only this ID is masked.
+          if (recovery && isOriginCurrent()) await refreshReviewableSubmissions();
+          setExecutingSubmissionCheckpointIds((current) => {
+            const next = new Set(current);
+            next.delete(recoveryIdentity.recoveryId);
+            return next;
+          });
         }
       };
       await runSubmissionLifecycle();

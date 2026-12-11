@@ -1618,7 +1618,7 @@ test.describe("Agent message submission", () => {
       recoverySheet.getByTestId("composer-submission-recovery-attachments"),
     ).toContainText("1 original attachment retained");
     await expect(recoverySheet.getByTestId("composer-submission-recovery-error")).toContainText(
-      "dispatch provenance",
+      "The previous message may have been delivered. Its contents will stay available for review.",
     );
     await recoverySheet.getByRole("button", { name: "Close" }).click();
     await expect(recoverySheet).toHaveCount(0);
@@ -1643,7 +1643,7 @@ test.describe("Agent message submission", () => {
       prompt,
     );
     await expect(retainedSheet.getByTestId("composer-submission-recovery-error")).toContainText(
-      "dispatch provenance",
+      "The previous message may have been delivered. Its contents will stay available for review.",
     );
     await retainedSheet.getByRole("button", { name: "Close" }).click();
     await expect(retainedSheet).toHaveCount(0);

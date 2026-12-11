@@ -49,7 +49,7 @@ interface TurnFrame {
   tabProgress: ElementFrame;
   interruptControl: ElementFrame;
   primaryActionCount: number;
-  composer: ElementFrame & { value: string | null };
+  composer: ElementFrame & { value: string | null; recoveryNotice: string | null };
   contentChildren: ContentChildFrame[];
   scroll: ElementFrame & {
     scrollTop: number | null;
@@ -235,6 +235,12 @@ async function recordTurnFrames(page: Page, prompt: string): Promise<void> {
             candidate.getAttribute("aria-label") ?? "",
           ) && isVisible(candidate),
       ).length;
+    const visibleRecoveryNotice = (composer: Element | undefined) => {
+      const notice = composer
+        ?.closest('[data-testid="composer-root"]')
+        ?.querySelector('[data-testid="composer-submission-needs-review"]');
+      return notice && isVisible(notice) ? notice.textContent : null;
+    };
     const sample = () => {
       const viewport = Array.from(
         document.querySelectorAll('[data-testid="agent-chat-scroll"]'),
@@ -283,6 +289,7 @@ async function recordTurnFrames(page: Page, prompt: string): Promise<void> {
         primaryActionCount,
         composer: {
           ...snapshot(composerRoot ?? composer),
+          recoveryNotice: visibleRecoveryNotice(composer),
           value:
             composer instanceof HTMLInputElement || composer instanceof HTMLTextAreaElement
               ? composer.value
@@ -576,6 +583,10 @@ function collectElementViolations(
     {
       passes: [hasPaintedLayout(frame.composer), frame.composer.value === ""].every(Boolean),
       reason: "composer was not painted and empty",
+    },
+    {
+      passes: frame.composer.recoveryNotice === null,
+      reason: `current send showed a recovery notice: ${frame.composer.recoveryNotice}`,
     },
     {
       passes: [
