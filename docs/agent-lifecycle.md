@@ -544,9 +544,11 @@ These are two distinct concepts that used to be conflated:
 
 Closing a tab on a **root agent** still archives — the tab is the agent's home, so closing it means "I'm done with this agent." A confirm dialog protects against archiving a running agent by accident.
 
-Closing a tab on a **subagent** (any agent with `parentAgentId`) is **layout-only**. The app clears the current client's open-tab label before removing the tab. Another client's open tab remains protected. The agent stays unarchived and stays in its parent's track, so a later parent archive cascades to it when no client still has it open. The user can re-open the tab from the track at any time. Single and bulk tab close apply the same policy.
+Closing a **subagent** tab sets this client's open-tab label to `false` before removing the tab. The child keeps running or stays idle and remains in its parent's track. The user can reopen it from that track. Single and bulk close follow the same rule.
 
-The stored `false` label is durable. A reload, a remount, a cancelled close, or stale layout hydration does not write `true` over it; only an explicit open that creates a new tab instance does. An archived deep link may pin its read-only tab without writing the open label; closing it unpins the tab, and unarchiving does not reopen a child this client closed.
+When the parent is archived, the daemon detaches cross-workspace children and children with any client's open label set to `true`. It cascades the archive to same-workspace children whose tabs are all closed. The daemon uses the labels it has received at the time of the archive. If another client archives the parent while a close is still in flight, the child can survive as a detached agent.
+
+Pages sharing a client identity serialize label writes through the daemon acknowledgement when Web Locks are available. A passive open checks the current daemon label before writing. Explicit reopen can set a closed label to `true`. Reload, remount and cancelled close preserve the durable close. An archived deep link can pin its read-only tab. Closing it unpins that tab.
 
 The asymmetry is intentional: a subagent's persistent relationship lives in the parent's track. Same-workspace subagents are not auto-opened as tabs; the user opens one from that track when needed. A cross-workspace subagent is also auto-opened as a tab in its own workspace so opening that workspace does not appear empty. Closing that tab keeps it closed on this client across reloads. The user can open it again from the parent's track. It remains in the parent's track until it is actually detached.
 

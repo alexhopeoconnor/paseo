@@ -230,6 +230,16 @@ describe("open agent tab labels", () => {
     ).toEqual(["child"]);
   });
 
+  it("publishes an explicit reopen while a prior close has yet to reach the daemon", () => {
+    const state = createOpenAgentTabLabelState();
+    const agents = agentMap(agent({ id: "child", parentAgentId: "parent", open: true }));
+    const input = { state, agents, label, tabs: [tab("agent_child", "child")] };
+    expect(observeOpenAgentTabs(input)).toEqual([]);
+    const reveal = { tabId: "agent_child" };
+    expect(observeOpenAgentTabs({ ...input, reveal })).toEqual(["child"]);
+    expect(observeOpenAgentTabs({ ...input, reveal })).toEqual([]);
+  });
+
   it("orders close after an outstanding open and rechecks queued opens before sending", async () => {
     let finishOpen!: () => void;
     const client = {

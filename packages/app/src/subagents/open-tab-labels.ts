@@ -98,10 +98,9 @@ function collectAgentIdsToPublish(
     state.observed.add(agentId);
 
     const value = agent.labels[input.label];
-    if (value === "true") {
-      state.explicitAgentIds.delete(agentId);
-      continue;
-    }
+    // An explicit reopen must queue behind a close from another page, even if
+    // this page's last snapshot still says the tab is open.
+    if (value === "true" && !state.explicitAgentIds.has(agentId)) continue;
     // Passive hydration respects durable close intent. A new tab instance or explicit reveal
     // has already marked the agent explicit, so only that reopen can publish true over a
     // false label.
@@ -146,22 +145,26 @@ const writes = new Map<string, Promise<void>>();
 
 // A close must follow even an unacknowledged open for the same browser and agent.
 // An earlier failure does not prevent the next user action from recording its intent.
-// This queue is per page; the server label is the coordination point between pages.
+// Same-origin pages can share a client identity. Hold the Web Lock through the daemon ACK.
+// The in-process queue covers native clients and browsers without Web Locks.
 export function writeAgentTabLabel(input: {
   client: Pick<DaemonClient, "updateAgent" | "clientId">;
   serverId: string;
   agentId: string;
   open: boolean;
-  isCurrent?: () => boolean;
+  isCurrent?: () => boolean | Promise<boolean>;
 }): Promise<void> {
   const { client, serverId, agentId, open } = input;
   const label = getOpenAgentTabLabel(client.clientId);
   const key = JSON.stringify([serverId, agentId, label]);
   const write = async () => {
-    if (!input.isCurrent || input.isCurrent()) {
+    if (!input.isCurrent || (await input.isCurrent())) {
       await client.updateAgent(agentId, { labels: { [label]: String(open) } });
     }
   };
+  if (typeof navigator !== "undefined" && navigator.locks) {
+    return navigator.locks.request(`paseo:open-tab:${key}`, write);
+  }
   const previous = writes.get(key);
   const pending = previous ? previous.then(write, write) : write();
   writes.set(key, pending);

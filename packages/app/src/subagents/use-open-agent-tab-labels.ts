@@ -1,5 +1,5 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
+import { getOpenAgentTabLabel, isDelegatedAgent } from "@getpaseo/protocol/agent-labels";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/shallow";
 import { useSessionStore, type Agent } from "@/stores/session-store";
@@ -116,7 +116,27 @@ export function useOpenAgentTabLabels(input: {
             ),
         );
       };
-      void writeAgentTabLabel({ client, serverId, agentId, open: true, isCurrent })
+      const explicit = state.explicitAgentIds.has(agentId);
+      void writeAgentTabLabel({
+        client,
+        serverId,
+        agentId,
+        open: true,
+        isCurrent: explicit
+          ? isCurrent
+          : async () => {
+              if (!isCurrent()) return false;
+              // A different page may have closed the child while this layout still showed it open.
+              const latest = await client.fetchAgent(agentId);
+              return Boolean(
+                latest &&
+                isDelegatedAgent(latest.agent) &&
+                !latest.agent.archivedAt &&
+                latest.agent.labels?.[label] === undefined &&
+                isCurrent(),
+              );
+            },
+      })
         .then(() => state.explicitAgentIds.delete(agentId))
         .catch((error) => {
           state.observed.delete(agentId);
