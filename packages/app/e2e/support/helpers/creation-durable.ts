@@ -1,5 +1,5 @@
 import { expect, type Page } from "@playwright/test";
-import type { WorkspaceCreateRequest } from "@getpaseo/protocol/messages";
+import type { CreationSnapshot, WorkspaceCreateRequest } from "@getpaseo/protocol/messages";
 import { daemonWsRoutePattern } from "./daemon-port";
 import { loadSessionMessageReaders } from "./new-workspace";
 
@@ -15,15 +15,57 @@ export interface DurableCreationRequest {
 
 export interface DurableCreationResponse {
   type: "workspace.create.response" | "workspace.create.update";
+  requestId: string | null;
   idempotencyKey: string | null;
   phase: string | null;
   workspaceId: string | null;
   agentId: string | null;
   outcomeUnknown: boolean;
+  error: string | null;
+}
+
+export interface DurableCreationCancellation {
+  type: "cancel_agent_request";
+  requestId: string | null;
+  agentId: string;
 }
 
 interface HeldFrame {
+  response: DurableCreationResponse;
   send: () => void;
+}
+
+function readCreationResponseFields(message: {
+  type: "workspace.create.response" | "workspace.create.update";
+  payload: unknown;
+}): { creation: CreationSnapshot | null; requestId: string | null; error: string | null } {
+  if (message.type === "workspace.create.response") {
+    const payload = message.payload as {
+      creation?: CreationSnapshot;
+      requestId?: string;
+      error?: string | null;
+    };
+    return {
+      creation: payload.creation ?? null,
+      requestId: payload.requestId ?? null,
+      error: payload.error ?? null,
+    };
+  }
+  return {
+    creation: message.payload as CreationSnapshot,
+    requestId: null,
+    error: null,
+  };
+}
+
+function responseMatchesObserved(input: {
+  key: string | null;
+  requestId: string | null;
+  observedKeys: ReadonlySet<string>;
+  observedRequestIds: ReadonlySet<string>;
+}): boolean {
+  if (input.key !== null && input.observedKeys.has(input.key)) return true;
+  return input.requestId !== null && input.observedRequestIds.has(input.requestId);
 }
 
 /**
@@ -37,7 +79,9 @@ export async function installDurableCreationProbe(
   const frames = await loadSessionMessageReaders();
   const requests: DurableCreationRequest[] = [];
   const responses: DurableCreationResponse[] = [];
+  const cancellations: DurableCreationCancellation[] = [];
   const observedKeys = new Set<string>();
+  const observedRequestIds = new Set<string>();
   const held: HeldFrame[] = [];
   let holding = options.holdResponses === true;
 
@@ -45,6 +89,13 @@ export async function installDurableCreationProbe(
     const server = ws.connectToServer();
     ws.onMessage((raw) => {
       const message = frames.client(raw);
+      if (message?.type === "cancel_agent_request") {
+        cancellations.push({
+          type: message.type,
+          requestId: message.requestId ?? null,
+          agentId: message.agentId,
+        });
+      }
       if (message?.type === "workspace.create.request") {
         const request = message as WorkspaceCreateRequest & {
           requestId: string;
@@ -52,6 +103,7 @@ export async function installDurableCreationProbe(
         };
         const idempotencyKey = request.idempotencyKey ?? null;
         if (idempotencyKey) observedKeys.add(idempotencyKey);
+        observedRequestIds.add(request.requestId);
         requests.push({
           type: "workspace.create.request",
           requestId: request.requestId,
@@ -70,20 +122,30 @@ export async function installDurableCreationProbe(
         message?.type === "workspace.create.response" ||
         message?.type === "workspace.create.update"
       ) {
-        const creation =
-          message.type === "workspace.create.response" ? message.payload.creation : message.payload;
-        const key = creation?.idempotencyKey ?? null;
-        if (key && observedKeys.has(key)) {
-          responses.push({
+        const fields = readCreationResponseFields(message);
+        const key = fields.creation?.idempotencyKey ?? null;
+        if (
+          responseMatchesObserved({
+            key,
+            requestId: fields.requestId,
+            observedKeys,
+            observedRequestIds,
+          })
+        ) {
+          const response: DurableCreationResponse = {
             type: message.type,
+            requestId: fields.requestId,
             idempotencyKey: key,
-            phase: creation?.phase ?? null,
-            workspaceId: creation?.workspaceId ?? null,
-            agentId: creation?.agentId ?? null,
-            outcomeUnknown: creation?.outcomeUnknown === true,
-          });
+            phase: fields.creation?.phase ?? null,
+            workspaceId: fields.creation?.workspaceId ?? null,
+            agentId: fields.creation?.agentId ?? null,
+            outcomeUnknown: fields.creation?.outcomeUnknown === true,
+            error: fields.error,
+          };
+          responses.push(response);
           if (holding) {
             held.push({
+              response,
               send: () => {
                 try {
                   ws.send(raw);
@@ -103,11 +165,26 @@ export async function installDurableCreationProbe(
   return {
     requests,
     responses,
+    cancellations,
     async waitForRequests(count: number) {
       await expect.poll(() => requests.length, { timeout: 30_000 }).toBeGreaterThanOrEqual(count);
     },
-    async waitForResponses(count: number) {
-      await expect.poll(() => responses.length, { timeout: 30_000 }).toBeGreaterThanOrEqual(count);
+    async waitForResponse(predicate: (response: DurableCreationResponse) => boolean) {
+      await expect.poll(() => responses.some(predicate), { timeout: 30_000 }).toBe(true);
+      const response = responses.find(predicate);
+      if (!response) throw new Error("Expected a matching workspace creation response");
+      return response;
+    },
+    releaseResponses(predicate: (response: DurableCreationResponse) => boolean) {
+      const matching: HeldFrame[] = [];
+      for (let index = held.length - 1; index >= 0; index -= 1) {
+        const frame = held[index];
+        if (frame && predicate(frame.response)) {
+          held.splice(index, 1);
+          matching.unshift(frame);
+        }
+      }
+      for (const frame of matching) frame.send();
     },
     release() {
       holding = false;
@@ -136,11 +213,14 @@ export interface PersistedCreationAttempt {
   clientMessageId: string | null;
   terminalPrompt: string | null;
   state: string;
+  error: string | null;
   consumedAt: number | null;
   milestones: {
     phase: string | null;
     workspaceId: string | null;
     agentId: string | null;
+    workspace: Record<string, unknown> | null;
+    agent: Record<string, unknown> | null;
     terminalCreationStarted: boolean;
     terminalId: string | null;
     terminalInputSent: boolean;

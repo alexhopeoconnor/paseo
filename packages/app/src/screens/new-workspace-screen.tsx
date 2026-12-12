@@ -156,6 +156,7 @@ import {
 import {
   isCurrentPendingSubmissionToken,
   nextPendingSubmissionToken,
+  resolveSubmissionFailure,
   workspaceSubmissionCoalescingKey,
 } from "./new-workspace/submission-identity";
 import { useNewWorkspaceScreenPresence } from "./new-workspace/screen-presence";
@@ -409,6 +410,20 @@ function creationOwnershipFromInput(
   };
 }
 
+function creationFailureOwnership(input: {
+  draftOccurrenceKey: string | null;
+  submissionSnapshot: DraftSubmissionSnapshot | null;
+}): WorkspaceDraftOwnership {
+  return creationOwnershipFromInput(
+    {
+      draftOccurrenceKey: input.draftOccurrenceKey,
+      draftVersion: input.submissionSnapshot?.version ?? null,
+      submissionCheckpointId: input.submissionSnapshot?.submissionCheckpointId ?? null,
+    },
+    input.submissionSnapshot,
+  );
+}
+
 function reusableCreationResult(
   result: OwnedWorkspaceCreationResult | null,
   ownership: WorkspaceDraftOwnership,
@@ -604,7 +619,7 @@ const pendingWorkspaceSubmissions = new Map<string, Promise<SubmitOutcome>>();
 function runCreateChatAgent(input: CreateChatAgentInput): Promise<SubmitOutcome> {
   const key = workspaceSubmissionCoalescingKey({
     serverId: input.serverId,
-    draftId: input.draftId,
+    draftKey: input.draftKey,
     draftOccurrenceKey: input.draftOccurrenceKey,
   });
   const pending = pendingWorkspaceSubmissions.get(key);
@@ -1619,6 +1634,10 @@ export function NewWorkspaceScreen({
   const handleSubmitNewWorkspace = useCallback(
     async (payload: MessagePayload) => {
       let pendingToken: number | null = null;
+      const capturedToken = pendingSubmissionTokenRef.current;
+      let failureOwnership: WorkspaceDraftOwnership = readWorkspaceDraftOwnership(draftKey);
+      const ownsFailureDraft = () =>
+        workspaceDraftOwnershipMatches(failureOwnership, readWorkspaceDraftOwnership(draftKey));
       try {
         setErrorMessage(null);
         await composerState?.persistFormPreferences();
@@ -1650,6 +1669,10 @@ export function NewWorkspaceScreen({
               submissionCheckpointId: submissionSnapshot.submissionCheckpointId ?? null,
             }
           : null;
+        failureOwnership = creationFailureOwnership({
+          draftOccurrenceKey,
+          submissionSnapshot,
+        });
         if (isEmptyWorkspaceSubmission(payload)) {
           const finishDraft = captureWorkspaceDraftCleanup({
             draftId: currentDraftId,
@@ -1715,8 +1738,16 @@ export function NewWorkspaceScreen({
           clearPendingAction(pendingToken);
         }
       } catch (error) {
-        const message = toErrorMessage(error);
-        if (pendingToken === null || clearPendingAction(pendingToken)) {
+        const failure = resolveSubmissionFailure({
+          pendingToken,
+          capturedToken,
+          pendingTokenRef: pendingSubmissionTokenRef,
+          publishWithoutToken: true,
+          ownsCurrentDraft: ownsFailureDraft(),
+          clearPendingAction,
+        });
+        if (failure.visible) {
+          const message = toErrorMessage(error);
           setErrorMessage(message);
           if (!isStillOnCreateScreen()) {
             toast.error(message);
@@ -1920,6 +1951,15 @@ export function NewWorkspaceScreen({
     resumeInFlightRef.current = true;
     void (async () => {
       let pendingToken: number | null = null;
+      const resumeToken = pendingSubmissionTokenRef.current;
+      const attemptOwnership: WorkspaceDraftOwnership = {
+        draftOccurrenceKey: attempt.draftOccurrenceKey,
+        draftVersion: attempt.draftVersion,
+        submissionCheckpointId: attempt.submissionCheckpointId,
+      };
+      const ownsCurrentDraft = () =>
+        workspaceDraftOwnershipMatches(attemptOwnership, readWorkspaceDraftOwnership(draftKey));
+      const startedOwningDraft = ownsCurrentDraft();
       try {
         const clearConsumedDraft = captureWorkspaceDraftCleanup({
           draftId: attempt.draftId ?? creationIdentity.draftId,
@@ -1932,14 +1972,7 @@ export function NewWorkspaceScreen({
             submissionCheckpointId: attempt.submissionCheckpointId,
           },
         });
-        const attemptOwnership: WorkspaceDraftOwnership = {
-          draftOccurrenceKey: attempt.draftOccurrenceKey,
-          draftVersion: attempt.draftVersion,
-          submissionCheckpointId: attempt.submissionCheckpointId,
-        };
-        const ownsCurrentDraft = () =>
-          workspaceDraftOwnershipMatches(attemptOwnership, readWorkspaceDraftOwnership(draftKey));
-        if (ownsCurrentDraft()) {
+        if (startedOwningDraft) {
           pendingToken = beginPendingAction(
             pendingActionForCreationKind(attempt.kind),
             attemptOwnership,
@@ -1967,8 +2000,18 @@ export function NewWorkspaceScreen({
         }
       } catch (error) {
         if (!screenMountedRef.current) return;
-        const message = toErrorMessage(error);
-        if (pendingToken === null || clearPendingAction(pendingToken)) {
+        // Release only this resume's pending action. Background failures must
+        // not replace feedback for a different draft or a newer submission.
+        const failure = resolveSubmissionFailure({
+          pendingToken,
+          capturedToken: resumeToken,
+          pendingTokenRef: pendingSubmissionTokenRef,
+          publishWithoutToken: startedOwningDraft,
+          ownsCurrentDraft: ownsCurrentDraft(),
+          clearPendingAction,
+        });
+        if (failure.visible) {
+          const message = toErrorMessage(error);
           setErrorMessage(message);
           if (!isStillOnCreateScreen()) toast.error(message);
         }

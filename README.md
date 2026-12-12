@@ -7,10 +7,16 @@
 ## Workstation fork
 
 This repository maintains the `workstation` branch of [Paseo](https://github.com/getpaseo/paseo)
-against selected upstream releases. The current baseline is upstream **0.19.0**, targeting
+against selected upstream releases. The current baseline is upstream **0.21.1**, targeting
 **Linux amd64**. This repository publishes source; Debian packages, builder archives and
 plugin bundles are built and retained locally, rather than uploaded as GitHub release assets.
 See the [local build and release process](docs/release.md#workstation-fork).
+
+Upstream releases are merged into this repository's Git history. The
+[upstream maintenance ledger](docs/upstream-maintenance.md) records which fork
+behaviors remain and when upstream replacements can retire them. The versioned
+files in `patches/` modify installed npm dependencies during setup and package
+builds; exported source-review diffs are not build inputs.
 
 The fork adds confirmed file opening, retained workspace editors and close protection for
 [Paseo VSCodium](https://github.com/alexhopeoconnor/paseo-codium), passive project-icon and
@@ -84,7 +90,7 @@ Overview has locked runtime dependencies. Prepare a separate directory for its r
 revision before registering it; a direct Git-source install does not run `npm ci`:
 
 ```bash
-overview_revision=5e4065ad0e37a2d91f1453fcf3db894b47183221
+overview_revision=2bad9c2028e5b06286efe915116bd90fc95528a5
 overview_directory="$HOME/.local/share/paseo-plugins/overview-$overview_revision"
 mkdir -p "$(dirname "$overview_directory")"
 git clone --no-checkout https://github.com/alexhopeoconnor/paseo-overview.git "$overview_directory"
@@ -102,7 +108,7 @@ Require both plugins to be enabled and running. Keep the registered Overview dir
 in place; prepare a new directory when deliberately selecting a later source revision.
 In the v0.21.1 app, review and approve client plugin execution for the selected host.
 Enabling the daemon plugin does not grant the app's execution consent.
-Overview 0.12.3 admits 0.17.6, 0.19.0 and 0.21.1. Codium 0.4.4 admits ^0.19.0 and 0.21.1.
+Overview 0.12.7 admits 0.17.6, 0.19.0 and 0.21.1. Codium 0.4.4 admits ^0.19.0 and 0.21.1.
 
 For Codium, follow its [setup guide](https://github.com/alexhopeoconnor/paseo-codium#setup) and
 [companion instructions](https://github.com/alexhopeoconnor/paseo-codium/tree/8f6d04274f1f226a8bcb9fbfa8fd6dfbdb4c4a97/companion).
@@ -111,13 +117,14 @@ embedded mode also requires the same Unix user, the companion, and a framing pol
 Paseo origin. Enter your own HTTPS origin, such as `https://codium.example.com`, in Connection settings.
 External-browser mode works without the companion.
 
-Overview needs no companion or persisted settings. It observes activity without loading provider
-sessions. Its short streaming excerpts remain bounded independently of the Chat preview preference.
+Overview needs no editor companion. Its appearance settings are persisted by the host.
+It observes activity without loading provider sessions. Its short streaming excerpts remain
+bounded independently of the Chat preview preference.
 See its [host requirements and acceptance guide](https://github.com/alexhopeoconnor/paseo-overview#host-requirements).
 
 Report fork/package issues in [this repository](https://github.com/alexhopeoconnor/paseo/issues).
 Upstream authorship, licenses and notices are retained. The following product overview describes
-upstream Paseo; upstream npm packages and Docker images do not include these workstation patches.
+upstream Paseo; upstream npm packages and Docker images do not include these fork customizations.
 
 <p align="center">
   <a href="README.md">English</a> ·

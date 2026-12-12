@@ -713,8 +713,18 @@ test("Nix builds apply dependency patches before compiling while keeping install
       callIndex < buildPhase.indexOf("npm rebuild node-pty"),
       `${file} applies dependency patches before rebuilding node-pty`,
     );
+    // package.nix uses the aggregate build:server script; desktop-package.nix
+    // compiles the server workspace directly.
+    const serverBuildIndexes = [
+      "npm run build:server",
+      "npm run build --workspace=@getpaseo/server",
+    ]
+      .map((command) => buildPhase.indexOf(command))
+      .filter((index) => index !== -1);
+
+    assert.ok(serverBuildIndexes.length > 0, `${file} compiles server workspaces`);
     assert.ok(
-      callIndex < buildPhase.indexOf("npm run build:server"),
+      callIndex < Math.min(...serverBuildIndexes),
       `${file} applies dependency patches before compiling workspaces`,
     );
 

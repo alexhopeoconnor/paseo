@@ -10328,7 +10328,6 @@ test("workspace auto-name replaces the unchanged prompt title", async () => {
 });
 
 test("workspace auto-name uses the backing root for a nested worktree", async () => {
-  vi.useFakeTimers();
   const tempDir = realpathSync(mkdtempSync(path.join(tmpdir(), "workspace-auto-name-rejected-")));
   const repoDir = path.join(tempDir, "repo");
   mkdirSync(repoDir);
@@ -10398,6 +10397,7 @@ test("workspace auto-name uses the backing root for a nested worktree", async ()
   });
 
   try {
+    vi.useFakeTimers();
     workspaceAutoName.scheduleForWorktree({
       workspace,
       firstAgentContext: { prompt: "Fix checkout title" },

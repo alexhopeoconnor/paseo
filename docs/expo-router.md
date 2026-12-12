@@ -44,6 +44,13 @@ status. Do not redirect to another online host just because the remembered host
 is still connecting or offline; the workspace screen owns that offline/loading
 state.
 
+Keep `/new` registered while host startup is pending. Its
+`HostRouteBootstrapBoundary` shows startup progress without removing the route
+or its draft query parameters. A `Stack.Protected` readiness guard discards the
+route and falls back to `/`, which restores the remembered workspace instead.
+The daemon-start service publishes pending state while deciding whether to start,
+so this also matters when built-in daemon management is disabled.
+
 This split is deliberate. The host layout must mount first so native local
 dynamic params exist before any nested workspace leaf is selected.
 

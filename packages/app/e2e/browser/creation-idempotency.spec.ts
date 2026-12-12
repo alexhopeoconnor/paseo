@@ -227,10 +227,13 @@ test("editing a failed New workspace submission starts without a request key con
     await fillComposerDraft(page, "Start original worktree task.");
     await page.getByRole("button", { name: "Create", exact: true }).click();
 
-    const composerError = page.getByTestId("composer-error").filter({ visible: true }).first();
+    const composerErrors = page.getByTestId("composer-error").filter({ visible: true });
+    const composerError = composerErrors.first();
     await expect(composerError).toContainText("Unable to resolve repository default branch");
-    // The failure renders once in the composer alert, not duplicated in a top toast.
-    await expect(page.getByText("Unable to resolve repository default branch")).toHaveCount(1);
+    // The retained-checkpoint row repeats the error text as a separate recovery surface.
+    // Check the alert itself once, and guard against a duplicate top toast.
+    await expect(composerErrors).toHaveCount(1);
+    await expect(page.getByTestId("app-toast")).toHaveCount(0);
 
     await selectWorkspaceIsolation(page, "local");
     await fillComposerDraft(page, "hi");

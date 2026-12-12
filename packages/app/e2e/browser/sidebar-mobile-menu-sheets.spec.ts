@@ -15,10 +15,18 @@ async function closeMenuSheet(page: Page): Promise<void> {
 test("display preferences and workspace kebabs open action sheets on compact layouts", async ({
   page,
 }) => {
-  const seeded = await seedWorkspace({ repoPrefix: "sidebar-mobile-menu-sheet-" });
-  const secondProject = await seedWorkspace({ repoPrefix: "sidebar-mobile-menu-filter-" });
+  const seeded = await seedWorkspace({ repoPrefix: "sidebar-mobile-menu-sheet-", git: false });
+  const secondProject = await seedWorkspace({
+    repoPrefix: "sidebar-mobile-menu-filter-",
+    git: false,
+  });
 
   try {
+    await seeded.client.setWorkspaceLabel({
+      workspaceId: seeded.workspaceId,
+      label: { name: "Menu filter label", color: "red" },
+      assigned: true,
+    });
     await gotoAppShell(page);
     await page.getByRole("button", { name: "Open menu", exact: true }).click();
     await waitForSidebarHydration(page);
@@ -30,8 +38,11 @@ test("display preferences and workspace kebabs open action sheets on compact lay
       /^Title/,
       "Show",
       "Project",
+      "Labels",
       "Show background",
     ]);
+    await page.getByTestId("sidebar-display-label-filter").click();
+    await expect(page.getByTestId("sidebar-label-filter-option-Menu filter label")).toBeVisible();
     await closeMenuSheet(page);
 
     const workspaceRow = page.getByTestId(

@@ -22,6 +22,8 @@ export default defineConfig({
         {
           command:
             "node e2e/seed-cache.mjs && npm run build && npm run preview -- --host 127.0.0.1 --port 8187 --strictPort",
+          // A cold Vite build can exceed Playwright's 60 s default on a slower host.
+          timeout: 180_000,
           // Probe the server without running the homepage loader's live GitHub requests.
           url: new URL("/logo.svg", baseURL).href,
           stdout: "pipe",

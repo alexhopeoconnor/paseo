@@ -325,6 +325,23 @@ checks must be repeated with the final artifact. The plugin builder can archive 
 checkout at the exact signed lock commit, so accepted artifacts never depend on dirty
 or untracked source and a reviewed plugin commit need not be pushed merely to build it.
 
+### External recovery archives
+
+Document external recovery material by its full path, release/date, purpose and
+replay requirements. Do not create workspace or repository symlinks into DevShare.
+Use explicit archive paths for historical replay, and keep current build inputs
+bound to their own source and artifact receipts.
+
+The historical `0.17.6-workstation.2` archive is at
+`<DevShare root>/paseo/recovery/2026-11-27-v0.17.6-workstation.2/`.
+Resolve the DevShare root from the maintainer's local deployment/recovery manifest;
+keep machine-specific absolute paths in that private manifest, outside source.
+Its `verification/` and `handoffs/` directories retain old acceptance, recovery
+inputs and maintenance context. They are not inputs to current package builds.
+The project-root compatibility symlinks were removed on 13 December 2026;
+the archive's README and relocation receipt preserve the earlier layout.
+Retain the archive until its recovery consumers have been reviewed.
+
 ### v0.21.1 workstation draft migration
 
 The first candidate startup imports supported drafts into `paseo-drafts-owned`.

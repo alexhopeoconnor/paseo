@@ -7,8 +7,7 @@ import { startGitCommandMetrics, stopGitCommandMetrics } from "@server/utils/run
 
 import { getCheckoutDiff } from "./checkout-git.js";
 
-function initRepoWithTrackedChanges(fileCount: number): { tempDir: string; repoDir: string } {
-  const tempDir = realpathSync(mkdtempSync(join(tmpdir(), "checkout-git-batch-test-")));
+function initRepoWithTrackedChanges(tempDir: string, fileCount: number): { repoDir: string } {
   const repoDir = join(tempDir, "repo");
 
   mkdirSync(repoDir, { recursive: true });
@@ -28,21 +27,25 @@ function initRepoWithTrackedChanges(fileCount: number): { tempDir: string; repoD
     writeFileSync(join(repoDir, `file-${i}.txt`), `after-${i}\n`);
   }
 
-  return { tempDir, repoDir };
+  return { repoDir };
 }
 
 describe("checkout git diff batching", () => {
-  let tempDir: string;
+  let tempDir: string | undefined;
   let repoDir: string;
 
   beforeEach(() => {
-    const setup = initRepoWithTrackedChanges(20);
-    tempDir = setup.tempDir;
-    repoDir = setup.repoDir;
+    const created = mkdtempSync(join(tmpdir(), "checkout-git-batch-test-"));
+    tempDir = created;
+    tempDir = realpathSync(created);
+    repoDir = initRepoWithTrackedChanges(tempDir, 20).repoDir;
   });
 
   afterEach(() => {
-    rmSync(tempDir, { recursive: true, force: true });
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+      tempDir = undefined;
+    }
   });
 
   it("collects ordinary tracked patches with one bounded Git command", async () => {

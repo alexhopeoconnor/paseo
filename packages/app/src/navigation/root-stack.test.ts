@@ -1,12 +1,55 @@
-import { describe, expect, it } from "vitest";
+import { createElement, Fragment, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
 import { resolveCenterSlotPinnedWidth } from "@/shell-layout/region-slot";
 import {
   COMPACT_SETTINGS_DETAIL_OPTIONS,
+  AppRootStack,
   PROTECTED_ROOT_SCREENS,
   ROOT_STACK_SCREEN_OPTIONS,
   UNPROTECTED_ROOT_SCREENS,
   resolveRootStackScreenOptions,
 } from "./root-stack";
+
+vi.mock("@/constants/layout", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/constants/layout")>()),
+  useIsCompactFormFactor: () => false,
+}));
+
+vi.mock("@/runtime/host-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/runtime/host-runtime")>()),
+  useHosts: () => [],
+}));
+
+function RouteStack({ children }: { children?: ReactNode }) {
+  return createElement(Fragment, null, children);
+}
+
+function RouteScreen({ name }: { name: string }) {
+  return createElement("span", { "data-route": name });
+}
+
+function RouteGuard({ guard, children }: { guard: boolean; children?: ReactNode }) {
+  return guard ? createElement(Fragment, null, children) : null;
+}
+
+describe("root stack startup route availability", () => {
+  it.each([false, true])("keeps the new draft route registered when ready=%s", (storeReady) => {
+    const routes = renderToStaticMarkup(
+      createElement(AppRootStack, {
+        storeReady,
+        StackComponent: RouteStack,
+        ScreenComponent: RouteScreen,
+        ProtectedComponent: RouteGuard,
+      }),
+    );
+
+    expect(routes).toContain('data-route="new"');
+    expect(routes).toContain('data-route="h/[serverId]"');
+    expect(routes).toContain('data-route="index"');
+    expect(routes.includes('data-route="welcome"')).toBe(storeReady);
+  });
+});
 
 const SETTINGS_DETAIL_SCREENS = new Set([
   "settings/[section]",

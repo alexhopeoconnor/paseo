@@ -160,12 +160,17 @@ let claudeModelIdsFromJson: string[] = [];
 let claudeModelsFromJson: ProviderModel[] = [];
 
 const ctx = await createE2ETestContext({ timeout: 120000 });
+// list_provider_models has a 90 s client RPC deadline; the helper's 60 s default
+// killed a cold OpenCode catalog refresh before that inner deadline.
+const PROVIDER_MODELS_CLI_TIMEOUT_MS = 100_000;
 
 async function runProviderModelsJson(provider: string): Promise<ProviderModel[]> {
   const transientNeedles = ["transport closed", "timed out", "timeout", "socket", "econn"];
 
   async function attemptRun(attempt: number): Promise<ProviderModel[]> {
-    const result = await ctx.paseo(["provider", "models", provider, "--json"]);
+    const result = await ctx.paseo(["provider", "models", provider, "--json"], {
+      timeout: PROVIDER_MODELS_CLI_TIMEOUT_MS,
+    });
     if (result.exitCode === 0) {
       return JSON.parse(result.stdout.trim()) as ProviderModel[];
     }

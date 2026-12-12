@@ -32,13 +32,6 @@ const patchedPackages = [
     nodeModulesPath: "node_modules/query-string",
     patchPrefix: "query-string+",
   },
-  // Expo Router's web NavigationContainer executes this bundled React Navigation fork, rather
-  // than @react-navigation/native. Backport the target-entry guard and bounded Firefox traversal
-  // fix until Expo Router ships it: react-navigation 5478a622, 51c301ce, fc82c1b6.
-  {
-    nodeModulesPath: "node_modules/expo-router",
-    patchPrefix: "expo-router+",
-  },
   // Registry cleanup: remove after react-native-unistyles ships
   // https://github.com/jpudysz/react-native-unistyles/pull/1203.
   // Adaptive themes: keep until colorScheme reads no longer consume listener-owned media changes.

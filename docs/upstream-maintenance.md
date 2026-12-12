@@ -30,6 +30,37 @@ The complete v0.21.1 history includes #12599, #12823, #12818, #12819, #12825,
 - The release packet records the source signatures, package and payload hashes,
   browser results and copied-state rehearsal for the selected set.
 
+### Post-release creation reconciliation
+
+Review against [upstream #13077](https://github.com/getpaseo/paseo/pull/13077)
+uses its final head `701e44998fa3099212684e07170b5ab4b67f080f` and merge
+`49c2dcfebfe35a17a16ee6546f773b21b5743173`, rather than moving `main`.
+The selected upstream release remains v0.21.1.
+
+- Retain the fork's existing durable pending/dispatch protection. Matched checks
+  on workstation.8 and the proposed upstream-style reactive slot both retained
+  the submitted text, made it read-only, disabled Create, and admitted no extra
+  request from Enter after remount. The additional reactive slot and composer
+  flag did not establish a missing protection, so they are not carried forward.
+- Keep the stable host/draft-key/occurrence identity for promise coalescing.
+  Retrying one occurrence joins its existing promise; explicitly starting a
+  fresh occurrence remains a separate submission, even with identical text.
+  The submitted snapshot stays locked; Start fresh gives the user a new editor.
+- Retain durable attempts, checkpoint ownership and idempotency across reloads.
+  Upstream explicitly excludes uncertain-start recovery, empty workspaces and
+  terminal launches from this PR; its in-memory slot does not replace those
+  contracts. No moving-main merge is needed for this reconciliation.
+- Fix exact pending-token cleanup and draft ownership checks for delayed failures.
+  A superseded background attempt must not replace current feedback; an owning
+  failure must release only its own pending state and remain visible. A generic
+  provisioning failure remains outcome-unknown when partial effects are possible.
+
+The relevant implementation is in `screens/new-workspace/submission-identity.ts`
+and `new-workspace-screen.tsx`. Acceptance exercises remount while pending,
+Create and keyboard blocking, fresh-occurrence independence and delayed
+owning/non-owning rejections. Pure policy tests alone do not establish mounted
+UI behavior. Exact source/package results belong to the release packet.
+
 ## Historical v0.19.0 integration
 
 The selected release is `v0.19.0`, commit `8c2c5d510379de557721022f5af3c38e27960498`

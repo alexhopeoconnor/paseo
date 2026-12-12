@@ -26,13 +26,14 @@ export const PROTECTED_ROOT_SCREENS = [
   "settings/index",
   "settings/[section]",
   "settings/hosts/index",
-  "new",
   "open-project",
   "sessions",
   "schedules",
 ] as const;
 
 export const UNPROTECTED_ROOT_SCREENS = [
+  // Its bootstrap boundary holds the content without discarding a restored draft URL.
+  "new",
   "h/[serverId]",
   "settings/device-hosts/[serverId]",
   "settings/hosts/[serverId]/index",
