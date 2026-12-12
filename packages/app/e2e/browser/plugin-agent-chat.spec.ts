@@ -51,7 +51,10 @@ test.describe("AgentChat", () => {
       await openAgentInEmbed(page);
 
       await test.step("controls: none is a message box and Send", async () => {
-        await expect(embed(page).getByTestId("user-message")).toContainText(FIRST_PROMPT);
+        // Opening the first embedded chat also loads its history pane from Metro.
+        await expect(embed(page).getByTestId("user-message")).toContainText(FIRST_PROMPT, {
+          timeout: 30_000,
+        });
         await expect(embed(page).getByTestId("assistant-message").first()).toBeVisible();
         await expect(
           embed(page).getByRole("textbox", { name: "Message agent..." }),
