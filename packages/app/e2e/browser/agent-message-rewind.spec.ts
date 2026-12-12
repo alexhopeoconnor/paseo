@@ -275,7 +275,8 @@ test.describe("Agent message rewind", () => {
 
   test("does not offer rewind for daemon-handled prompts", async ({ page }) => {
     const commandPrompt = "/mock handled-command";
-    const providerPrompt = "Keep this provider-bound prompt rewindable.";
+    // Keep the provider turn interruptible while the test inspects its rewind action.
+    const providerPrompt = "Hold a running shell tool call for 120000ms.";
     const agent = await seedMockAgentWorkspace({
       repoPrefix: "message-rewind-daemon-command-",
       title: "Message rewind daemon command",
