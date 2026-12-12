@@ -17,7 +17,10 @@ async function leaveFileLink(page: Page): Promise<void> {
 
 async function openLinkedFile(page: Page): Promise<void> {
   await page.getByRole("link", { name: "the guide", exact: true }).click();
-  await expect(page.getByTestId("markdown-preview-frame")).toContainText("Example guide");
+  // Opening the first file also loads the file pane from the development bundler.
+  await expect(page.getByTestId("markdown-preview-frame")).toContainText("Example guide", {
+    timeout: 30_000,
+  });
   await leaveFileLink(page);
 }
 

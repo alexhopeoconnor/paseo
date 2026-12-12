@@ -116,6 +116,7 @@ test("a narrow desktop window keeps the desktop actions in the file sheet menu",
 test("compact opens files and subagents in a sheet, leaving the tabs for agents", async ({
   page,
 }) => {
+  test.setTimeout(120_000);
   await page.setViewportSize({ width: 390, height: 844 });
   const workspace = await seedMockAgentWorkspace({
     repoPrefix: "compact-workspace-sheet-",
@@ -144,7 +145,8 @@ test("compact opens files and subagents in a sheet, leaving the tabs for agents"
 
       const fileSheet = sheet(page, "linked.ts");
       await expect(fileSheet).toBeVisible();
-      await expect(fileSheet.getByText("three")).toBeVisible();
+      // The development bundler loads the file pane on its first open.
+      await expect(fileSheet.getByText("three")).toBeVisible({ timeout: 30_000 });
       await expectSheetAtSnap(page, "linked.ts");
       await expect(
         sheetHeader(page, "linked.ts").getByRole("button", { name: "Open as tab" }),

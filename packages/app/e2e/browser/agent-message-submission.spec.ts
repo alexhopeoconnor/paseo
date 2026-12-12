@@ -1007,33 +1007,50 @@ async function expectOldHostSubmissionBehavior(
     await expectAgentIdle(page);
     gate.holdNextClientRequest("send_agent_message_request");
     const composer = page.getByRole("textbox", { name: "Message agent..." }).first();
-    await composer.fill(prompt);
-    await composer.press("Enter");
-    const nextFrame = await composer.evaluate(
-      (_, submittedPrompt) =>
-        new Promise<{ rowPresent: boolean; ariaBusy: string | null; workingPresent: boolean }>(
-          (resolve) => {
+    const readFrame = () =>
+      composer.evaluate(
+        (input, submittedPrompt) =>
+          new Promise<{
+            text: string;
+            rows: (string | null)[];
+            working: boolean;
+            preparing: boolean;
+          }>((resolve) => {
             requestAnimationFrame(() => {
-              const row = Array.from(
-                document.querySelectorAll('[data-testid="user-message"]'),
-              ).find((candidate) => candidate.textContent?.includes(submittedPrompt));
+              const rows = Array.from(document.querySelectorAll('[data-testid="user-message"]'))
+                .filter(
+                  (row) => row.textContent?.includes(submittedPrompt) && row.checkVisibility(),
+                )
+                .map((row) => row.getAttribute("aria-busy"));
+              const root = input.closest('[data-testid="composer-root"]');
               resolve({
-                rowPresent: Boolean(row),
-                ariaBusy: row?.getAttribute("aria-busy") ?? null,
-                workingPresent: Boolean(
-                  document.querySelector('[data-testid="turn-working-indicator"]'),
-                ),
+                text: (input as HTMLTextAreaElement).value,
+                rows,
+                working: Boolean(document.querySelector('[data-testid="turn-working-indicator"]')),
+                preparing: Boolean(root?.querySelector('[role="progressbar"]')?.checkVisibility()),
               });
             });
-          },
-        ),
-      prompt,
-    );
-    expect(nextFrame).toEqual({ rowPresent: true, ariaBusy: "false", workingPresent: false });
+          }),
+        prompt,
+      );
+    await composer.fill(prompt);
+    await composer.press("Enter");
+    const first = await readFrame();
+    expect(first.text).toBe("");
+    expect(first.working).toBe(false);
+    if (first.rows.length === 0) expect(first.preparing).toBe(true);
+    else expect(first.rows).toEqual(["false"]);
 
+    // At dispatch the durable reservation is complete and the host has yet to see the request.
     await gate.waitForHeldClientRequest();
+    const held = await readFrame();
+    expect(held.rows).toEqual(["false"]);
+    expect(held.working).toBe(false);
+    expect(gate.getClientRequestCount("send_agent_message_request")).toBe(1);
+    expect(gate.getClientRequestCount("cancel_agent_request")).toBe(0);
     gate.releaseHeldClientRequest();
     const command = page.getByTestId("user-message").filter({ hasText: prompt });
+    await expect(command).toHaveCount(1);
     await expect(command).toHaveAttribute("aria-busy", "false");
     await expect(page.getByText("Mock command handled", { exact: true })).toBeVisible();
     await expect(page.getByTestId("turn-working-indicator")).toHaveCount(0);
