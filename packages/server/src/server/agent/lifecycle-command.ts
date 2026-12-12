@@ -127,34 +127,21 @@ export async function archiveAgentCommand(
   agentId: string,
 ): Promise<ArchiveAgentResult> {
   const liveAgent = dependencies.agentManager.getAgent(agentId);
-  let record: StoredAgentRecord | null;
-  if (liveAgent) {
-    await dependencies.agentManager.clearAgentAttention(agentId).catch(() => undefined);
-    const archived = await dependencies.agentManager.archiveAgent(agentId);
-    if (liveAgent.internal) {
-      return { agentId, archivedAt: archived.archivedAt, record: null };
-    }
-    record = await dependencies.agentStorage.get(agentId);
-  } else {
-    const stored = await dependencies.agentStorage.get(agentId);
-    if (stored) {
-      record = await archiveStoredAgent(dependencies, agentId);
-    } else {
-      // A partially archived internal parent deliberately has no storage
-      // record. Its manager-owned retirement anchor replays unfinished child
-      // cleanup when the caller explicitly retries archive.
-      const archived = await dependencies.agentManager.archiveAgent(agentId);
-      return { agentId, archivedAt: archived.archivedAt, record: null };
-    }
+  const { archivedAt } = await dependencies.agentManager.archiveAgentForClient(agentId);
+  if (liveAgent?.internal) {
+    return { agentId, archivedAt, record: null };
   }
-
+  const record = await dependencies.agentStorage.get(agentId);
   if (!record) {
+    // A partially archived internal parent deliberately has no storage record.
+    // Its selected retired anchor already replayed unfinished child cleanup in
+    // the manager-owned archive transition above.
+    if (!liveAgent) return { agentId, archivedAt, record: null };
     throw new Error(`Agent not found in storage after archive: ${agentId}`);
   }
   if (!record.archivedAt) {
     throw new Error(`Agent missing archivedAt after archive: ${agentId}`);
   }
-
   return {
     agentId,
     archivedAt: record.archivedAt,
@@ -243,16 +230,4 @@ export async function setAgentModeCommand(
     input.expectedProvider ? { expectedProvider: input.expectedProvider } : undefined,
   );
   return { modeId: input.modeId, notice };
-}
-async function archiveStoredAgent(
-  dependencies: Pick<AgentLifecycleCommandDependencies, "agentManager" | "agentStorage">,
-  agentId: string,
-): Promise<StoredAgentRecord> {
-  const existing = await dependencies.agentStorage.get(agentId);
-  if (!existing) {
-    throw new Error(`Agent not found: ${agentId}`);
-  }
-
-  const archivedAt = new Date().toISOString();
-  return dependencies.agentManager.archiveSnapshot(agentId, archivedAt);
 }

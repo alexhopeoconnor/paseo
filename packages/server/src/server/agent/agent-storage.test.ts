@@ -6,6 +6,7 @@ import { promises as fs } from "node:fs";
 import { Session as InspectorSession } from "node:inspector/promises";
 import type { HeapProfiler } from "node:inspector";
 
+import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent-storage.js";
 import { buildConfigOverrides, buildSessionConfig } from "../persistence-hooks.js";
@@ -1086,6 +1087,58 @@ describe("AgentStorage", () => {
     await expect(storage.listByWorkspace("workspace-1")).resolves.toMatchObject([
       { id: "workspace-agent" },
     ]);
+  });
+
+  test("hasChildren follows reparenting, clears, removal, and reload without empty buckets", async () => {
+    const internals = storage as unknown as {
+      childrenByParent: Map<string, Set<string>>;
+      parentById: Map<string, string>;
+    };
+    const timestamp = "2026-01-01T00:00:00.000Z";
+    const record = (id: string, parentAgentId?: string) => ({
+      id,
+      provider: "codex" as const,
+      cwd: "/tmp/project",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      labels: parentAgentId ? { [PARENT_AGENT_ID_LABEL]: parentAgentId } : {},
+    });
+
+    await storage.upsert(record("parent-a"));
+    await storage.upsert(record("parent-b"));
+    await storage.upsert(record("child", "parent-a"));
+
+    await expect(storage.hasChildren("parent-a")).resolves.toBe(true);
+    await expect(storage.hasChildren("parent-b")).resolves.toBe(false);
+    expect(internals.childrenByParent.get("parent-a")).toEqual(new Set(["child"]));
+    expect(internals.childrenByParent.has("parent-b")).toBe(false);
+
+    // Rewriting an unchanged parent label leaves the same single index entry.
+    await storage.upsert(record("child", "parent-a"));
+    expect(internals.childrenByParent.get("parent-a")).toEqual(new Set(["child"]));
+    expect(internals.parentById.get("child")).toBe("parent-a");
+
+    await storage.upsert(record("child", "parent-b"));
+    await expect(storage.hasChildren("parent-a")).resolves.toBe(false);
+    await expect(storage.hasChildren("parent-b")).resolves.toBe(true);
+    expect(internals.childrenByParent.has("parent-a")).toBe(false);
+    expect(internals.childrenByParent.get("parent-b")).toEqual(new Set(["child"]));
+
+    await storage.upsert(record("child"));
+    await expect(storage.hasChildren("parent-b")).resolves.toBe(false);
+    expect(internals.childrenByParent.has("parent-b")).toBe(false);
+    expect(internals.parentById.has("child")).toBe(false);
+
+    await storage.upsert(record("child", "parent-a"));
+    await storage.remove("child");
+    await expect(storage.hasChildren("parent-a")).resolves.toBe(false);
+    expect(internals.childrenByParent.has("parent-a")).toBe(false);
+    expect(internals.parentById.has("child")).toBe(false);
+
+    await storage.upsert(record("reloaded-child", "parent-b"));
+    const restarted = new AgentStorage(storagePath, createTestLogger());
+    await expect(restarted.hasChildren("parent-b")).resolves.toBe(true);
+    await expect(restarted.hasChildren("parent-a")).resolves.toBe(false);
   });
 
   test("internal flag is persisted and reloaded", async () => {

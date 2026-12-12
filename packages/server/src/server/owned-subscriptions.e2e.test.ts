@@ -839,6 +839,15 @@ test("public timeline observers distinguish repeated provider history from fresh
         {
           type: "timeline",
           provider: "codex",
+          item: {
+            type: "user_message",
+            messageId: "historical-prompt",
+            text: "Historical prompt",
+          },
+        },
+        {
+          type: "timeline",
+          provider: "codex",
           item: { type: "assistant_message", text: "Historical output" },
         },
       ],
@@ -854,13 +863,23 @@ test("public timeline observers distinguish repeated provider history from fresh
       if ("timestamp" in update && update.event.type === "timeline") updates.push(update);
     });
     await subscription.ready;
-    // A stock Reload agent broadcasts freshly loaded history to existing observers.
+    // Reload keeps the empty owned timeline; hydrating the provider's whole
+    // turn appends and publishes both historical rows as a replay.
     await daemon.daemon.agentManager.reloadAgentSession(agent.id, undefined, {
       rehydrateFromDisk: true,
     });
     await daemon.daemon.agentManager.hydrateTimelineFromProvider(agent.id, { broadcast: true });
-    await expect.poll(() => updates.length).toBe(1);
-    expect(updates[0]?.replayed).toBe(true);
+    await expect.poll(() => updates.length).toBe(2);
+    expect(
+      updates.map((update) => (update.event.type === "timeline" ? update.event.item : null)),
+    ).toMatchObject([
+      { type: "user_message", messageId: "historical-prompt", text: "Historical prompt" },
+      { type: "assistant_message", text: "Historical output" },
+    ]);
+    expect(updates.every((update) => update.replayed === true)).toBe(true);
+    expect(updates[0]?.seq).toBeTypeOf("number");
+    expect(updates[1]?.seq).toBeGreaterThan(updates[0]!.seq!);
+    expect(updates[1]?.epoch).toBe(updates[0]?.epoch);
 
     // .19 reconciliation is append-only: forcing it again cannot duplicate the
     // owned rows or emit them as if they were loaded anew.
@@ -872,15 +891,16 @@ test("public timeline observers distinguish repeated provider history from fresh
       force: true,
       broadcast: true,
     });
-    expect(updates).toHaveLength(1);
+    expect(updates).toHaveLength(2);
 
     await daemon.daemon.agentManager.appendTimelineItem(agent.id, {
       type: "assistant_message",
       text: "Fresh output",
     });
-    await expect.poll(() => updates.length).toBe(2);
-    expect(updates[1]).not.toHaveProperty("replayed");
-    expect(updates[1].event).toMatchObject({ item: { text: "Fresh output" } });
+    await expect.poll(() => updates.length).toBe(3);
+    expect(updates[2]).not.toHaveProperty("replayed");
+    expect(updates[2]!.event).toMatchObject({ item: { text: "Fresh output" } });
+    expect(updates[2]?.seq).toBeGreaterThan(updates[1]!.seq!);
     await subscription.release();
   } finally {
     await api.dispose();

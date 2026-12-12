@@ -219,10 +219,11 @@ export async function pasteFilesIntoComposer(page: Page, files: TransferFile[]):
     await input.focus();
     return await input.evaluate((element, transfer) => {
       const event = new ClipboardEvent("paste", {
-        clipboardData: transfer,
         bubbles: true,
         cancelable: true,
       });
+      // Firefox ignores clipboardData in the ClipboardEvent constructor.
+      Object.defineProperty(event, "clipboardData", { value: transfer });
       return !element.dispatchEvent(event);
     }, clipboardData);
   } finally {

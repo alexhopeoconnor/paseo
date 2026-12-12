@@ -27,6 +27,7 @@ import {
   type AgentOwner,
   type DaemonAgentOwner,
 } from "./agent-owner.js";
+import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { controlsFromFeatures } from "@getpaseo/protocol/option-controls";
 import { foldFeatureValues } from "./option-controls.js";
 import type { AgentLifecycleStatus } from "@getpaseo/protocol/agent-lifecycle";
@@ -567,6 +568,8 @@ export class AgentStorage {
   private daemonExecutionKeysByAgentId: Map<string, string> = new Map();
   private readonly idsByWorkspace = new Map<string, Set<string>>();
   private readonly workspaceById = new Map<string, string>();
+  private readonly childrenByParent = new Map<string, Set<string>>();
+  private readonly parentById = new Map<string, string>();
   private readonly activeIds = new Set<string>();
   private readonly promptTimeByAgent = new Map<string, string>();
   private readonly promptTimes = new Map<string, string>();
@@ -655,6 +658,18 @@ export class AgentStorage {
       this.workspaceById.set(record.id, record.workspaceId);
     }
     this.indexPromptTime(record, previous);
+    this.indexParent(record);
+  }
+
+  private indexParent(record: StoredAgentRecord): void {
+    const nextParentAgentId = getParentAgentIdFromLabels(record.labels);
+    if ((this.parentById.get(record.id) ?? null) === nextParentAgentId) return;
+    this.removeParentIndex(record.id);
+    if (!nextParentAgentId) return;
+    const children = this.childrenByParent.get(nextParentAgentId) ?? new Set<string>();
+    children.add(record.id);
+    this.childrenByParent.set(nextParentAgentId, children);
+    this.parentById.set(record.id, nextParentAgentId);
   }
 
   private indexPromptTime(record: StoredAgentRecord, previous: string | undefined): void {
@@ -721,6 +736,12 @@ export class AgentStorage {
 
   async listByWorkspace(workspaceId: string): Promise<StoredAgentRecord[]> {
     return this.listByWorkspaces([workspaceId], { includeArchived: true });
+  }
+
+  /** Whether one stored record has a direct child, from the index maintained with the cache. */
+  async hasChildren(parentAgentId: string): Promise<boolean> {
+    await this.load();
+    return (this.childrenByParent.get(parentAgentId)?.size ?? 0) > 0;
   }
 
   async findByDaemonExecution(owner: DaemonAgentOwner): Promise<StoredAgentRecord | null> {
@@ -889,6 +910,7 @@ export class AgentStorage {
       this.idsByWorkspace.get(workspaceId)?.delete(agentId);
       this.refreshPromptTime(workspaceId);
     }
+    this.removeParentIndex(agentId);
     this.cache.delete(agentId);
     this.removeOwnerIndex(agentId);
     this.pathById.delete(agentId);
@@ -953,6 +975,8 @@ export class AgentStorage {
     this.cache.clear();
     this.pathById.clear();
     this.pathsById.clear();
+    this.childrenByParent.clear();
+    this.parentById.clear();
     this.daemonAgentIdsByExecution.clear();
     this.daemonExecutionKeysByAgentId.clear();
 
@@ -1083,6 +1107,15 @@ export class AgentStorage {
       this.daemonAgentIdsByExecution.set(key, record.id);
       this.daemonExecutionKeysByAgentId.set(record.id, key);
     }
+  }
+
+  private removeParentIndex(agentId: string): void {
+    const parentAgentId = this.parentById.get(agentId);
+    if (!parentAgentId) return;
+    this.parentById.delete(agentId);
+    const children = this.childrenByParent.get(parentAgentId);
+    children?.delete(agentId);
+    if (children?.size === 0) this.childrenByParent.delete(parentAgentId);
   }
 
   private removeOwnerIndex(agentId: string): void {

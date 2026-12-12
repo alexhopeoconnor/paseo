@@ -2538,8 +2538,20 @@ export class AgentManager {
     if (direct || !record.archivedAt) return direct;
 
     // Only archived parents need their descendants. Keep frequent live/detail
-    // projections on the exact-record path above.
+    // projections on the exact-record path above; a leaf needs no inventory.
+    if (!(await this.hasArchiveOperationChildren(agentId))) return null;
     return (await this.getArchiveOperations([agentId])).get(agentId) ?? null;
+  }
+
+  private async hasArchiveOperationChildren(agentId: string): Promise<boolean> {
+    if (this.registry && (await this.registry.hasChildren(agentId))) return true;
+    for (const agent of this.agents.values()) {
+      if (getParentAgentIdFromLabels(agent.labels) === agentId) return true;
+    }
+    for (const entry of this.retiredInternalAgents.values()) {
+      if (getParentAgentIdFromLabels(entry.record.labels) === agentId) return true;
+    }
+    return false;
   }
 
   /**
@@ -5129,6 +5141,7 @@ export class AgentManager {
     agentId: string,
     fence: ArchiveFence,
     operation: ArchiveControlOperation["kind"],
+    clientArchive = false,
   ): Promise<void> {
     const stop = async () => {
       let agent = this.requireSessionAgent(agentId);
@@ -5143,12 +5156,7 @@ export class AgentManager {
       // to settle their own interrupt before cleanup; stored records use it
       // only when their provider can address that exact persisted session.
       if (!canStopPersistedNativeSession) {
-        await this.interruptResidentSessionBeforeArchive(agentId, fence);
-        await this.drainPreAdmittedArchiveWork(agentId, fence);
-        // A pre-admitted foreground start can become live after the first
-        // interrupt observed no manager run. Archive admission is fenced, so a
-        // second bounded resident interrupt catches that one remaining start.
-        await this.interruptResidentSessionBeforeArchive(agentId, fence);
+        await this.stopResidentSessionBeforeArchive(agent, fence, clientArchive);
         return;
       }
       // Let every pre-admitted start/replacement settle before deriving native
@@ -5214,6 +5222,36 @@ export class AgentManager {
       }
     };
     await this.runRequiredArchiveStop(agentId, fence, stop());
+  }
+
+  private async stopResidentSessionBeforeArchive(
+    agent: ActiveManagedAgent,
+    fence: ArchiveFence,
+    clientArchive: boolean,
+  ): Promise<void> {
+    const { id: agentId, persistence } = agent;
+    // Only the released client top-level archive may skip an idle
+    // interrupt. Direct manager archive, internal/cascade/terminate, null
+    // persistence, an exact native handle and any other admitted control
+    // work retain the established two-pass resident stop contract.
+    const ordinaryClientArchive =
+      clientArchive &&
+      Boolean(persistence?.sessionId) &&
+      !persistence?.nativeHandle &&
+      agent.pendingPermissions.size === 0 &&
+      agent.inFlightPermissionResponses.size === 0 &&
+      agent.pendingTurnClaim === null &&
+      !this.foregroundMutationTails.has(agentId) &&
+      !this.replacementMutationTails.has(agentId) &&
+      !this.providerSwitchReservations.has(agentId);
+    const hadPreAdmittedStart = this.runs.getPendingRun(agentId)?.start.status === "pending";
+    if (!ordinaryClientArchive || this.hasInFlightRun(agentId)) {
+      await this.interruptResidentSessionBeforeArchive(agentId, fence);
+    }
+    await this.drainPreAdmittedArchiveWork(agentId, fence);
+    if (!ordinaryClientArchive || hadPreAdmittedStart || this.hasInFlightRun(agentId)) {
+      await this.interruptResidentSessionBeforeArchive(agentId, fence);
+    }
   }
 
   private async drainPreAdmittedArchiveWork(agentId: string, fence: ArchiveFence): Promise<void> {
@@ -5658,19 +5696,22 @@ export class AgentManager {
     return { archivedAt: transition.archivedAt };
   }
 
-  /** archiveAgent from a client surface: settle its current run before the archive transition. */
+  /**
+   * Archive from a client surface. The manager-owned archive transition is
+   * installed before any awaited client preparation, so a duplicate request
+   * joins the same outcome. Preparation stays inside that admission: clear
+   * attention here, but leave interruption to the archive stop transition so a
+   * refused graceful cancellation can never bypass native settlement.
+   */
   async archiveAgentForClient(agentId: string): Promise<{ archivedAt: string }> {
-    if (this.getAgent(agentId)) {
-      if (this.hasInFlightRun(agentId)) await this.cancelAgentRun(agentId);
-      await this.clearAgentAttentionUnlocked(agentId).catch(() => undefined);
-    }
-    const transition = await this.archiveTransition(agentId);
+    const transition = await this.archiveTransition(agentId, undefined, "client");
     return { archivedAt: transition.archivedAt };
   }
 
   private async archiveTransition(
     agentId: string,
     requestedArchivedAt?: string,
+    origin: "client" | "manager" = "manager",
   ): Promise<ArchiveTransitionResult> {
     const fence = this.beginArchiveFence(agentId);
     if (fence.lateStop) {
@@ -5679,6 +5720,9 @@ export class AgentManager {
     return this.runArchiveControlOperation(agentId, "archive", async () => {
       try {
         return await this.runLifecycleMutation(agentId, async () => {
+          if (origin === "client" && this.agents.has(agentId)) {
+            await this.clearAgentAttentionUnlocked(agentId).catch(() => undefined);
+          }
           const stored = this.registry ? await this.registry.get(agentId) : null;
           await this.assertRetainedArchiveOwner(agentId, fence);
           if (stored) {
@@ -5692,7 +5736,12 @@ export class AgentManager {
             return { archivedAt: archived.archivedAt, record: archived };
           }
           if (this.agents.has(agentId)) {
-            const archived = await this.archiveAgentUnlocked(agentId, requestedArchivedAt, fence);
+            const archived = await this.archiveAgentUnlocked(
+              agentId,
+              requestedArchivedAt,
+              fence,
+              origin === "client",
+            );
             const record = this.registry ? await this.registry.get(agentId) : null;
             return {
               archivedAt: archived.archivedAt,
@@ -5741,6 +5790,7 @@ export class AgentManager {
     agentId: string,
     requestedArchivedAt?: string,
     fence?: ArchiveFence,
+    clientArchive = false,
   ): Promise<{ archivedAt: string }> {
     const archiveFence = fence ?? this.beginArchiveFence(agentId);
     await this.assertRetainedArchiveOwner(agentId, archiveFence);
@@ -5807,7 +5857,7 @@ export class AgentManager {
     this.assertArchiveIntentRetryOwner(agentId, stored, archiveFence, "archive");
 
     const archivedAt = requestedArchivedAt ?? new Date().toISOString();
-    await this.stopLiveAgentBeforeArchive(agentId, archiveFence, "archive");
+    await this.stopLiveAgentBeforeArchive(agentId, archiveFence, "archive", clientArchive);
     const settledPersistence = agent.persistence;
     this.retainSettledArchiveOwner(agentId, archiveFence, {
       session: agent.session,

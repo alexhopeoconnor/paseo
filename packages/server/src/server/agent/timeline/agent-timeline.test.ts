@@ -1378,6 +1378,21 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)("provider history over a $name backend
     expect(tail).toMatchObject({ epoch: first.head.epoch, startSeq: 1, endSeq: 4 });
   });
 
+  it("does not import provider history that has no prompt turn", async () => {
+    const { timeline } = await owned([]);
+    const before = await timeline.describe(scope);
+    const published: TimelineCommit[][] = [];
+
+    const result = await timeline.reconcileProviderHistory(scope, [reply("Historical output")], {
+      publish: (commits) => published.push(commits),
+    });
+
+    expect(result).toEqual({ kind: "unchanged" });
+    expect(published).toEqual([]);
+    expect(await timeline.readRows(scope)).toEqual([]);
+    expect(await timeline.describe(scope)).toEqual(before);
+  });
+
   it("acknowledges provider prompts that replay with a client ID", async () => {
     const timeline = new AgentTimeline(new DeferredTimelineBackend(create()));
     const steer = (id: string): TimelineEntry => ({

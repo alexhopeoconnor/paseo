@@ -193,8 +193,9 @@ test.describe("Composer attachments", () => {
         buffer: Buffer.from("# Clipboard notes"),
       };
       const handled = await pasteFilesIntoComposer(page, [file]);
-      await expect(page.getByText(file.name, { exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: file.name, exact: true })).toBeVisible();
+      const attachment = page.getByRole("button", { name: file.name, exact: true });
+      await expect(attachment).toBeVisible();
+      await expect(attachment).toContainText(file.name);
       expect(handled).toBe(true);
       await expectComposerDraft(page, "");
     });

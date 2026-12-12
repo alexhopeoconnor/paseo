@@ -7,18 +7,38 @@ import { createTestAgentClient } from "../test-utils/fake-agent-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
 
 test.each([
-  { name: "another archive", closeOnly: false, failChildClose: false, running: false },
-  { name: "a runtime close", closeOnly: true, failChildClose: false, running: false },
-  { name: "an archive of a running agent", closeOnly: false, failChildClose: false, running: true },
+  {
+    name: "another archive",
+    closeOnly: false,
+    failChildClose: false,
+    running: false,
+    retry: false,
+  },
+  { name: "a runtime close", closeOnly: true, failChildClose: false, running: false, retry: false },
+  {
+    name: "an archive of a running agent",
+    closeOnly: false,
+    failChildClose: false,
+    running: true,
+    retry: false,
+  },
   {
     name: "an archive with a child close failure",
     closeOnly: false,
     failChildClose: true,
     running: false,
+    retry: false,
+  },
+  {
+    name: "a retry after a close failure",
+    closeOnly: false,
+    failChildClose: true,
+    running: false,
+    retry: true,
   },
 ])(
   "an archive overlapping $name reports the outcome to both callers",
-  async ({ closeOnly, failChildClose, running }) => {
+  async ({ closeOnly, failChildClose, running, retry }) => {
     const artifactRoot = path.resolve(".artifacts");
     mkdirSync(artifactRoot, { recursive: true });
     const cwd = mkdtempSync(path.join(artifactRoot, "archive-overlap-"));
@@ -92,6 +112,10 @@ test.each([
           error: expect.stringContaining("Child provider session failed to close"),
         });
         expect(archive).toEqual(previous);
+        if (retry) {
+          const retried = await first.archiveAgent(agent.id);
+          expect(retried).toEqual({ archivedAt: expect.any(String) });
+        }
         return;
       }
       const stored = await second.fetchAgent({ agentId: agent.id });
