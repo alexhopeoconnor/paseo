@@ -20,7 +20,11 @@ import {
   selectLaunchOption,
   submitTerminalLaunch,
 } from "../support/helpers/new-workspace-launch";
-import { waitForSidebarHydration } from "../support/helpers/workspace-ui";
+import {
+  switchWorkspaceViaSidebar,
+  waitForSidebarHydration,
+} from "../support/helpers/workspace-ui";
+import { getServerId } from "../support/helpers/server-id";
 import {
   installDurableCreationProbe,
   readPersistedCreationAttempts,
@@ -134,6 +138,78 @@ test("chat creation survives a reload before its acknowledgement and the next dr
     const secondWorkspace = await waitForCreatedWorkspace(client, new Set([...known, created.id]));
     await expect.poll(() => countWorkspaceAgents(client, secondWorkspace.id)).toBe(1);
   });
+});
+
+test("submitting a fresh draft while the previous creation is pending creates two distinct agents", async ({
+  page,
+}) => {
+  const probe = await installDurableCreationProbe(page, { holdResponses: true });
+  const firstPrompt = "Create the original pending workspace.";
+  const nextPrompt = "Create a different workspace while the first reply is pending.";
+  try {
+    await openLocalNewWorkspace(page);
+    await submitNewWorkspacePrompt(page, firstPrompt);
+    await probe.waitForRequests(1);
+    await expect.poll(() => probe.heldCount()).toBeGreaterThan(0);
+    const first = probe.requests[0]!;
+    expect(first.idempotencyKey).toBeTruthy();
+    expect(first.clientMessageId).toBeTruthy();
+    const original = await expectPersistedAttempt(page, first.idempotencyKey!);
+
+    await switchWorkspaceViaSidebar({
+      page,
+      serverId: getServerId(),
+      workspaceId: workspace.workspaceId,
+    });
+    await openNewWorkspaceComposer(page, workspace);
+    await page.getByRole("button", { name: "Inspect retained submission checkpoint" }).click();
+    const sheet = page.getByTestId("composer-submission-recovery-sheet");
+    await expect(sheet.getByTestId("composer-submission-recovery-preview")).toHaveText(firstPrompt);
+    await sheet.getByRole("button", { name: "Start a fresh draft" }).click();
+    await expectNewWorkspaceDraft(page, "");
+    expect(new Set(probe.requests.map((request) => request.idempotencyKey))).toEqual(
+      new Set([first.idempotencyKey]),
+    );
+
+    await submitNewWorkspacePrompt(page, nextPrompt);
+    await expect
+      .poll(() => probe.requests.some((request) => request.prompt === nextPrompt))
+      .toBe(true);
+    const next = probe.requests.find((request) => request.prompt === nextPrompt)!;
+    expect(next.idempotencyKey).toBeTruthy();
+    expect(next.clientMessageId).toBeTruthy();
+    expect(next.idempotencyKey).not.toBe(first.idempotencyKey);
+    expect(next.clientMessageId).not.toBe(first.clientMessageId);
+    const fresh = await expectPersistedAttempt(page, next.idempotencyKey!);
+    expect(original.draftOccurrenceKey).toBeTruthy();
+    expect(fresh.draftOccurrenceKey).toBeTruthy();
+    expect(fresh.draftOccurrenceKey).not.toBe(original.draftOccurrenceKey);
+    probe.release();
+
+    // A repeated transport request may join a keyed operation. Count the resulting resources.
+    for (const attempt of [original, fresh]) {
+      await expect
+        .poll(async () => {
+          const { attempts } = await readPersistedCreationAttempts(page);
+          return attempts[attempt.id]?.consumedAt;
+        })
+        .toEqual(expect.any(Number));
+    }
+    const { attempts } = await readPersistedCreationAttempts(page);
+    const oldWorkspace = attempts[original.id]!.milestones.workspaceId!;
+    const newWorkspace = attempts[fresh.id]!.milestones.workspaceId!;
+    expect(oldWorkspace).toBeTruthy();
+    expect(newWorkspace).toBeTruthy();
+    expect(newWorkspace).not.toBe(oldWorkspace);
+    await expect.poll(() => countWorkspaceAgents(client, oldWorkspace)).toBe(1);
+    await expect.poll(() => countWorkspaceAgents(client, newWorkspace)).toBe(1);
+    await expect.poll(() => new URL(page.url()).pathname).toContain(`/workspace/${newWorkspace}`);
+    expect(new Set(probe.requests.map((request) => request.idempotencyKey))).toEqual(
+      new Set([original.id, fresh.id]),
+    );
+  } finally {
+    probe.release();
+  }
 });
 
 test("empty creation survives a reload before its acknowledgement and creates no agent", async ({

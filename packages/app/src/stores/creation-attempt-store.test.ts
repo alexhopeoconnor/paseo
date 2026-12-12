@@ -74,6 +74,29 @@ describe("creation attempt identity", () => {
     expect(useCreationAttemptStore.getState().attempts[first.id]?.request).toEqual(request);
   });
 
+  it("starts a new operation for a fresh occurrence with the same authored input", () => {
+    const build = (draftOccurrenceKey: string) => ({
+      serverId: SERVER_ID,
+      ownerKey: OWNER_KEY,
+      draftId: "draft_1",
+      draftOccurrenceKey,
+      kind: "chat" as const,
+      launchTargetKey: "chat",
+      authoredInputKey: "authored-1",
+      request,
+      worktreeSlug: "clever-fox",
+      clientMessageId: null,
+    });
+
+    const first = useCreationAttemptStore.getState().begin(build("occurrence-1"));
+    const duplicate = useCreationAttemptStore.getState().begin(build("occurrence-1"));
+    expect(duplicate.id).toBe(first.id);
+
+    const fresh = useCreationAttemptStore.getState().begin(build("occurrence-2"));
+    expect(fresh.id).not.toBe(first.id);
+    expect(fresh.draftOccurrenceKey).toBe("occurrence-2");
+  });
+
   it("resumes the frozen request when setup is rebuilt, and starts over only for newer authored input", async () => {
     const build = (authoredInputKey: string, path: string) => ({
       serverId: SERVER_ID,

@@ -152,6 +152,43 @@ describe("create-flow-store", () => {
     ).toBe(false);
   });
 
+  it("keeps the handoff only for the same draft occurrence", () => {
+    useCreateFlowStore.getState().setPending({
+      draftId: "draft-occurrence",
+      serverId: "server-1",
+      agentId: null,
+      clientMessageId: "message-1",
+      text: "hello",
+      timestamp: 1,
+      draftOccurrenceKey: "occurrence-1",
+    });
+    const pending = useCreateFlowStore.getState().pendingByDraftId["draft-occurrence"];
+
+    expect(
+      isActiveCreateFlowForDraft({
+        pending,
+        serverId: "server-1",
+        draftId: "draft-occurrence",
+        draftOccurrenceKey: "occurrence-1",
+      }),
+    ).toBe(true);
+    expect(
+      isActiveCreateFlowForDraft({
+        pending,
+        serverId: "server-1",
+        draftId: "draft-occurrence",
+        draftOccurrenceKey: "occurrence-2",
+      }),
+    ).toBe(false);
+    expect(
+      isActiveCreateFlowForDraft({
+        pending,
+        serverId: "server-1",
+        draftId: "draft-occurrence",
+      }),
+    ).toBe(true);
+  });
+
   it("uses an exact presentation token to reject late create completion after a retry", () => {
     const store = useCreateFlowStore.getState();
     const first = {

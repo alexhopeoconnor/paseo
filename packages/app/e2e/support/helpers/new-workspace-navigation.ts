@@ -94,6 +94,12 @@ export async function verifyDelayedWorkspaceCreation(
       }
       if (destination === "new-draft") {
         await openNewWorkspaceComposer(page, project);
+        await page.getByRole("button", { name: "Inspect retained submission checkpoint" }).click();
+        const sheet = page.getByTestId("composer-submission-recovery-sheet");
+        await expect(sheet.getByTestId("composer-submission-recovery-preview")).toHaveText(PROMPT);
+        await sheet.getByRole("button", { name: "Start a fresh draft" }).click();
+        await expect(sheet).toHaveCount(0);
+        await expectNewWorkspaceDraft(page, "");
         await fillNewWorkspaceDraft(page, NEXT_PROMPT);
         const url = new URL(page.url());
         newDraftRoute = url.pathname + url.search;
@@ -188,8 +194,11 @@ export async function verifyDelayedWorkspaceCreation(
       }
     });
   } catch (error) {
-    await page.screenshot({ path: test.info().outputPath("before-cleanup.png") });
-    console.error(error);
+    await page
+      .screenshot({ path: test.info().outputPath("before-cleanup.png"), timeout: 3_000 })
+      .catch((captureError) =>
+        console.warn("Could not capture the failed creation step", captureError),
+      );
     throw error;
   } finally {
     delay.release();

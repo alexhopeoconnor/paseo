@@ -231,12 +231,14 @@ export const useCreationAttemptStore = create<CreationAttemptStoreState>()(
         const latestId = get().latestByOwner[scope];
         const latest = latestId ? get().attempts[latestId] : undefined;
         // A reloaded screen may no longer have the transient setup that produced the frozen
-        // request. Reuse it while the authored input is unchanged; edited input starts over.
+        // request. Reuse it only while both the authored input and the draft occurrence are
+        // unchanged; a fresh occurrence is a new operation even if its bytes match.
         if (
           latest &&
           latest.consumedAt === null &&
           latest.authoredInputKey !== null &&
-          latest.authoredInputKey === input.authoredInputKey
+          latest.authoredInputKey === input.authoredInputKey &&
+          latest.draftOccurrenceKey === input.draftOccurrenceKey
         ) {
           set((state) => ({ attempts: { ...state.attempts } }));
           return latest;

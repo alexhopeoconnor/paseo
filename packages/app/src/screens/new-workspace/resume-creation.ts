@@ -20,6 +20,8 @@ export interface ResumeCreationHost {
   sendTerminalInput: Parameters<typeof runCreateTerminalWorkspace>[0]["sendTerminalInput"];
   mergeWorkspace: (workspace: WorkspaceDescriptor) => void;
   clearDraft: () => void;
+  /** Late completion may record the original workspace without stealing a fresh occurrence. */
+  ownsCurrentDraft?: () => boolean;
   navigate: (input: { serverId: string; workspaceId: string; target?: WorkspaceTabTarget }) => void;
   createFailedMessage: string;
 }
@@ -93,24 +95,33 @@ export async function resumePersistedCreation(
   });
   const workspace = normalizeWorkspaceDescriptor(result.workspace);
   host.mergeWorkspace(workspace);
+  const ownsCurrentDraft = () => host.ownsCurrentDraft?.() ?? true;
 
   if (attempt.kind === "terminal") {
     // Terminal creation has no consumed chat/empty draft. A newer /new draft stays untouched.
-    await resumeTerminalCreation(attempt, workspace, host);
+    await resumeTerminalCreation(attempt, workspace, {
+      ...host,
+      navigate: (input) => {
+        if (ownsCurrentDraft()) host.navigate(input);
+      },
+    });
     return;
   }
 
+  const canHandoff = ownsCurrentDraft();
   if (attempt.kind === "chat") {
     if (!result.agent) throw new Error("Workspace creation returned no agent");
-    host.navigate({
-      serverId: attempt.serverId,
-      workspaceId: workspace.id,
-      target: { kind: "agent", agentId: result.agent.id },
-    });
-  } else {
+    if (canHandoff) {
+      host.navigate({
+        serverId: attempt.serverId,
+        workspaceId: workspace.id,
+        target: { kind: "agent", agentId: result.agent.id },
+      });
+    }
+  } else if (canHandoff) {
     host.navigate({ serverId: attempt.serverId, workspaceId: workspace.id });
   }
-  host.clearDraft();
+  if (canHandoff) host.clearDraft();
   useCreationAttemptStore.getState().consume(attempt.id);
   await flushCreationAttempts();
 }

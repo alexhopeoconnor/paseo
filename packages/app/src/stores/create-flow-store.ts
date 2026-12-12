@@ -32,8 +32,19 @@ export function isActiveCreateFlowForDraft(input: {
   pending: PendingCreateAttempt | null | undefined;
   serverId: string | null;
   draftId: string | null | undefined;
+  /** The chosen draft occurrence; a fresh occurrence is not the retained handoff. */
+  draftOccurrenceKey?: string | null;
 }): boolean {
   const draftId = input.draftId?.trim();
+  if (
+    draftId &&
+    input.pending &&
+    input.draftOccurrenceKey !== undefined &&
+    input.pending.draftOccurrenceKey !== undefined &&
+    input.pending.draftOccurrenceKey !== input.draftOccurrenceKey
+  ) {
+    return false;
+  }
   return Boolean(
     draftId &&
     input.pending?.draftId === draftId &&

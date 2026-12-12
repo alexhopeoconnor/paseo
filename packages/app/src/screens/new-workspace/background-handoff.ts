@@ -1,6 +1,7 @@
 import { useWorkspaceAttachmentsStore } from "@/attachments/workspace-attachments-store";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
 import { flushDraftPersistStorageOrThrow, useDraftStore } from "@/stores/draft-store";
+import type { DraftRecord } from "@/stores/draft-store/state";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { useWorkspaceDraftSubmissionStore } from "@/stores/workspace-draft-submission-store";
 
@@ -39,23 +40,24 @@ interface WorkspaceDraftCleanupInput {
   expectedOwnership?: WorkspaceDraftOwnership;
 }
 
-function matchesExpectedOwnership(input: {
-  expected: WorkspaceDraftOwnership;
-  occurrence: string | undefined;
-  version: number | undefined;
-  submissionCheckpointId: string | undefined;
-}): boolean {
-  if ((input.occurrence ?? null) !== input.expected.draftOccurrenceKey) return false;
-  if (input.expected.draftVersion !== null && input.version !== input.expected.draftVersion) {
-    return false;
-  }
-  if (
-    input.expected.submissionCheckpointId !== null &&
-    (input.submissionCheckpointId ?? null) !== input.expected.submissionCheckpointId
-  ) {
-    return false;
-  }
-  return true;
+export function workspaceDraftOwnership(draft: DraftRecord | undefined): WorkspaceDraftOwnership {
+  return {
+    draftOccurrenceKey: draft?.draftOccurrenceKey ?? null,
+    draftVersion: draft?.version ?? null,
+    submissionCheckpointId: draft?.submissionCheckpointId ?? null,
+  };
+}
+
+export function workspaceDraftOwnershipMatches(
+  expected: WorkspaceDraftOwnership,
+  current: WorkspaceDraftOwnership,
+): boolean {
+  return (
+    current.draftOccurrenceKey === expected.draftOccurrenceKey &&
+    (expected.draftVersion === null || current.draftVersion === expected.draftVersion) &&
+    (expected.submissionCheckpointId === null ||
+      current.submissionCheckpointId === expected.submissionCheckpointId)
+  );
 }
 
 /** Capture ownership before workspace creation starts, not when its response arrives. */
@@ -68,12 +70,7 @@ export function captureWorkspaceDraftCleanup(input: WorkspaceDraftCleanupInput):
   const submissionCheckpointId = draft?.submissionCheckpointId;
   if (
     input.expectedOwnership &&
-    !matchesExpectedOwnership({
-      expected: input.expectedOwnership,
-      occurrence,
-      version: draftVersion,
-      submissionCheckpointId,
-    })
+    !workspaceDraftOwnershipMatches(input.expectedOwnership, workspaceDraftOwnership(draft))
   ) {
     // A newer draft owns the editor now. Record late success elsewhere, but never clear it.
     return () => {};

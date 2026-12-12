@@ -4,6 +4,10 @@ import {
   type RecoveryInspectionState,
 } from "@/composer/submission/use-recovery";
 import {
+  releaseComposerSubmissionOwnerLock,
+  releaseSupersededComposerSubmissionLocks,
+} from "./submission/owner-locks";
+import {
   useComposerEditingSession,
   useComposerFullscreen,
   type ComposerEditingSession,
@@ -11,6 +15,7 @@ import {
 import type { ComposerTextSource } from "./text-source";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { DraftSubmissionBinding } from "./draft/input-draft";
+import type { ComposerSubmissionOwnerLock } from "./submission/owner-locks";
 import type { DraftSubmissionSnapshot } from "@/stores/draft-store";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { useStore } from "zustand";
@@ -548,6 +553,14 @@ function createSubmissionPresentationToken(): string {
     globalThis.crypto?.randomUUID?.() ??
     `composer-presentation:${Date.now()}:${Math.random().toString(36).slice(2)}`
   );
+}
+
+function createComposerSubmissionOwnerLockFor(
+  draftSnapshot: DraftSubmissionSnapshot | null,
+): ComposerSubmissionOwnerLock {
+  return {
+    draftOccurrenceKey: draftSnapshot?.draftOccurrenceKey ?? null,
+  };
 }
 
 interface CapturedSubmissionTurnIntent {
@@ -2507,12 +2520,15 @@ function ComposerContentImpl({
   const isUploadingFile = pendingFilesForCurrentOwner.length > 0;
   // React state does not synchronously disable a second pointer/key event. Keep
   // the preparation/send ownership in a ref so two same-tick sends cannot mint
-  // two durable message identities for one visible snapshot.
-  const submissionInFlightOwnersRef = useRef(new Set<string>());
+  // two durable message identities for one visible snapshot. Each lock carries
+  // its exact lifecycle token and draft occurrence so an older completion can
+  // never release a newer attempt, while an explicit fresh workspace draft can
+  // release only the superseded occurrence.
+  const submissionInFlightOwnersRef = useRef<Map<string, ComposerSubmissionOwnerLock>>(new Map());
   // A previous target can finish preparing after navigation. Track ownership
   // separately from the rendered loading flag so its cleanup cannot turn off
   // the indicator for a newer target's submission.
-  const preparingSubmissionOwnersRef = useRef(new Set<string>());
+  const preparingSubmissionOwnersRef = useRef<Map<string, ComposerSubmissionOwnerLock>>(new Map());
   const pendingWebPasteOperationsRef = useRef(0);
   useEffect(() => {
     setIsPreparingSubmission(preparingSubmissionOwnersRef.current.has(composerOwner.identity));
@@ -3125,7 +3141,8 @@ function ComposerContentImpl({
         textSource,
         submissionBinding,
       };
-      submissionInFlightOwnersRef.current.add(origin.owner.identity);
+      const submissionOwnerLock = createComposerSubmissionOwnerLockFor(draftSnapshot);
+      submissionInFlightOwnersRef.current.set(origin.owner.identity, submissionOwnerLock);
 
       const hasDeferredPastedTextPresentation = hasPastedTextAttachment(outgoingAttachments);
       let recovery: PreparedComposerSubmissionRecovery | null = null;
@@ -3558,7 +3575,11 @@ function ComposerContentImpl({
         return true;
       };
       if (!beginImmediatePresentationIfTruthful()) {
-        submissionInFlightOwnersRef.current.delete(origin.owner.identity);
+        releaseComposerSubmissionOwnerLock(
+          submissionInFlightOwnersRef.current,
+          origin.owner.identity,
+          submissionOwnerLock,
+        );
         return;
       }
 
@@ -3843,7 +3864,7 @@ function ComposerContentImpl({
           new Set(current).add(recoveryIdentity.recoveryId),
         );
         try {
-          preparingSubmissionOwnersRef.current.add(origin.owner.identity);
+          preparingSubmissionOwnersRef.current.set(origin.owner.identity, submissionOwnerLock);
           if (isOriginCurrent()) setIsPreparingSubmission(true);
           if (!(await preparePayloadAndReserveRecovery())) return;
           if (!(await bindAndClaimRecovery())) return;
@@ -3856,13 +3877,21 @@ function ComposerContentImpl({
         } finally {
           abortPresentation();
           directSubmissionOwnersRef.current.delete(origin.owner.identity);
-          preparingSubmissionOwnersRef.current.delete(origin.owner.identity);
+          releaseComposerSubmissionOwnerLock(
+            preparingSubmissionOwnersRef.current,
+            origin.owner.identity,
+            submissionOwnerLock,
+          );
           if (isOriginCurrent()) {
             setIsPreparingSubmission(
               preparingSubmissionOwnersRef.current.has(origin.owner.identity),
             );
           }
-          submissionInFlightOwnersRef.current.delete(origin.owner.identity);
+          releaseComposerSubmissionOwnerLock(
+            submissionInFlightOwnersRef.current,
+            origin.owner.identity,
+            submissionOwnerLock,
+          );
           // A subsequent gesture can proceed while this read replaces the
           // old reservation with its durable outcome. Only this ID is masked.
           if (recovery && isOriginCurrent()) await refreshReviewableSubmissions();
@@ -4163,8 +4192,22 @@ function ComposerContentImpl({
   );
 
   const applyFreshDraftToComposer = useCallback(
-    (snapshot: DraftSubmissionSnapshot): boolean => {
+    (snapshot: DraftSubmissionSnapshot, supersededOccurrenceKey: string | null): boolean => {
       if (!submissionBinding?.isCurrent(snapshot)) return false;
+      // The explicit fresh occurrence supersedes the old composer preparation.
+      // For workspace creation it also releases the old admission lock, so the
+      // fresh draft can submit while the original create RPC is still pending.
+      // An active-chat send keeps that lock until its own lifecycle settles.
+      const released = releaseSupersededComposerSubmissionLocks({
+        inFlight: submissionInFlightOwnersRef.current,
+        preparing: preparingSubmissionOwnersRef.current,
+        ownerIdentity: composerOwner.identity,
+        supersededOccurrenceKey,
+        releaseInFlight: Boolean(onSubmitMessage),
+      });
+      if (released.releasedPreparing) {
+        setIsPreparingSubmission(preparingSubmissionOwnersRef.current.has(composerOwner.identity));
+      }
       replaceUserInput("", { start: 0, end: 0 });
       setSelectedAttachments([]);
       setSubmissionRecoveryInspectorTarget(null);
@@ -4172,7 +4215,14 @@ function ComposerContentImpl({
       focusInput();
       return true;
     },
-    [focusInput, replaceUserInput, setSelectedAttachments, submissionBinding],
+    [
+      composerOwner,
+      focusInput,
+      onSubmitMessage,
+      replaceUserInput,
+      setSelectedAttachments,
+      submissionBinding,
+    ],
   );
 
   const handleStartFresh = useCallback(
@@ -4182,6 +4232,7 @@ function ComposerContentImpl({
       // Capture the exact durable occurrence at click time. The store CAS, not a
       // render-time memo, decides whether this attempt still owns the draft.
       const expected = submissionBinding.captureRestore();
+      let supersededOccurrenceKey = expected.draftOccurrenceKey ?? null;
       let result = await useDraftStore.getState().startFreshDraft(expected);
       if (result.status === "changed") {
         const currentRecord = useDraftStore.getState().getDraftInput(expected.draftKey);
@@ -4191,6 +4242,7 @@ function ComposerContentImpl({
           (currentRecord === undefined ||
             (currentRecord.text === "" && currentRecord.attachments.length === 0));
         if (isAlreadyEmpty) {
+          supersededOccurrenceKey = current.draftOccurrenceKey ?? null;
           result = await useDraftStore.getState().startFreshDraft(current);
         }
       }
@@ -4234,7 +4286,7 @@ function ComposerContentImpl({
         if (composerOwnerRef.current !== owner) return;
         await refreshReviewableSubmissions();
       }
-      applyFreshDraftToComposer(result.snapshot);
+      applyFreshDraftToComposer(result.snapshot, supersededOccurrenceKey);
     },
     [
       applyFreshDraftToComposer,
@@ -4269,7 +4321,9 @@ function ComposerContentImpl({
           const fresh = await useDraftStore.getState().startFreshDraft(snapshot);
           if (composerOwnerRef.current !== owner) return;
           if (fresh.status === "persistence_failed") throw fresh.error;
-          if (fresh.status === "started") applyFreshDraftToComposer(fresh.snapshot);
+          if (fresh.status === "started") {
+            applyFreshDraftToComposer(fresh.snapshot, snapshot?.draftOccurrenceKey ?? null);
+          }
         }
         if (composerOwnerRef.current !== owner) return;
         setSubmissionRecoveryInspectorTarget(null);
