@@ -1785,17 +1785,13 @@ test("archive emits an authoritative agent_update upsert for subscribed clients"
         subscribe: () => () => {},
         listAgents: () => [],
         getAgent: () => null,
-        archiveAgent: async () => {
+        archiveAgentForClient: async () => {
           const archivedAt = new Date().toISOString();
           Object.assign(archivedRecord, {
             archivedAt,
             updatedAt: archivedAt,
           });
           return { archivedAt };
-        },
-        archiveSnapshot: async (_agentId: string, archivedAt: string) => {
-          Object.assign(archivedRecord, { archivedAt, updatedAt: archivedAt });
-          return archivedRecord;
         },
         clearAgentAttention: async () => {},
         notifyAgentState: () => {},
@@ -1916,7 +1912,7 @@ test("archive child-cascade failure remains visible and returns its retry code",
         agentId === record.id
           ? ({ id: record.id, internal: false, lifecycle: "idle" } as unknown as ManagedAgent)
           : null,
-      archiveAgent: async () => {
+      archiveAgentForClient: async () => {
         throw archiveError;
       },
       getArchiveOperation: async () => ({
@@ -2467,7 +2463,7 @@ test("close_items_request archives agents and kills terminals in one batch", asy
   };
   const killTerminal = vi.fn();
   const cancelAgentRun = vi.fn(async () => ({ status: "settled" as const }));
-  const archiveAgent = vi.fn(async () => ({ archivedAt }));
+  const archiveAgentForClient = vi.fn(async () => ({ archivedAt }));
   const session = asTestSession(
     new Session({
       workspaceRuntimeStore: createWorkspaceRuntimeStore(),
@@ -2487,7 +2483,7 @@ test("close_items_request archives agents and kills terminals in one batch", asy
         getAgent: (agentId: string) => (agentId === "agent-1" ? { id: agentId } : null),
         hasInFlightRun: (agentId: string) => agentId === "agent-1",
         cancelAgentRun,
-        archiveAgent,
+        archiveAgentForClient,
         clearAgentAttention: async () => {},
         notifyAgentState: () => {},
       }),
@@ -2588,7 +2584,7 @@ test("close_items_request archives agents and kills terminals in one batch", asy
 
   // Close delegates the complete native-stop proof to the manager archive
   // transition; Session must not issue a separate optimistic interruption.
-  expect(archiveAgent).toHaveBeenCalledWith("agent-1");
+  expect(archiveAgentForClient).toHaveBeenCalledWith("agent-1");
   expect(cancelAgentRun).not.toHaveBeenCalled();
   expect(killTerminal).toHaveBeenCalledWith("term-1");
   expect(emitted.find((message) => message.type === "close_items_response")?.payload).toEqual({
@@ -2664,22 +2660,23 @@ test("close_items_request archives stored agents that are not currently loaded",
         listAgents: () => [],
         getAgent: (agentId: string) => (agentId === "agent-live" ? { id: agentId } : null),
         hasInFlightRun: () => false,
-        archiveAgent: async (agentId: string) => {
-          if (agentId !== "agent-live") {
-            throw new Error(`Unexpected live archive: ${agentId}`);
+        archiveAgentForClient: async (agentId: string) => {
+          if (agentId === "agent-live") {
+            liveRecord.archivedAt = liveArchivedAt;
+            liveRecord.updatedAt = liveArchivedAt;
+            return { archivedAt: liveArchivedAt };
           }
-          liveRecord.archivedAt = liveArchivedAt;
-          liveRecord.updatedAt = liveArchivedAt;
-          return { archivedAt: liveArchivedAt };
-        },
-        archiveSnapshot: async (_agentId: string, archivedAt: string) => {
+          if (agentId !== storedAgentId) {
+            throw new Error(`Unexpected archive: ${agentId}`);
+          }
+          const archivedAt = new Date().toISOString();
           storedRecord.archivedAt = archivedAt;
           storedRecord.updatedAt = archivedAt;
           storedRecord.status = "completed";
           storedRecord.requiresAttention = false;
           storedRecord.attentionReason = null;
           storedRecord.attentionTimestamp = null;
-          return storedRecord;
+          return { archivedAt };
         },
         clearAgentAttention: async () => {},
         notifyAgentState: () => {},
@@ -2831,7 +2828,7 @@ test("close_items_request continues after an archive failure", async () => {
         getAgent: (agentId: string) =>
           agentId === "agent-bad" || agentId === "agent-good" ? { id: agentId } : null,
         hasInFlightRun: () => false,
-        archiveAgent: async (agentId: string) => {
+        archiveAgentForClient: async (agentId: string) => {
           if (agentId === "agent-bad") {
             throw new Error("archive failed");
           }

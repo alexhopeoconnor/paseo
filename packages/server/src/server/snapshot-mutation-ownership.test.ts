@@ -81,10 +81,11 @@ describe("snapshot mutation ownership boundary", () => {
       attentionReason: null,
       attentionTimestamp: null,
     };
-    const archiveSnapshot = vi.fn(async (_agentId: string, archivedAt: string) => {
+    const archivedAt = "2026-03-24T00:00:01.000Z";
+    const archiveAgentForClient = vi.fn(async (_agentId: string) => {
       storedRecord.archivedAt = archivedAt;
       storedRecord.updatedAt = archivedAt;
-      return storedRecord;
+      return { archivedAt };
     });
     const updateAgentMetadata = vi.fn(async () => undefined);
     const directStorageWrite = vi.fn(async () => {
@@ -124,7 +125,7 @@ describe("snapshot mutation ownership boundary", () => {
           subscribe: () => () => {},
           listAgents: () => [],
           getAgent: () => null,
-          archiveSnapshot,
+          archiveAgentForClient,
           updateAgentMetadata,
         }),
         agentStorage: createStub<SessionOptions["agentStorage"]>({
@@ -164,8 +165,10 @@ describe("snapshot mutation ownership boundary", () => {
     );
 
     const archiveResult = await session.archiveAgentForClose("agent-1");
-    expect(archiveSnapshot).toHaveBeenCalledExactlyOnceWith("agent-1", archiveResult.archivedAt);
-    expect(archiveResult.archivedAt).toBeTruthy();
+    expect(archiveAgentForClient).toHaveBeenCalledExactlyOnceWith("agent-1");
+    expect(archiveResult).toEqual({ agentId: "agent-1", archivedAt });
+    expect(storedRecord.archivedAt).toBe(archivedAt);
+    expect(storedRecord.updatedAt).toBe(archivedAt);
 
     await session.handleUpdateAgentRequest(
       "agent-1",
