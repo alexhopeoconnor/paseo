@@ -30,12 +30,15 @@ interface ClientRequest {
 interface ServerMessage {
   type?: unknown;
   payload?: {
+    subscriptionId?: unknown;
     initial?: {
       path?: unknown;
+      revision?: unknown;
     };
     version?: {
       status?: unknown;
       path?: unknown;
+      revision?: unknown;
     };
   };
 }
@@ -334,8 +337,7 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
   const agentStreamEventCounts = new Map<string, number>();
   const agentStreamItemCounts = new Map<string, number>();
   const serverMessageWaiters = new Set<() => void>();
-  const subscribedFilePaths = new Set<string>();
-  const fileSubscriptionWaiters = new Map<string, () => void>();
+  const fileSubscriptions = new Map<string, { path: string; revision: string }>();
   const observedFileUpdates = new Set<string>();
   const fileUpdateWaiters = new Map<string, () => void>();
   let fileReadPathToHold: string | null = null;
@@ -344,6 +346,7 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
   let heldFileReadPromise = Promise.resolve();
   let readyFileUpdatePathToHold: string | null = null;
   let heldReadyFileUpdate: (() => void) | null = null;
+  let heldReadyFileVersion: { subscriptionId: string; revision: string } | null = null;
   let resolveHeldReadyFileUpdate: (() => void) | null = null;
   let heldReadyFileUpdatePromise = Promise.resolve();
   const recordFileUpdate = (message: ServerMessage): void => {
@@ -377,13 +380,19 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
 
   const observeFileMessage = (message: ServerMessage | null): void => {
     if (
-      message?.type === "fs.file.subscribe.response" &&
-      typeof message.payload?.initial?.path === "string"
+      message?.type === "subscription.release.response" &&
+      typeof message.payload?.subscriptionId === "string"
     ) {
-      const path = message.payload.initial.path;
-      subscribedFilePaths.add(path);
-      fileSubscriptionWaiters.get(path)?.();
-      fileSubscriptionWaiters.delete(path);
+      fileSubscriptions.delete(message.payload.subscriptionId);
+    }
+    if (
+      message?.type === "fs.file.subscribe.response" &&
+      typeof message.payload?.initial?.path === "string" &&
+      typeof message.payload.initial.revision === "string" &&
+      typeof message.payload.subscriptionId === "string"
+    ) {
+      const { path, revision } = message.payload.initial;
+      fileSubscriptions.set(message.payload.subscriptionId, { path, revision });
     }
     if (message) recordFileUpdate(message);
   };
@@ -445,6 +454,10 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
       return false;
     }
     heldReadyFileUpdate = () => sendWsFrames(browser, frames);
+    const { subscriptionId, version } = fileMessage.payload;
+    if (typeof subscriptionId === "string" && typeof version.revision === "string") {
+      heldReadyFileVersion = { subscriptionId, revision: version.revision };
+    }
     resolveHeldReadyFileUpdate?.();
     return true;
   };
@@ -601,9 +614,11 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
   };
 
   return {
-    waitForFileSubscription(path: string): Promise<void> {
-      if (subscribedFilePaths.has(path)) return Promise.resolve();
-      return new Promise((resolve) => fileSubscriptionWaiters.set(path, resolve));
+    getFileSubscriptions(path: string) {
+      return Array.from(fileSubscriptions, ([subscriptionId, initial]) => ({
+        subscriptionId,
+        ...initial,
+      })).filter((subscription) => subscription.path === path);
     },
     waitForFileUpdate(path: string, status: "ready" | "missing" | "error"): Promise<void> {
       const key = `${path}:${status}`;
@@ -630,6 +645,7 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
     holdNextReadyFileUpdate(path: string): void {
       readyFileUpdatePathToHold = path;
       heldReadyFileUpdate = null;
+      heldReadyFileVersion = null;
       heldReadyFileUpdatePromise = new Promise((resolve) => {
         resolveHeldReadyFileUpdate = resolve;
       });
@@ -637,9 +653,13 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
     waitForHeldReadyFileUpdate(): Promise<void> {
       return heldReadyFileUpdatePromise;
     },
+    getHeldReadyFileVersion() {
+      return heldReadyFileVersion;
+    },
     releaseHeldReadyFileUpdate(): void {
       const forward = heldReadyFileUpdate;
       heldReadyFileUpdate = null;
+      heldReadyFileVersion = null;
       readyFileUpdatePathToHold = null;
       resolveHeldReadyFileUpdate = null;
       forward?.();
@@ -649,6 +669,7 @@ export async function installDaemonWebSocketGate(page: Page, options: { port?: n
       acceptingConnections = false;
       const sockets = Array.from(activeSockets);
       activeSockets.clear();
+      fileSubscriptions.clear();
       await Promise.all(
         sockets.map((ws) =>
           ws.close({ code: 1008, reason: "Dropped by reconnect test." }).catch(() => undefined),

@@ -107,7 +107,7 @@ test.describe("Workspace file change conflicts", () => {
       relativePath,
       content: "const preserved = true;\n",
     });
-    await expect(visibleEditor(page)).toContainText("const preserved = true;");
+    await expect(visibleEditor(page)).toContainText("const preserved = true;", { timeout: 30_000 });
     await recordFileCallouts(page);
 
     await restoreFileAfterWatcherObservedTemporaryAbsence({ gate, filePath, relativePath });
@@ -130,13 +130,22 @@ test.describe("Workspace file change conflicts", () => {
       relativePath,
       content,
     });
-    await gate.waitForFileSubscription(relativePath);
+    // Opening the file tab can release a preview subscription before the editor mounts.
+    await expect(visibleEditor(page)).toContainText(content.trim(), { timeout: 30_000 });
+    await expect.poll(() => gate.getFileSubscriptions(relativePath)).toHaveLength(1);
+    const [original] = gate.getFileSubscriptions(relativePath);
     await recordFileCallouts(page);
 
     gate.holdNextReadyFileUpdate(relativePath);
     await writeFile(`${filePath}.tmp`, content, "utf8");
     await rename(`${filePath}.tmp`, filePath);
-    await gate.waitForHeldReadyFileUpdate();
+    await expect
+      .poll(() => gate.getHeldReadyFileVersion())
+      .toMatchObject({
+        subscriptionId: original.subscriptionId,
+        revision: expect.any(String),
+      });
+    expect(gate.getHeldReadyFileVersion()?.revision).not.toBe(original.revision);
     await replaceEditorText(page, "const local = true;\n");
     gate.releaseHeldReadyFileUpdate();
 
