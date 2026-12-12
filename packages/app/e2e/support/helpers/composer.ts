@@ -507,12 +507,6 @@ export async function configureComposerQueueSend(page: Page): Promise<void> {
   );
 }
 
-export async function configureComposerInterruptSend(page: Page): Promise<void> {
-  await page.addInitScript(() =>
-    localStorage.setItem("@paseo:app-settings", JSON.stringify({ sendBehavior: "interrupt" })),
-  );
-}
-
 /** Drive the real tab chooser's commands even when fullscreen covers its pointer surface.
  * This exercises retained activity changes, not a claim that covered chrome is clickable.
  */

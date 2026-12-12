@@ -19,7 +19,6 @@ import {
   expectComposerVisible,
   cancelAgent,
   composerLocator,
-  configureComposerInterruptSend,
   expectQueuedMessageButton,
   fillComposerDraft,
   holdSendButton,
@@ -603,11 +602,12 @@ async function expectInterruptedTurnOrderAfterReconnect(
   const agent = await seedMockAgentWorkspace({
     repoPrefix: `submission-reconnect-${testInfo.workerIndex}-`,
     title: "Submission reconnect ordering",
-    model: "ten-second-stream",
+    model: "one-minute-stream",
   });
-  const prompt = "Keep this prompt before its response.";
+  const prompt = "Emit 3 coalesced agent stream updates.";
   try {
-    await configureComposerInterruptSend(page);
+    await page.goto("/settings/general");
+    await selectSendBehaviorInSettings(page, "Interrupt", "interrupt");
     await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
     await expectComposerVisible(page);
     await agent.client.sendAgentMessage(agent.agentId, "Start the turn that will be interrupted.");
@@ -618,13 +618,14 @@ async function expectInterruptedTurnOrderAfterReconnect(
     const promptRow = page.getByTestId("user-message").filter({ hasText: prompt });
     await expect(promptRow).toBeVisible();
     await gate.waitForServerMessage("send_agent_message_response");
+    await gate.waitForAgentStreamEvent("turn_canceled");
     await gate.drop();
     await agent.client.waitForFinish(agent.agentId, 30_000);
     gate.setAgentStreamSuppressed(false);
     gate.forceNextTimelineEpochReset();
     gate.restoreFresh();
     await gate.waitForServerMessage("fetch_agent_timeline_response", 2);
-    const response = page.getByText("(end of synthetic stream)", { exact: true }).last();
+    const response = page.getByTestId("assistant-message").filter({ hasText: "stress-update-2" });
     await expect(promptRow).toBeVisible();
     await expect(response).toBeVisible();
     await expectRenderedBefore(promptRow, response);
@@ -837,11 +838,13 @@ async function expectLegacyAssistantStartsAfterInterruptedPrompt(
   const agent = await seedMockAgentWorkspace({
     repoPrefix: `submission-legacy-assistant-${testInfo.workerIndex}-`,
     title: "Legacy assistant interrupt boundary",
-    model: "ten-second-stream",
+    model: "one-minute-stream",
   });
-  const prompt = "Start the replacement answer after this prompt.";
+  // Give the replacement its own assistant text so a prior turn can never satisfy the check.
+  const prompt = "Emit 3 coalesced agent stream updates.";
   try {
-    await configureComposerInterruptSend(page);
+    await page.goto("/settings/general");
+    await selectSendBehaviorInSettings(page, "Interrupt", "interrupt");
     await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
     await expectComposerVisible(page);
     await agent.client.sendAgentMessage(agent.agentId, "Start the interrupted answer.");
@@ -849,8 +852,11 @@ async function expectLegacyAssistantStartsAfterInterruptedPrompt(
     gate.setAssistantMessageIdsStripped(true);
     gate.setAgentStreamEventSuppressed("turn_canceled", true);
     await submitMessage(page, prompt);
+    await gate.waitForAgentStreamEvent("turn_canceled");
     const promptRow = page.getByTestId("user-message").filter({ hasText: prompt });
-    const replacementAnswer = page.getByText("(end of synthetic stream)", { exact: true }).last();
+    const replacementAnswer = page
+      .getByTestId("assistant-message")
+      .filter({ hasText: "stress-update-2" });
     await expect(promptRow).toBeVisible();
     await expect(replacementAnswer).toBeVisible({ timeout: 30_000 });
     await expectRenderedBefore(promptRow, replacementAnswer);
