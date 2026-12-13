@@ -221,7 +221,9 @@ function buildIssues(
   input: PanelInput,
   hostName: (serverId: string, fallback?: string) => string,
 ): GroupingPanelIssue[] {
-  if (!input.groupId || !input.inspection) return [];
+  if (!input.groupId || !input.inspection) {
+    return buildListIssues(input, hostName);
+  }
   const groupServers = groupServerIds(input);
   const issues: GroupingPanelIssue[] = [];
   for (const result of input.inspection.results) {
@@ -239,6 +241,24 @@ function buildIssues(
       hostName: hostName(result.serverId, fallback?.hostName),
       status,
       ...(result.detail ? { detail: result.detail } : {}),
+    });
+  }
+  return issues.sort((left, right) => left.hostName.localeCompare(right.hostName));
+}
+
+function buildListIssues(
+  input: PanelInput,
+  hostName: (serverId: string, fallback?: string) => string,
+): GroupingPanelIssue[] {
+  const issues: GroupingPanelIssue[] = [];
+  for (const [serverId, read] of input.lists) {
+    if (read.status === "ready") continue;
+    issues.push({
+      key: serverId,
+      serverId,
+      hostName: hostName(serverId),
+      status: read.status,
+      detail: read.detail,
     });
   }
   return issues.sort((left, right) => left.hostName.localeCompare(right.hostName));

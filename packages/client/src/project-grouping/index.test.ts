@@ -277,58 +277,70 @@ describe("runProjectGrouping", () => {
     );
   });
 
-  test("routes an already unlinked retry through the authority and refuses a moved source group", async () => {
-    const { adapter: fake, setProjectGrouping } = adapter({
-      lists: {
-        unlinked: {
-          supported: true,
-          projects: [{ projectId: "prj-unlinked", logicalGroupId: null, logicalGroupRevision: 4 }],
+  test.each(["applied", "conflict"] as const)(
+    "routes an already unlinked retry through the authority returning %s and refuses a moved source group",
+    async (authorityStatus) => {
+      const { adapter: fake, setProjectGrouping } = adapter({
+        lists: {
+          unlinked: {
+            supported: true,
+            projects: [
+              { projectId: "prj-unlinked", logicalGroupId: null, logicalGroupRevision: 4 },
+            ],
+          },
+          moved: {
+            supported: true,
+            projects: [
+              { projectId: "prj-moved", logicalGroupId: GROUP_TWO, logicalGroupRevision: 6 },
+            ],
+          },
         },
-        moved: {
-          supported: true,
-          projects: [
-            { projectId: "prj-moved", logicalGroupId: GROUP_TWO, logicalGroupRevision: 6 },
+        set: (_serverId, input) => ({
+          status: authorityStatus,
+          logicalGroupId: input.logicalGroupId,
+          revision: 4,
+        }),
+      });
+
+      const result = await runProjectGrouping(
+        {
+          action: "unlink",
+          logicalGroupId: GROUP_ONE,
+          operationId: "operation-unlink-preflight",
+          members: [
+            { serverId: "unlinked", projectId: "prj-unlinked", expectedRevision: 4 },
+            { serverId: "moved", projectId: "prj-moved", expectedRevision: 6 },
           ],
         },
-      },
-      set: (_serverId, input) => ({
-        status: "applied",
-        logicalGroupId: input.logicalGroupId,
-        revision: 4,
-      }),
-    });
-
-    const result = await runProjectGrouping(
-      {
-        action: "unlink",
-        logicalGroupId: GROUP_ONE,
-        operationId: "operation-unlink-preflight",
-        members: [
-          { serverId: "unlinked", projectId: "prj-unlinked", expectedRevision: 4 },
-          { serverId: "moved", projectId: "prj-moved", expectedRevision: 6 },
-        ],
-      },
-      fake,
-    );
-    expect(result.results).toEqual([
-      { serverId: "unlinked", projectId: "prj-unlinked", status: "confirmed" },
-      {
-        serverId: "moved",
-        projectId: "prj-moved",
-        status: "conflict",
-        detail: `group:${GROUP_TWO} revision:6`,
-      },
-    ]);
-    expect(setProjectGrouping).toHaveBeenCalledTimes(1);
-    expect(setProjectGrouping).toHaveBeenCalledWith(
-      "unlinked",
-      expect.objectContaining({
-        logicalGroupId: null,
-        expectedLogicalGroupId: GROUP_ONE,
-        expectedRevision: 4,
-      }),
-    );
-  });
+        fake,
+      );
+      expect(result.results).toEqual([
+        authorityStatus === "applied"
+          ? { serverId: "unlinked", projectId: "prj-unlinked", status: "confirmed" }
+          : {
+              serverId: "unlinked",
+              projectId: "prj-unlinked",
+              status: "conflict",
+              detail: "group:none revision:4",
+            },
+        {
+          serverId: "moved",
+          projectId: "prj-moved",
+          status: "conflict",
+          detail: `group:${GROUP_TWO} revision:6`,
+        },
+      ]);
+      expect(setProjectGrouping).toHaveBeenCalledTimes(1);
+      expect(setProjectGrouping).toHaveBeenCalledWith(
+        "unlinked",
+        expect.objectContaining({
+          logicalGroupId: null,
+          expectedLogicalGroupId: GROUP_ONE,
+          expectedRevision: 4,
+        }),
+      );
+    },
+  );
 
   test("reports unsupported, missing, conflict, unavailable and uncertain without blind writes", async () => {
     const listProjects = vi.fn(async (serverId: string): Promise<ProjectGroupingListResult> => {

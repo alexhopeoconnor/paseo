@@ -5,7 +5,7 @@ import {
 } from "@getpaseo/client/project-grouping";
 import { ProjectGroupingPanel } from "@/components/project-grouping-panel";
 import { useProjects } from "@/hooks/use-projects";
-import { useHostFeature } from "@/runtime/host-features";
+import { useHostFeatureAvailability } from "@/runtime/host-features";
 import { useHostRuntimeConnectionStatuses, useHosts } from "@/runtime/host-runtime";
 import type { ProjectHostEntry, ProjectSummary } from "@/utils/projects";
 import {
@@ -60,6 +60,18 @@ function toPanelProject(project: AppProjectGroupingProject) {
   };
 }
 
+function resultDisposition(
+  results: AppProjectGroupingResult["results"],
+  memberCount: number,
+): "complete" | "pending" | "terminal" {
+  if (results.length !== memberCount) return "pending";
+  if (results.every((entry) => entry.status === "confirmed")) return "complete";
+  if (results.some((entry) => entry.status === "uncertain" || entry.status === "unavailable")) {
+    return "pending";
+  }
+  return "terminal";
+}
+
 function useConfiguredHosts(selectedHost: ProjectHostEntry): GroupingPanelConfiguredHost[] {
   const hosts = useHosts();
   return useMemo(() => {
@@ -81,9 +93,18 @@ const emptyLists: ReadonlyMap<string, GroupingPanelListRead> = new Map();
 interface GroupingReads {
   key: string;
   inspection: ProjectGroupInspectionResult | null;
+  pendingInspection: ProjectGroupInspectionResult | null;
   lists: ReadonlyMap<string, GroupingPanelListRead>;
-  error?: string;
+  error: string | null;
 }
+
+const emptyReads: GroupingReads = {
+  key: "",
+  inspection: null,
+  pendingInspection: null,
+  lists: emptyLists,
+  error: null,
+};
 
 async function readHostProjects(
   serverId: string,
@@ -128,7 +149,10 @@ export function ProjectGroupingSection({
   selectedHost: ProjectHostEntry;
 }) {
   const { projects, refetch } = useProjects();
-  const supported = useHostFeature(selectedHost.serverId, "logicalProjectGroups");
+  const featureAvailability = useHostFeatureAvailability(
+    selectedHost.serverId,
+    "logicalProjectGroups",
+  );
   const remember = useProjectGroupingStore((state) => state.remember);
   const forget = useProjectGroupingStore((state) => state.forget);
   const pending = useProjectGroupingStore((state) =>
@@ -142,14 +166,20 @@ export function ProjectGroupingSection({
   const serverIds = useMemo(() => configuredHosts.map((host) => host.serverId), [configuredHosts]);
   const currentGroupId = selectedHost.logicalGroupId ?? project.logicalGroupId ?? null;
   const pendingGroupId = pending?.action === "link" ? pending.logicalGroupId : null;
+  const pendingReadGroupId = pending?.logicalGroupId ?? null;
   const activeGroupId = currentGroupId ?? pendingGroupId;
   const connectionStatuses = useHostRuntimeConnectionStatuses(serverIds);
+  // Only a current online hello can establish a legacy host. Otherwise let
+  // the bound adapter report unavailable instead of prompting an upgrade.
+  const supported =
+    connectionStatuses.get(selectedHost.serverId) !== "online" || featureAvailability !== false;
   // Other clients can change membership without changing the selected group.
   // Only grouping and host changes invalidate these authoritative reads.
   const readKey = useMemo(
     () =>
       JSON.stringify([
         activeGroupId,
+        pendingReadGroupId,
         Array.from(connectionStatuses),
         cachedProjects.map(({ serverId, projectId, logicalGroupId, logicalGroupRevision }) => [
           serverId,
@@ -158,13 +188,16 @@ export function ProjectGroupingSection({
           logicalGroupRevision,
         ]),
       ]),
-    [activeGroupId, cachedProjects, connectionStatuses],
+    [activeGroupId, cachedProjects, connectionStatuses, pendingReadGroupId],
   );
   const [reads, setReads] = useState<GroupingReads | null>(null);
   const currentReads = supported && reads?.key === readKey ? reads : null;
-  const currentInspection = currentReads?.inspection ?? null;
-  const listReads = currentReads?.lists ?? emptyLists;
-  const readsError = currentReads?.error ?? null;
+  const {
+    inspection: currentInspection,
+    pendingInspection,
+    lists: listReads,
+    error: readsError,
+  } = currentReads ?? emptyReads;
   const readsLoading = supported && serverIds.length > 0 && !currentReads;
 
   useEffect(() => {
@@ -172,17 +205,39 @@ export function ProjectGroupingSection({
     let cancelled = false;
     async function load() {
       try {
-        const [inspection, entries] = await Promise.all([
-          activeGroupId
-            ? inspectAppProjectGroup({ logicalGroupId: activeGroupId, serverIds })
-            : null,
+        const inspectionPromise = activeGroupId
+          ? inspectAppProjectGroup({ logicalGroupId: activeGroupId, serverIds })
+          : Promise.resolve(null);
+        // An uncertain unlink can outlive the selected project's membership.
+        // Keep checking its original group even after a move or complete unlink.
+        const pendingPromise =
+          pendingReadGroupId && pendingReadGroupId !== activeGroupId
+            ? inspectAppProjectGroup({ logicalGroupId: pendingReadGroupId, serverIds })
+            : inspectionPromise;
+        const [inspection, pendingGroupInspection, entries] = await Promise.all([
+          inspectionPromise,
+          pendingPromise,
           Promise.all(serverIds.map(readHostProjects)),
         ]);
-        if (!cancelled) setReads({ key: readKey, inspection, lists: new Map(entries) });
+        if (!cancelled) {
+          setReads({
+            key: readKey,
+            inspection,
+            pendingInspection: pendingGroupInspection,
+            lists: new Map(entries),
+            error: null,
+          });
+        }
       } catch (cause) {
         if (!cancelled) {
           const error = cause instanceof Error ? cause.message : String(cause);
-          setReads({ key: readKey, inspection: null, lists: emptyLists, error });
+          setReads({
+            key: readKey,
+            inspection: null,
+            pendingInspection: null,
+            lists: emptyLists,
+            error,
+          });
         }
       }
     }
@@ -190,7 +245,7 @@ export function ProjectGroupingSection({
     return () => {
       cancelled = true;
     };
-  }, [activeGroupId, readKey, serverIds, supported]);
+  }, [activeGroupId, pendingReadGroupId, readKey, serverIds, supported]);
 
   const selectedHostTarget = useMemo(() => {
     const read = listReads.get(selectedHost.serverId);
@@ -234,10 +289,18 @@ export function ProjectGroupingSection({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!pending || readsLoading || !currentInspection) return;
-    if (activeGroupId !== pending.logicalGroupId) return;
+    if (!pending || busy) return;
+    const disposition = resultDisposition(pending.results, pending.members.length);
+    if (disposition !== "pending") {
+      // Retire terminal entries saved by older clients as well as new results.
+      setResult(disposition === "complete" ? null : pending);
+      forget(pending.operationId);
+      return;
+    }
+    if (readsLoading || !pendingInspection) return;
+    if (pendingInspection.logicalGroupId !== pending.logicalGroupId) return;
     const complete = pending.members.every((member) => {
-      const host = currentInspection.results.find((entry) => entry.serverId === member.serverId);
+      const host = pendingInspection.results.find((entry) => entry.serverId === member.serverId);
       if (!host) return false;
       if (pending.action === "link") {
         return host.status === "confirmed" && host.projectId === member.projectId;
@@ -251,7 +314,7 @@ export function ProjectGroupingSection({
       setResult(null);
       forget(pending.operationId);
     }
-  }, [activeGroupId, currentInspection, forget, pending, readsLoading]);
+  }, [busy, forget, pending, pendingInspection, readsLoading]);
 
   const execute = useCallback(
     async (input: {
@@ -275,11 +338,11 @@ export function ProjectGroupingSection({
       try {
         const next = await runAppProjectGrouping({ ...input, operationId });
         setResult(next);
-        const complete = next.results.every((entry) => entry.status === "confirmed");
-        if (complete) {
+        const disposition = resultDisposition(next.results, input.members.length);
+        if (disposition === "complete") {
           setResult(null);
           forget(operationId);
-        } else {
+        } else if (disposition === "pending") {
           remember({
             operationId,
             action: input.action,
@@ -288,6 +351,10 @@ export function ProjectGroupingSection({
             results: next.results,
             updatedAt: Date.now(),
           });
+        } else {
+          // A terminal conflict needs a fresh user decision and revisions.
+          // Preserve its result, rather than offering an identical futile retry.
+          forget(operationId);
         }
         void refetch();
       } catch (cause) {

@@ -3,7 +3,7 @@
   "distribution": "alexhopeoconnor/paseo",
   "upstreamVersion": "0.21.2",
   "upstreamCommit": "9cba276aeb07d8cdaa7e397fe7887554b641ed69",
-  "runtimeVersion": "0.21.2-workstation.2",
+  "runtimeVersion": "0.21.2-workstation.3",
   "builderImage": "sha256:7d4ba2ff18feb310fb502b837c5cf4ee3c523598c8c48019eb5fe050644a77fe",
   "checkBuilderImage": "sha256:ae5fca7ba457ccd1c96e5a1e0d904da8b9bed44d2348dff0e5b9c69d1fb5b730"
 }

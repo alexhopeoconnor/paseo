@@ -30,8 +30,14 @@ tools read membership from the owning daemon. Mutations require `workspace.manag
 project, its expected revision and a stable operation and mutation identity. Unlink includes
 the group being left and preserves the revision for the next edit. The sidecar retains a bounded
 receipt history. A retry reads current state so it can report a concurrent change or an
-unreachable host. A client may keep a pending operation to resume after reload. Only
-acknowledged daemon state supplies group membership to other clients.
+unreachable host. The UI retains uncertain or unavailable operations with their original
+members, revisions and operation identity for deliberate retry after reload. Terminal
+conflicts and failures remain visible as results and require a fresh user decision. An
+authoritative inspection can settle a pending unlink after its exact targets leave the
+original group, including when the selected project is now ungrouped or belongs to another
+group; an unavailable host never proves absence. A mutation retry still reaches the daemon
+with the original request. Only acknowledged daemon state supplies group membership to
+other clients.
 
 The workspace registry model defines placement once: initial directory/worktree construction,
 mutable reconciliation fields, and the persisted-to-wire checkout projection. Its update policy
