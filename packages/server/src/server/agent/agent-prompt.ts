@@ -53,6 +53,11 @@ export interface StartAgentRunOptions {
   uploadedImages?: readonly UploadedImage[];
   /** Per-message uploaded images for multi-row queued batches so images never leak across rows. */
   uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
+  /**
+   * Per-message structured text attachments (pasted text) for queued batches, whose prompt
+   * is flattened into marked provider text before the canonical rows are recorded.
+   */
+  attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>;
   /** Publish canonical prompt before turn_started and gate start settlement on prompt publication. */
   publishPromptBeforeTurnStart?: boolean;
   /** Ask the provider to deny permissions blocking this steer. */
@@ -66,18 +71,28 @@ function toSubmissionOptions(
   uploadedImages: readonly UploadedImage[] | undefined,
   uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>,
   publishPromptBeforeTurnStart?: boolean,
+  attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>,
 ): AgentPromptSubmissionOptions | undefined {
   const hasImages = Boolean(uploadedImages && uploadedImages.length > 0);
   const hasPerMessageImages = Boolean(
     uploadedImagesByMessageId && uploadedImagesByMessageId.size > 0,
   );
-  if (!hasImages && !hasPerMessageImages && !publishPromptBeforeTurnStart) {
+  const hasPerMessageAttachments = Boolean(
+    attachmentsByMessageId && attachmentsByMessageId.size > 0,
+  );
+  if (
+    !hasImages &&
+    !hasPerMessageImages &&
+    !hasPerMessageAttachments &&
+    !publishPromptBeforeTurnStart
+  ) {
     return runOptions;
   }
   return {
     ...runOptions,
     ...(hasImages ? { uploadedImages } : {}),
     ...(hasPerMessageImages ? { uploadedImagesByMessageId } : {}),
+    ...(hasPerMessageAttachments ? { attachmentsByMessageId } : {}),
     ...(publishPromptBeforeTurnStart ? { publishPromptBeforeTurnStart: true } : {}),
   };
 }
@@ -111,6 +126,7 @@ async function steerOrReplaceActiveRun(
     options.uploadedImages,
     options.uploadedImagesByMessageId,
     options.publishPromptBeforeTurnStart,
+    options.attachmentsByMessageId,
   );
   const steerOptions =
     submissionOptions || options.clearPendingPermissions || options.replaceRunning === false
@@ -153,6 +169,7 @@ async function startOrReplaceRun(
     options?.uploadedImages,
     options?.uploadedImagesByMessageId,
     options?.publishPromptBeforeTurnStart,
+    options?.attachmentsByMessageId,
   );
   const replaced = Boolean(options?.replaceRunning && agentManager.hasInFlightRun(agentId));
   const iterator = replaced
@@ -369,6 +386,8 @@ export interface SendPromptToAgentParams {
   uploadedImages?: readonly UploadedImage[];
   /** Per-message uploaded images for multi-row queued batches so images never leak across rows. */
   uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
+  /** Per-message structured text attachments (pasted text) for flattened queued batches. */
+  attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>;
   /** Publish canonical prompt before turn_started and gate start settlement on prompt publication. */
   publishPromptBeforeTurnStart?: boolean;
   source?: AgentPromptSource;
@@ -618,6 +637,7 @@ export async function sendPreparedPromptToAgent(
     runOptions: params.runOptions,
     uploadedImages: params.uploadedImages,
     uploadedImagesByMessageId: params.uploadedImagesByMessageId,
+    attachmentsByMessageId: params.attachmentsByMessageId,
     publishPromptBeforeTurnStart: params.publishPromptBeforeTurnStart,
   });
 }

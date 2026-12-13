@@ -1,6 +1,6 @@
 {
   "name": "@getpaseo/client",
-  "version": "0.21.1",
+  "version": "0.21.2",
   "description": "Paseo client SDK package",
   "license": "Apache-2.0",
   "repository": {
@@ -35,6 +35,10 @@
       "types": "./dist/daemon-client-websocket-transport.d.ts",
       "default": "./dist/daemon-client-websocket-transport.js"
     },
+    "./project-grouping": {
+      "types": "./dist/project-grouping/index.d.ts",
+      "default": "./dist/project-grouping/index.js"
+    },
     "./node": {
       "types": "./dist/node/index.d.ts",
       "default": "./dist/node/index.js"
@@ -63,14 +67,15 @@
     "measure:diff-materialization": "tsx scripts/measure-diff-materialization.ts"
   },
   "dependencies": {
-    "@getpaseo/protocol": "0.21.1",
-    "@getpaseo/relay": "0.21.1",
+    "@getpaseo/protocol": "0.21.2",
+    "@getpaseo/relay": "0.21.2",
+    "@noble/hashes": "2.4.0",
     "ws": "8.23.2",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^20.9.0",
-    "typescript": "^5.2.2",
-    "vitest": "^4.1.6"
+    "@types/node": "20.19.37",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
   }
 }

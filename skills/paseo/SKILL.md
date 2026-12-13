@@ -9,7 +9,7 @@ Paseo is a remote daemon that manages coding agents, terminals. Control it throu
 
 Call `list_hosts` to discover the calling daemon (`self`) and its registered destinations (`hosts`). Use a destination's `serverId` for tool calls; labels are display names.
 
-`create_workspace`, `list_workspaces`, `inspect_workspace`, `update_workspace`, `create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`, and `list_agents` accept `serverId`. Omit it for the calling daemon. Other MCP tools operate on the calling daemon.
+`create_workspace`, `list_workspaces`, `inspect_workspace`, `update_workspace`, `list_projects`, `list_profiles`, `create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`, and `list_agents` accept `serverId`. Omit it for the calling daemon. `inspect_project_group`, `link_projects`, and `unlink_projects` take exact destination IDs inside their inputs instead.
 
 Keep an agent's `{ serverId, agentId }` together. For example, call `send_agent_prompt` with:
 
@@ -39,6 +39,12 @@ paseo project delete <project-id>
 ```
 
 For a local daemon, `project create` defaults to the current directory and resolves relative paths on the CLI machine. With `--host` or `PASEO_HOST`, always provide a path; the target daemon interprets it on its own machine. Deleting a project archives its active workspaces and removes the project from Paseo without deleting the project directory.
+
+Logical project groups are explicit cross-host grouping, separate from the automatic Git-remote project key. Use the exact IDs and revisions, never a path or name:
+
+- `list_projects` — every active project on the selected host with its `projectId` and logical-group identity. Pass `serverId` for a destination. A legacy host still lists its known projects and returns `groupingSupported: false`.
+- `inspect_project_group` — read one group across exact `serverIds`; report `confirmed`, `absent`, `unavailable`, `unsupported`, or `failed` per host.
+- `link_projects` / `unlink_projects` — one `{ serverId, projectId, expectedRevision }` member per host, plus `logicalGroupId`. Unlink only removes members that still belong to that group. Reuse the same `operationId` when retrying a partial or uncertain result; each member keeps a stable mutation identity.
 
 ## Workspaces
 
@@ -110,7 +116,7 @@ A steer the agent has not read is lost if its turn stops or is interrupted, alon
 
 ## Agent profiles and provider discovery
 
-**`list_profiles`** — named launch bundles configured by the human. Before choosing how to launch a delegated agent, call this tool and read every profile's `notes`. When usage reporting is enabled, matching profiles reference the top-level `usage` map through `usageReportIds`; consider quota, balances, reset times, and staleness when choosing. Pick a named profile the user requested, or the profile whose notes best match the work.
+**`list_profiles`** — named launch bundles configured by the human. Pass `serverId` to read a destination's profiles; omit it for the calling daemon. Before choosing how to launch a delegated agent, call this tool and read every profile's `notes`. When usage reporting is enabled, matching profiles reference the top-level `usage` map through `usageReportIds`; consider quota, balances, reset times, and staleness when choosing. Pick a named profile the user requested, or the profile whose notes best match the work.
 
 There is no `profile` parameter on `create_agent`. Materialize the selected profile into the call:
 

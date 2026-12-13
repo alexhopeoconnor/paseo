@@ -1,5 +1,6 @@
 import type { UploadedFileAttachment } from "@getpaseo/protocol/messages";
 import {
+  collectPinnedUploadAttachmentIds,
   collectRetainedAttachmentIds,
   retainAttachmentForGarbageCollection,
 } from "@/attachments/gc-retention";
@@ -7,9 +8,11 @@ import { getAttachmentStore } from "@/attachments/store";
 import type {
   AttachmentStore,
   AttachmentMetadata,
+  FindAttachmentInput,
   GarbageCollectInput,
   SaveAttachmentInput,
 } from "@/attachments/types";
+import { defaultWorkspaceFileCache } from "@/attachments/workspace-file-cache";
 import { FILE_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
 import { i18n } from "@/i18n/i18next";
 
@@ -224,6 +227,16 @@ export interface PreparedImagePayload {
   attachments?: UploadedFileAttachment[];
 }
 
+export async function findExistingAttachment(
+  input: FindAttachmentInput,
+): Promise<AttachmentMetadata | null> {
+  const store = await getAttachmentStore();
+  if (!store.find) {
+    return null;
+  }
+  return await store.find(input);
+}
+
 export async function readAttachmentBytes(attachment: AttachmentMetadata): Promise<Uint8Array> {
   const store = await getAttachmentStore();
   return await store.readBytes({ attachment });
@@ -411,6 +424,12 @@ export async function garbageCollectAttachments(input: GarbageCollectInput): Pro
       referencedIds.add(id);
     }
     for (const id of persistedDuringGarbageCollection) {
+      referencedIds.add(id);
+    }
+    for (const id of await collectPinnedUploadAttachmentIds()) {
+      referencedIds.add(id);
+    }
+    for (const id of await defaultWorkspaceFileCache.collectCachedAttachmentIds()) {
       referencedIds.add(id);
     }
     const store = await getAttachmentStore();

@@ -818,6 +818,12 @@ function ProjectFilterPage({
   const iconTargets = useMemo(() => resolveSidebarProjectIconTargets(projects), [projects]);
   // Shares TanStack's cache with the sidebar's own call, so this subscribes rather than refetches.
   const iconByProjectViewKey = useProjectIcons({ projects: iconTargets });
+  const setProjectFilter = preferences.setProjectFilter;
+  const handleToggleProjectFilter = useCallback(
+    (viewKey: string, selected: boolean, memberViewKeys?: readonly string[]) =>
+      setProjectFilter(viewKey, selected, memberViewKeys),
+    [setProjectFilter],
+  );
 
   return (
     <>
@@ -833,10 +839,11 @@ function ProjectFilterPage({
         <ProjectFilterItem
           key={project.viewKey}
           viewKey={project.viewKey}
+          memberViewKeys={project.memberViewKeys}
           label={project.projectName}
           iconDataUri={iconByProjectViewKey.get(project.viewKey) ?? null}
           selected={resolvedProjectFilters.includes(project.viewKey)}
-          onToggle={preferences.toggleProjectFilter}
+          onToggle={handleToggleProjectFilter}
         />
       ))}
     </>
@@ -845,18 +852,23 @@ function ProjectFilterPage({
 
 function ProjectFilterItem({
   viewKey,
+  memberViewKeys,
   label,
   iconDataUri,
   selected,
   onToggle,
 }: {
   viewKey: string;
+  memberViewKeys?: readonly string[];
   label: string;
   iconDataUri: string | null;
   selected: boolean;
-  onToggle: (viewKey: string) => void;
+  onToggle: (viewKey: string, selected: boolean, memberViewKeys?: readonly string[]) => void;
 }): ReactElement {
-  const handleSelect = useCallback(() => onToggle(viewKey), [viewKey, onToggle]);
+  const handleSelect = useCallback(
+    () => onToggle(viewKey, !selected, memberViewKeys),
+    [memberViewKeys, onToggle, selected, viewKey],
+  );
   const leading = useMemo(
     () => (
       <ProjectIconView

@@ -1,6 +1,6 @@
 import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
 import { isWorkspaceRootAgent } from "@/subagents/policies";
-import { deriveSidebarStateBucket } from "./sidebar-agent-state";
+import { deriveWorkspaceAgentStateBucket } from "@getpaseo/protocol/agent-state-bucket";
 
 export interface WorkspaceAgentActivity {
   agentId: string;
@@ -38,8 +38,9 @@ export function buildWorkspaceAgentActivityIndex(
     }
     latestActivityAtByWorkspaceId.set(agent.workspaceId, enteredAt);
 
-    const status = deriveSidebarStateBucket({
+    const status = deriveWorkspaceAgentStateBucket({
       status: workspaceAgentStatus(agent),
+      archiveOperation: agent.archiveOperation,
       backgroundWork: agent.backgroundWork,
       waitingOn: agent.waitingOn,
       pendingPermissionCount: agent.pendingPermissions.length,

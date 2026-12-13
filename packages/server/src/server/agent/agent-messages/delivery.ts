@@ -6,6 +6,7 @@ import {
 } from "../agent-prompt.js";
 import { randomUUID } from "node:crypto";
 import type { UploadedImage } from "@getpaseo/protocol/agent-types";
+import { isLeadingSlashCommand } from "@getpaseo/protocol/timeline-turn";
 import type {
   AgentAttachment,
   QueuedProviderSwitch,
@@ -16,7 +17,11 @@ import type {
   AgentPromptInput,
   AgentTimelineItem,
 } from "../agent-sdk-types.js";
-import { resolveAgentPrompt, type ResolvedAgentPrompt } from "../prompt-attachments.js";
+import {
+  promptTextAttachments,
+  resolveAgentPrompt,
+  type ResolvedAgentPrompt,
+} from "../prompt-attachments.js";
 import { envelopeMessage, prepareAgentMessage, type AgentPromptSource } from "./envelope.js";
 import { describeAgentMessage, type AgentMessageBehavior } from "./guidance.js";
 import { findSubmitted } from "./internal/submitted.js";
@@ -126,6 +131,12 @@ interface DispatchRequest {
   uploadedImages: readonly UploadedImage[];
   /** Per-message uploaded images so multi-row batches keep each image on the row that owns it. */
   uploadedImagesByMessageId: ReadonlyMap<string, readonly UploadedImage[]>;
+  /**
+   * Per-message structured text attachments (pasted text). Enveloping flattens a batch into
+   * marked provider text, so the canonical rows recover each paste from here instead of the
+   * flattened prompt.
+   */
+  attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>;
   activeTurnBehavior: "steer" | "interrupt";
   idleOnly: boolean;
   /** True when this batch may interrupt/replace an active turn if steering is unavailable. */
@@ -318,7 +329,7 @@ function isCommand(prompt: AgentPromptInput): boolean {
   const first = typeof prompt === "string" ? prompt : prompt[0];
   if (typeof first !== "string" && first?.type !== "text") return false;
   const text = typeof first === "string" ? first : first.text;
-  return /^\/[^\s/]+(\s|$)/.test(text.trim());
+  return isLeadingSlashCommand(text);
 }
 
 function combine(prompts: AgentPromptInput[]): AgentPromptInput {
@@ -347,6 +358,17 @@ const uploadedImagesByMessageIdOf = (
   batch: Ready[],
 ): ReadonlyMap<string, readonly UploadedImage[]> =>
   new Map(batch.map(({ message, resolved }) => [message.id, resolved.uploadedImages]));
+const attachmentsByMessageIdOf = (
+  batch: Ready[],
+): ReadonlyMap<string, readonly AgentAttachment[]> =>
+  new Map(
+    batch
+      .map(({ message, resolved }): [string, readonly AgentAttachment[]] => [
+        message.id,
+        promptTextAttachments(resolved.prompt),
+      ])
+      .filter(([, attachments]) => attachments.length > 0),
+  );
 const messagesOf = (batch: Ready[]): Admitted[] => batch.map(({ message }) => message);
 const idsOf = (messages: Admitted[]): string[] => messages.map((message) => message.id);
 
@@ -596,6 +618,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       prompt: formatBatch(batch),
       uploadedImages: uploadedImagesOf(batch),
       uploadedImagesByMessageId: uploadedImagesByMessageIdOf(batch),
+      attachmentsByMessageId: attachmentsByMessageIdOf(batch),
       // A batch that waited for the turn to end is dispatched idle-only, so it never steers.
       activeTurnBehavior: resolvedBehavior,
       replaceRunning: !idleOnly && (resolvedBehavior === "interrupt" || allowReplace),

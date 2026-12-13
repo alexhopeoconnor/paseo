@@ -98,6 +98,7 @@ import {
 import { ContextWindowMeter } from "@/components/context-window-meter";
 import { useImageAttachmentPicker } from "@/hooks/use-image-attachment-picker";
 import {
+  selectAgentOptimisticSteerContext,
   selectAgentSentMessages,
   selectAgentTurnPresentation,
   useSessionStore,
@@ -131,6 +132,7 @@ import {
   openComposerAttachment,
   pickAndPersistImages,
   removeComposerAttachmentAtIndex,
+  resolveOptimisticSteerTurnId,
   toggleForgeAttachmentFromPicker,
   uploadFileAttachmentBatch,
   type AttachmentPersister,
@@ -567,11 +569,13 @@ function createComposerSubmissionOwnerLockFor(
 interface CapturedSubmissionTurnIntent {
   activeTurnBehavior: "interrupt" | "steer";
   activeTurnId?: string;
+  supportsActiveTurnSteering?: boolean;
 }
 
 function captureSubmissionTurnIntent(input: {
   sendBehavior: string;
   turnId: string | undefined;
+  supportsActiveTurnSteering?: boolean;
 }): CapturedSubmissionTurnIntent {
   if (input.sendBehavior !== "steer") {
     return { activeTurnBehavior: "interrupt" };
@@ -579,6 +583,9 @@ function captureSubmissionTurnIntent(input: {
   return {
     activeTurnBehavior: "steer",
     ...(input.turnId ? { activeTurnId: input.turnId } : {}),
+    ...(input.supportsActiveTurnSteering !== undefined
+      ? { supportsActiveTurnSteering: input.supportsActiveTurnSteering }
+      : {}),
   };
 }
 
@@ -620,6 +627,7 @@ function createComposerSubmissionPresentation(input: {
   text: string;
   payload: PreparedComposerSendPayload;
   activeTurnIntent: CapturedSubmissionTurnIntent;
+  stagedProviderSwitch?: StagedProviderSwitch | null;
 }): {
   presentation: MessageSubmissionPresentation;
   userMessage: ReturnType<typeof createUserMessage>;
@@ -630,15 +638,20 @@ function createComposerSubmissionPresentation(input: {
     phase: "preparing",
     compatibility: input.supportsCanonicalSubmittedPrompts ? "canonical" : "legacy",
   };
+  const optimisticTurnId = resolveOptimisticSteerTurnId({
+    activeTurnBehavior: input.activeTurnIntent.activeTurnBehavior,
+    activeTurnId: input.activeTurnIntent.activeTurnId,
+    stagedProviderSwitch: input.stagedProviderSwitch,
+    supportsActiveTurnSteering: input.activeTurnIntent.supportsActiveTurnSteering,
+    text: input.text,
+  });
   const userMessage = createUserMessage({
     clientMessageId: input.clientMessageId,
     text: input.text,
     timestamp: new Date(),
     images: input.payload.images,
     attachments: input.payload.attachments,
-    ...(input.activeTurnIntent.activeTurnBehavior === "steer" && input.activeTurnIntent.activeTurnId
-      ? { turnId: input.activeTurnIntent.activeTurnId }
-      : {}),
+    ...(optimisticTurnId ? { turnId: optimisticTurnId } : {}),
   });
   return { presentation, userMessage };
 }
@@ -650,9 +663,18 @@ function resolveSubmitActiveTurnIntent(input: {
   agentId: string;
 }): CapturedSubmissionTurnIntent {
   if (input.captured) return input.captured;
+  const steerContext = selectAgentOptimisticSteerContext(
+    input.session,
+    input.agentId,
+    input.sendBehavior === "steer" ? "steer" : "interrupt",
+  );
   return captureSubmissionTurnIntent({
     sendBehavior: input.sendBehavior,
-    turnId: selectAgentTurnPresentation(input.session, input.agentId).turnId ?? undefined,
+    turnId:
+      steerContext.activeTurnId ??
+      selectAgentTurnPresentation(input.session, input.agentId).turnId ??
+      undefined,
+    supportsActiveTurnSteering: steerContext.supportsActiveTurnSteering,
   });
 }
 
@@ -792,6 +814,9 @@ async function dispatchComposerSubmitMessage(input: {
       stagedProviderSwitch: input.stagedProviderSwitch,
       ...providerSwitchCallbacks,
       activeTurnBehavior: input.activeTurnIntent.activeTurnBehavior,
+      ...(input.activeTurnIntent.supportsActiveTurnSteering !== undefined
+        ? { supportsActiveTurnSteering: input.activeTurnIntent.supportsActiveTurnSteering }
+        : {}),
       ...input.dispatchOptions,
       activeTurnId: input.activeTurnIntent.activeTurnId,
     });
@@ -3458,6 +3483,7 @@ function ComposerContentImpl({
             text: outgoingMessage,
             payload,
             activeTurnIntent,
+            stagedProviderSwitch: stagedSwitch,
           });
         const pendingProviderSwitch =
           stagedSwitch && agentState.provider && stagedSwitch.provider !== agentState.provider

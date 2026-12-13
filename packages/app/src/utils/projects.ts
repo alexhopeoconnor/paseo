@@ -32,10 +32,15 @@ export interface ProjectHostEntry {
   githubRuntime?: WorkspaceDescriptor["githubRuntime"];
   customIconRevision?: string | null;
   iconRevision?: string;
+  logicalGroupId?: string | null;
+  logicalGroupRevision?: number;
 }
 
 export interface ProjectSummary {
   viewKey: string;
+  memberViewKeys?: readonly string[];
+  groupingSource?: "logical" | "equivalence" | "placement";
+  logicalGroupId?: string | null;
   projectName: string;
   projectCustomName?: string | null;
   hosts: ProjectHostEntry[];
@@ -95,6 +100,8 @@ interface HostGroup {
   workspaces: WorkspaceDescriptor[];
   customIconRevision?: string | null;
   iconRevision?: string;
+  logicalGroupId?: string | null;
+  logicalGroupRevision?: number;
   // The project record exists before its first workspace. Keep its editable
   // root at the project boundary instead of deriving it from child rows.
   projectRoot: string;
@@ -102,6 +109,9 @@ interface HostGroup {
 
 interface ProjectGroup {
   viewKey: string;
+  memberViewKeys: Set<string>;
+  groupingSource?: "logical" | "equivalence" | "placement";
+  logicalGroupId?: string | null;
   projectName: string;
   projectCustomName: string | null;
   hostsByServerId: Map<string, HostGroup>;
@@ -110,12 +120,19 @@ interface ProjectGroup {
 function findProjectMetadata(
   host: ProjectHost,
   projectId: string,
-): { customName: string | null; displayName: string } | null {
+): {
+  customName: string | null;
+  displayName: string;
+  logicalGroupId: string | null;
+  logicalGroupRevision: number;
+} | null {
   for (const project of host.projects) {
     if (project.projectId === projectId) {
       return {
         customName: project.projectCustomName ?? null,
         displayName: project.projectDisplayName,
+        logicalGroupId: project.logicalGroupId ?? null,
+        logicalGroupRevision: project.logicalGroupRevision ?? 0,
       };
     }
   }
@@ -188,6 +205,10 @@ function toHostEntry(group: HostGroup): ProjectHostEntry {
     githubRuntime: canonical?.githubRuntime,
     customIconRevision: canonical?.projectCustomIconRevision ?? group.customIconRevision,
     iconRevision: group.iconRevision,
+    ...(group.logicalGroupId ? { logicalGroupId: group.logicalGroupId } : {}),
+    ...(group.logicalGroupRevision !== undefined
+      ? { logicalGroupRevision: group.logicalGroupRevision }
+      : {}),
   };
 }
 
@@ -202,16 +223,79 @@ function compareHosts(left: ProjectHostEntry, right: ProjectHostEntry): number {
 function toProjectSummary(draft: ProjectGroup): ProjectSummary {
   const hosts = Array.from(draft.hostsByServerId.values()).map(toHostEntry).sort(compareHosts);
   const totalWorkspaceCount = hosts.reduce((sum, host) => sum + host.workspaceCount, 0);
-  const onlineHostCount = hosts.filter((host) => host.isOnline).length;
+  const hostCount = new Set(hosts.map((host) => host.serverId)).size;
+  const onlineHostCount = new Set(
+    hosts.filter((host) => host.isOnline).map((host) => host.serverId),
+  ).size;
   return {
     viewKey: draft.viewKey,
+    memberViewKeys: Array.from(draft.memberViewKeys),
+    groupingSource: draft.groupingSource,
+    logicalGroupId: draft.logicalGroupId,
     projectName: draft.projectName,
     projectCustomName: draft.projectCustomName,
     hosts,
     totalWorkspaceCount,
-    hostCount: hosts.length,
+    hostCount,
     onlineHostCount,
   };
+}
+
+function ensureProjectGroup(
+  groups: Map<string, ProjectGroup>,
+  hostProject: HostProjectListItem,
+  customName: ReturnType<typeof findProjectMetadata>,
+): ProjectGroup {
+  const existing = groups.get(hostProject.viewKey);
+  if (existing) {
+    for (const key of hostProject.memberViewKeys ?? []) existing.memberViewKeys.add(key);
+    if (customName?.customName && !existing.projectCustomName) {
+      existing.projectCustomName = customName.customName;
+      existing.projectName = customName.displayName;
+    }
+    return existing;
+  }
+  const created: ProjectGroup = {
+    viewKey: hostProject.viewKey,
+    memberViewKeys: new Set(hostProject.memberViewKeys ?? []),
+    groupingSource: hostProject.groupingSource,
+    logicalGroupId: hostProject.logicalGroupId,
+    projectName: customName?.displayName ?? hostProject.projectName,
+    projectCustomName: customName?.customName ?? null,
+    hostsByServerId: new Map(),
+  };
+  groups.set(hostProject.viewKey, created);
+  return created;
+}
+
+function addHostGroup(
+  group: ProjectGroup,
+  input: {
+    host: ProjectHost;
+    hostProject: HostProjectListItem;
+    placement: HostProjectListItem["hosts"][number];
+    customName: ReturnType<typeof findProjectMetadata>;
+    projectRoot: string;
+  },
+): void {
+  const { host, hostProject, placement, customName, projectRoot } = input;
+  const projectId = placement.projectId;
+  const hostKey = `${host.serverId}:${projectId}`;
+  if (group.hostsByServerId.has(hostKey)) return;
+  group.hostsByServerId.set(hostKey, {
+    serverId: host.serverId,
+    projectId,
+    projectName: customName?.displayName ?? hostProject.projectName,
+    projectCustomName: customName?.customName ?? null,
+    serverName: host.serverName,
+    isOnline: host.isOnline,
+    workspaces: [],
+    customIconRevision: placement.customIconRevision,
+    iconRevision: placement.iconRevision,
+    logicalGroupId: customName?.logicalGroupId ?? placement.logicalGroupId ?? null,
+    logicalGroupRevision: customName?.logicalGroupRevision ?? placement.logicalGroupRevision ?? 0,
+    projectRoot,
+  });
 }
 
 function addHostProjects(
@@ -224,35 +308,16 @@ function addHostProjects(
   );
 
   for (const hostProject of hostProjects) {
-    const placement = hostProject.hosts.find((entry) => entry.serverId === host.serverId);
-    if (!placement) continue;
-    const projectId = placement.projectId;
-    const customName = findProjectMetadata(host, projectId);
-    let group = groups.get(hostProject.viewKey);
-    if (!group) {
-      group = {
-        viewKey: hostProject.viewKey,
-        projectName: customName?.displayName ?? hostProject.projectName,
-        projectCustomName: customName?.customName ?? null,
-        hostsByServerId: new Map(),
-      };
-      groups.set(hostProject.viewKey, group);
-    } else if (customName?.customName && !group.projectCustomName) {
-      group.projectCustomName = customName.customName;
-      group.projectName = customName.displayName;
-    }
-
-    if (!group.hostsByServerId.has(host.serverId)) {
-      group.hostsByServerId.set(host.serverId, {
-        serverId: host.serverId,
-        projectId,
-        projectName: customName?.displayName ?? hostProject.projectName,
-        projectCustomName: customName?.customName ?? null,
-        serverName: host.serverName,
-        isOnline: host.isOnline,
-        workspaces: [],
-        customIconRevision: placement.customIconRevision,
-        iconRevision: placement.iconRevision,
+    for (const placement of hostProject.hosts) {
+      if (placement.serverId !== host.serverId) continue;
+      const projectId = placement.projectId;
+      const customName = findProjectMetadata(host, projectId);
+      const group = ensureProjectGroup(groups, hostProject, customName);
+      addHostGroup(group, {
+        host,
+        hostProject,
+        placement,
+        customName,
         projectRoot: repoRootByProjectId.get(projectId) ?? "",
       });
     }
@@ -274,7 +339,11 @@ function attachHostWorkspaces(
 
   for (const workspace of host.workspaces) {
     const key = projectViewKeyByProjectId.get(workspace.projectId);
-    if (key) groups.get(key)?.hostsByServerId.get(host.serverId)?.workspaces.push(workspace);
+    if (key)
+      groups
+        .get(key)
+        ?.hostsByServerId.get(`${host.serverId}:${workspace.projectId}`)
+        ?.workspaces.push(workspace);
   }
 }
 

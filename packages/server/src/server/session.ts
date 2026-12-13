@@ -1,3 +1,4 @@
+import { canMarkWorkspaceAgentUnread } from "@getpaseo/protocol/agent-state-bucket";
 import { DiffSession } from "./diff/index.js";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
@@ -348,6 +349,7 @@ import {
 } from "./workspace-archive-operations.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
 import { SessionAuthorization, type DaemonPermission } from "./authorization/index.js";
+import { ProjectGroupingInputError } from "./project-grouping-store.js";
 
 function resolveWorkspaceSetupRuntime(
   runtime: WorkspaceSetupRuntime | undefined,
@@ -1546,6 +1548,8 @@ export class Session {
             }),
           reloadAgentSession: (agentId, overrides, reloadOptions) =>
             this.agentManager.reloadAgentSession(agentId, overrides, reloadOptions),
+          rewriteClosedAgentConfig: (rewrite) =>
+            this.agentManager.rewriteClosedAgentConfig(rewrite),
           sendSpokenInput: async (agentId, text) => {
             await this.handleSendAgentMessage(
               agentId,
@@ -3078,7 +3082,8 @@ export class Session {
       this.dispatchWorkspaceLabelMessage(msg) ??
       this.dispatchWorkspaceSetupMessage(msg) ??
       this.dispatchMetadataMessage(msg) ??
-      this.dispatchWorkspaceAndProjectMessage(msg)
+      this.dispatchWorkspaceDirectoryMessage(msg) ??
+      this.dispatchProjectMessage(msg)
     );
   }
 
@@ -3827,18 +3832,12 @@ export class Session {
     }
   }
 
-  private dispatchWorkspaceAndProjectMessage(
-    msg: SessionInboundMessage,
-  ): Promise<void> | undefined {
+  private dispatchWorkspaceDirectoryMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     switch (msg.type) {
       case "fetch_workspaces_request":
         return this.handleFetchWorkspacesRequest(msg);
       case "fetch_workspace_request":
         return this.handleFetchWorkspaceRequest(msg);
-      case "project.list.request":
-        return this.handleProjectListRequest(msg);
-      case "project.suggestions.request":
-        return this.handleProjectSuggestionsRequest(msg);
       case "paseo_worktree_list_request":
         return this.handlePaseoWorktreeListRequest(msg);
       case "paseo_worktree_archive_request":
@@ -3852,24 +3851,37 @@ export class Session {
         return this.handleLegacyOpenInEditorRequest(msg);
       case "open_project_request":
         return this.handleOpenProjectRequest(msg);
-      case "project.add.request":
-        return this.handleProjectAddRequest(msg);
-      case "project.create_directory.request":
-        return this.handleProjectCreateDirectoryRequest(msg);
       case "workspace.github.search_repositories.request":
         return this.handleWorkspaceGithubSearchRepositoriesRequest(msg);
-      case "project.github.clone.request":
-        return this.handleProjectGithubCloneRequest(msg);
       case "archive_workspace_request":
         return this.handleArchiveWorkspaceRequest(msg);
-      case "project.remove.request":
-        return this.handleProjectRemoveRequest(msg);
       case "workspace.title.set.request":
         return this.handleWorkspaceTitleSetRequest(msg.workspaceId, msg.title, msg.requestId);
       case "workspace.pin.set.request":
         return this.handleWorkspacePinSetRequest(msg.workspaceId, msg.pinned, msg.requestId);
       case "workspace.base_branch.set.request":
         return this.handleWorkspaceBaseBranchSetRequest(msg);
+      default:
+        return undefined;
+    }
+  }
+
+  private dispatchProjectMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    switch (msg.type) {
+      case "project.list.request":
+        return this.handleProjectListRequest(msg);
+      case "project.suggestions.request":
+        return this.handleProjectSuggestionsRequest(msg);
+      case "project.add.request":
+        return this.handleProjectAddRequest(msg);
+      case "project.create_directory.request":
+        return this.handleProjectCreateDirectoryRequest(msg);
+      case "project.github.clone.request":
+        return this.handleProjectGithubCloneRequest(msg);
+      case "project.remove.request":
+        return this.handleProjectRemoveRequest(msg);
+      case "project.grouping.set.request":
+        return this.handleProjectGroupingSetRequest(msg);
       default:
         return undefined;
     }
@@ -4580,6 +4592,61 @@ export class Session {
           projectId,
           accepted: false,
           error: getErrorMessageOr(error, "Failed to update project icon"),
+        },
+      });
+    }
+  }
+
+  private async handleProjectGroupingSetRequest(
+    request: Extract<SessionInboundMessage, { type: "project.grouping.set.request" }>,
+  ): Promise<void> {
+    try {
+      const setProjectGrouping = this.projectRegistry.setProjectGrouping;
+      if (!setProjectGrouping) {
+        throw new Error("Project grouping is not supported by this daemon");
+      }
+      const result = await setProjectGrouping.call(this.projectRegistry, {
+        projectId: request.projectId,
+        logicalGroupId: request.logicalGroupId,
+        ...(request.expectedLogicalGroupId === undefined
+          ? {}
+          : { expectedLogicalGroupId: request.expectedLogicalGroupId }),
+        expectedRevision: request.expectedRevision,
+        operationId: request.operationId,
+        mutationId: request.mutationId,
+        operationFingerprint: request.operationFingerprint,
+        timestamp: new Date().toISOString(),
+      });
+      this.emit({
+        type: "project.grouping.set.response",
+        payload: { requestId: request.requestId, ...result },
+      });
+      if (result.status !== "applied") return;
+      const project = await this.projectRegistry.get(request.projectId);
+      if (!project) return;
+      try {
+        await this.emitProjectUpdate({ kind: "upsert", project });
+      } catch (error) {
+        this.sessionLogger.warn(
+          { err: error, projectId: request.projectId },
+          "Failed to deliver project grouping descriptor update",
+        );
+      }
+    } catch (error) {
+      this.sessionLogger.error(
+        { err: error, projectId: request.projectId, requestId: request.requestId },
+        "session: project.grouping.set.request error",
+      );
+      this.emit({
+        type: "rpc_error",
+        payload: {
+          requestId: request.requestId,
+          requestType: "project.grouping.set.request",
+          error: getErrorMessageOr(error, "Failed to set project grouping"),
+          code:
+            error instanceof ProjectGroupingInputError
+              ? "invalid_request"
+              : "project_grouping_failed",
         },
       });
     }
@@ -7239,10 +7306,19 @@ export class Session {
   private async buildProjectDescriptor(
     project: PersistedProjectRecord,
   ): Promise<WorkspaceProjectDescriptorPayload> {
-    const icon = await this.projectIcons.snapshot(project);
+    const [icon, grouping] = await Promise.all([
+      this.projectIcons.snapshot(project),
+      this.projectRegistry.getProjectGrouping?.(project.projectId) ?? Promise.resolve(null),
+    ]);
     return {
       projectId: project.projectId,
       ...(project.projectKey ? { projectKey: project.projectKey } : {}),
+      ...(grouping && (grouping.logicalGroupId !== null || grouping.logicalGroupRevision > 0)
+        ? {
+            logicalGroupId: grouping.logicalGroupId,
+            logicalGroupRevision: grouping.logicalGroupRevision,
+          }
+        : {}),
       projectDisplayName: resolveProjectDisplayName(project),
       projectCustomName: project.customName ?? null,
       projectCustomIconRevision: project.customIconRevision ?? null,
@@ -9468,7 +9544,7 @@ export class Session {
           (agent) =>
             agent.status === "idle" || agent.status === "closed" || agent.status === "error",
         )
-        .filter((agent) => agent.requiresAttention !== true)
+        .filter((agent) => agent.requiresAttention !== true && canMarkWorkspaceAgentUnread(agent))
         .filter((agent) => (agent.pendingPermissions?.length ?? 0) === 0)
         .sort(
           (left, right) =>

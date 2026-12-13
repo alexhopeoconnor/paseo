@@ -622,6 +622,11 @@ turn.
 
 The track is a pill at the foot of an agent's pane (`packages/app/src/subagents/track.tsx`): a count you can read at a glance, and a panel behind it — a popover on wide screens, a sheet on compact ones — holding the rows. It floats over the transcript rather than sitting in a band above the composer, so the timeline scrolls underneath it; `packages/app/src/panels/agent-tracks.tsx` owns that placement, and the pill frame is shared with the task list in `packages/app/src/composer/tracks.tsx`.
 
+The workspace sidebar also shows the number of waits aggregated across that workspace.
+For example, a detached coordinator can ask an existing agent for work and subscribe to its
+completion. That adds a wait while preserving the agent's original parent. The original
+parent's conversation continues to list that child.
+
 The rows combine two kinds of children:
 
 - **Paseo subagents** are full managed agents. Their membership rule (`packages/app/src/subagents/select.ts`) is:

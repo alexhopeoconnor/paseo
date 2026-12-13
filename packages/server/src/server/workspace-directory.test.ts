@@ -294,6 +294,7 @@ interface AgentState {
   status: AgentSnapshotPayload["status"];
   lastUserMessageAt?: string | null;
   archivedAt?: string | null;
+  archiveOperation?: AgentSnapshotPayload["archiveOperation"];
   pendingPermissionCount?: number;
   requiresAttention?: boolean;
   attentionReason?: AgentSnapshotPayload["attentionReason"];
@@ -347,11 +348,32 @@ function createAgent(
     requiresAttention: input.requiresAttention ?? false,
     attentionReason: input.attentionReason ?? null,
     attentionTimestamp: null,
+    archiveOperation: input.archiveOperation,
     archivedAt: input.archivedAt ?? null,
   } satisfies AgentSnapshotPayload;
 }
 
 describe("WorkspaceDirectory", () => {
+  test("an orphan retained for archive retry does not leave its workspace unread", async () => {
+    const workspace = new WorkspaceStatus();
+    workspace.hasRootAgent({ id: "visited", status: "idle" });
+    workspace.hasRootAgentWithUnavailableParent({
+      id: "archive-retry",
+      status: "closed",
+      archiveOperation: { state: "unresolved", canRetry: true },
+      requiresAttention: true,
+      attentionReason: "finished",
+    });
+    await expect(workspace.workspaceStatus()).resolves.toBe("done");
+    workspace.hasRootAgent({
+      id: "new-message",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+    });
+    await expect(workspace.workspaceStatus()).resolves.toBe("attention");
+  });
+
   test("treats background work as waiting without changing foreground status", async () => {
     const workspace = new WorkspaceStatus();
     workspace.hasRootAgent({

@@ -158,6 +158,7 @@ import {
   resolveWorkspaceHeaderRenderState,
   type WorkspaceHeaderCheckoutState,
 } from "@/screens/workspace/workspace-header-source";
+import { useWorkspaceRouteLookup } from "./use-workspace-route-lookup";
 import {
   resolveWorkspaceRouteState,
   type WorkspaceRouteState,
@@ -774,6 +775,10 @@ function useResolvedWorkspaceRouteState(input: {
   hasHydratedWorkspaces: boolean;
   recovery: WorkspaceRecoveryModel;
   isLookingUpArchive: boolean;
+  isLookingUpWorkspace?: boolean;
+  workspaceLookupError?: string | null;
+  workspaceLookupUnsupported?: boolean;
+  workspaceLookupMissing?: boolean;
 }): WorkspaceRouteState {
   const hostSnapshot = useHostRuntimeSnapshot(input.serverId);
   const hasRestoredCachedDirectory = useSessionStore(
@@ -791,6 +796,10 @@ function useResolvedWorkspaceRouteState(input: {
         hasRestoredCachedDirectory,
         recovery: input.recovery,
         isLookingUpArchive: input.isLookingUpArchive,
+        isLookingUpWorkspace: input.isLookingUpWorkspace,
+        workspaceLookupError: input.workspaceLookupError,
+        workspaceLookupUnsupported: input.workspaceLookupUnsupported,
+        workspaceLookupMissing: input.workspaceLookupMissing,
       }),
     [
       input.hostName,
@@ -802,6 +811,10 @@ function useResolvedWorkspaceRouteState(input: {
       hasRestoredCachedDirectory,
       input.recovery,
       input.isLookingUpArchive,
+      input.isLookingUpWorkspace,
+      input.workspaceLookupError,
+      input.workspaceLookupUnsupported,
+      input.workspaceLookupMissing,
     ],
   );
 }
@@ -1169,12 +1182,11 @@ function WorkspaceScreenContent({
     [workspaceId],
   );
   const workspaceDescriptor = useWorkspace(normalizedServerId, normalizedWorkspaceId);
-  useEffect(() => {
-    if (!normalizedServerId || !normalizedWorkspaceId || workspaceDescriptor) return;
-    void getHostRuntimeStore()
-      .prepareWorkspaceRoute(normalizedServerId, normalizedWorkspaceId)
-      .catch(() => undefined);
-  }, [normalizedServerId, normalizedWorkspaceId, workspaceDescriptor]);
+  const workspaceLookup = useWorkspaceRouteLookup(
+    normalizedServerId,
+    normalizedWorkspaceId,
+    !workspaceDescriptor,
+  );
   // The focused workspace keeps its script status live even when no sidebar or viewed agent
   // timeline demands the directory. Retained, hidden workspaces release it.
   useEffect(() => {
@@ -1398,6 +1410,7 @@ function WorkspaceScreenContent({
     hasHydratedWorkspaces,
     recovery: workspaceRecovery.state,
     isLookingUpArchive: archive.pending,
+    ...workspaceLookup,
   });
   const workspaceHeaderCheckoutState = buildWorkspaceHeaderCheckoutState({
     isCheckoutStatusLoading,
@@ -3001,7 +3014,10 @@ function WorkspaceScreenContent({
       onManageHost: handleManageHost,
       onDismissMissingWorkspace: handleDismissMissingWorkspace,
       onUnarchiveWorkspace: workspaceRecovery.unarchive,
-      onRetryRecoveryInspection: workspaceRecovery.retryInspection,
+      onRetryRecoveryInspection: () => {
+        workspaceLookup.retry();
+        workspaceRecovery.retryInspection();
+      },
     },
   });
   const gatedWorkspaceScreen = renderWorkspaceScreenGateShell({

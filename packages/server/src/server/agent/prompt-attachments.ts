@@ -13,6 +13,46 @@ import { preprocessImages } from "./preprocess-image.js";
 
 const REVIEW_LINE_MARKERS = { add: "+", remove: "-", context: " " } as const;
 
+/**
+ * Structured text attachments (pasted text, conversation context) the submitted prompt
+ * carried, for the canonical timeline row's display pills. Images are recorded separately
+ * as `images`; forge/review attachments keep their existing history behavior.
+ */
+export function promptTextAttachments(prompt: AgentPromptInput): AgentAttachment[] {
+  if (!Array.isArray(prompt)) return [];
+  return prompt.filter(isTextAttachmentBlock);
+}
+
+function isTextAttachmentBlock(
+  block: AgentPromptContentBlock,
+): block is Extract<AgentAttachment, { type: "text" }> {
+  return block.type === "text" && "mimeType" in block;
+}
+
+/**
+ * The text attachments one canonical row displays. A per-message map wins so a flattened
+ * batch keeps each paste on its own row; without one, a structured prompt seed applies only
+ * when the projection produced exactly one row, so a row never borrows another message's
+ * paste.
+ */
+export function resolveRowAttachments(input: {
+  rowClientMessageId: string | undefined;
+  promptAttachments: readonly AgentAttachment[] | undefined;
+  perMessageAttachments: ReadonlyMap<string, readonly AgentAttachment[]> | undefined;
+  projectedRowCount: number;
+}): AgentAttachment[] | undefined {
+  if (input.perMessageAttachments) {
+    const mapped = input.rowClientMessageId
+      ? input.perMessageAttachments.get(input.rowClientMessageId)
+      : undefined;
+    return mapped && mapped.length > 0 ? [...mapped] : undefined;
+  }
+  if (input.projectedRowCount !== 1) return undefined;
+  return input.promptAttachments && input.promptAttachments.length > 0
+    ? [...input.promptAttachments]
+    : undefined;
+}
+
 export interface ResolvedAgentPrompt {
   prompt: AgentPromptInput;
   uploadedImages: UploadedImage[];

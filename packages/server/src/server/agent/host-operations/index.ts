@@ -14,6 +14,7 @@ import {
 } from "@getpaseo/client/internal/daemon-client";
 import type { DaemonTransportFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
 import type { HostDirectory } from "@getpaseo/protocol/hosts";
+import { LogicalProjectGroupIdSchema } from "@getpaseo/protocol/logical-project-groups";
 import { OWNER_PERMISSIONS } from "../../authorization/index.js";
 import type { ConnectedHosts } from "../../connected-hosts/index.js";
 import { resolveRequiredProviderModel } from "../mcp-shared.js";
@@ -37,6 +38,7 @@ import {
   type PaseoToolResult,
 } from "../tools/types.js";
 import type { AgentCallerPolicy } from "../agent-caller-policy.js";
+import { TOP_LEVEL_QUEUED_PROMPT_GUIDANCE } from "../agent-messages/guidance.js";
 
 export class HostOperationRejectedError extends Error {
   readonly code: unknown;
@@ -67,6 +69,9 @@ export interface HostOperations {
   getStatus: HostOperation;
   getActivity: HostOperation;
   listAgents: HostOperation;
+  listProjects: HostOperation;
+  setProjectGrouping: HostOperation;
+  listProfiles: HostOperation;
 }
 /** Connection authority at the host boundary, independent of child lifecycle. */
 export class HostObservationError extends Error {
@@ -216,6 +221,20 @@ const result = (structuredContent: unknown): PaseoToolResult => ({
   content: [],
   structuredContent,
 });
+
+function requireDestinationIdentity(
+  client: Pick<DaemonClient, "getLastServerInfoMessage">,
+  destination: string,
+) {
+  const serverInfo = client.getLastServerInfoMessage();
+  if (!serverInfo) throw new Error("Destination is not connected");
+  if (serverInfo.serverId !== destination) {
+    throw new PaseoToolInputError(
+      `Destination ${destination} identified itself as ${serverInfo.serverId}; refusing the operation`,
+    );
+  }
+  return serverInfo;
+}
 
 interface ParsedListAgentsArgs {
   query?: string;
@@ -369,6 +388,18 @@ async function fetchAllCompatWorkspaces(
   return collected;
 }
 
+const remoteProjectGroupingSet = z
+  .object({
+    projectId: z.string().min(1).max(512),
+    logicalGroupId: LogicalProjectGroupIdSchema.nullable(),
+    expectedLogicalGroupId: LogicalProjectGroupIdSchema.nullable().optional(),
+    expectedRevision: z.number().int().nonnegative(),
+    operationId: z.string().min(1).max(512),
+    mutationId: z.string().min(1).max(1024),
+    operationFingerprint: z.string().min(1).max(1024),
+  })
+  .strict();
+
 export function createHostResolver(input: {
   serverId: string;
   local: HostOperations;
@@ -389,8 +420,8 @@ export function createHostResolver(input: {
       if (destination === input.serverId) return action(input.local);
       if (input.lockedCwd)
         throw new Error("This caller is restricted to its local working directory");
-      return input.hosts().use(destination, async (client) =>
-        action({
+      return input.hosts().use(destination, async (client) => {
+        return action({
           async createAgent(args) {
             const parsed = remoteCreate.parse(args);
             const { provider, model } = resolveRequiredProviderModel(parsed.provider);
@@ -467,17 +498,18 @@ export function createHostResolver(input: {
                 if (isAmbiguousPromptFailure(error)) throw error;
                 throw new HostOperationRejectedError(error);
               });
+            // COMPAT(agentActiveTurnBehaviors): added in v0.17.2, remove after
+            // 2027-05-22 once connected-host floor >= v0.17.2. Older hosts return no guidance.
+            const queuedGuidance = input.callerAgentId
+              ? `${receipt.guidance ?? "Queued for delivery after the current turn ends."} You will get notified when the prompted agent finishes, errors, or needs permission unless notifyOnFinish is false.`
+              : TOP_LEVEL_QUEUED_PROMPT_GUIDANCE;
             return result({
               success: true,
               ...receipt,
               status: agent.status,
               guidance:
                 receipt.deliveryStatus === "queued"
-                  ? `${
-                      // COMPAT(agentActiveTurnBehaviors): added in v0.17.2, remove after
-                      // 2027-05-22 once connected-host floor >= v0.17.2. Older hosts return no guidance.
-                      receipt.guidance ?? "Queued for delivery after the current turn ends."
-                    } You will get notified when the prompted agent finishes, errors, or needs permission unless notifyOnFinish is false.`
+                  ? queuedGuidance
                   : "Dispatch acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.",
             });
           },
@@ -514,6 +546,48 @@ export function createHostResolver(input: {
             // COMPAT(discoveryQuery): added in v0.20.x, remove fallback after 2027-06-06.
             const collected = await fetchAllCompatAgents(client, parsed);
             return result(selectCompatAgentMcpList(collected, parsed));
+          },
+          async listProjects() {
+            const serverInfo = requireDestinationIdentity(client, destination);
+            const supportsGrouping = serverInfo.features?.logicalProjectGroups === true;
+            const payload = await client.listProjects();
+            return result({
+              supported: supportsGrouping,
+              projects: payload.projects.map((project) => ({
+                projectId: project.projectId,
+                projectDisplayName: project.projectDisplayName,
+                projectCustomName: project.projectCustomName ?? null,
+                projectRootPath: project.projectRootPath,
+                projectKind: project.projectKind,
+                projectKey: project.projectKey ?? null,
+                logicalGroupId: supportsGrouping ? (project.logicalGroupId ?? null) : null,
+                logicalGroupRevision: supportsGrouping ? (project.logicalGroupRevision ?? 0) : 0,
+              })),
+            });
+          },
+          async setProjectGrouping(args) {
+            const serverInfo = requireDestinationIdentity(client, destination);
+            if (serverInfo.features?.logicalProjectGroups !== true) {
+              throw new PaseoToolInputError("Destination does not support logical project groups");
+            }
+            const parsed = remoteProjectGroupingSet.parse(args);
+            const response = await client.setProjectGrouping(parsed);
+            return result({
+              status: response.status,
+              logicalGroupId: response.logicalGroupId,
+              revision: response.revision,
+            });
+          },
+          async listProfiles() {
+            const serverInfo = requireDestinationIdentity(client, destination);
+            if (serverInfo.features?.agentProfiles !== true) {
+              throw new PaseoToolInputError("Destination does not support agent profiles");
+            }
+            const { config } = await client.getDaemonConfig();
+            return result({
+              serverId: serverInfo.serverId,
+              profiles: config.agentProfiles ?? [],
+            });
           },
           async listWorkspaces(args) {
             const parsed = parseListWorkspacesArgs(args);
@@ -609,8 +683,8 @@ export function createHostResolver(input: {
             if (!updated) throw new PaseoToolInputError(`Workspace ${workspaceId} not found`);
             return result(workspaceSummary(updated));
           },
-        }),
-      );
+        });
+      });
     },
   };
 }

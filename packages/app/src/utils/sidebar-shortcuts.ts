@@ -36,7 +36,9 @@ export function buildSidebarShortcutModel(input: {
   return buildSidebarShortcutSections({
     sections: input.projects.map((project) => ({
       workspaces: project.workspaces,
-      collapsed: input.collapsedProjectKeys.has(project.viewKey),
+      collapsed:
+        input.collapsedProjectKeys.has(project.viewKey) ||
+        (project.memberViewKeys ?? []).some((key) => input.collapsedProjectKeys.has(key)),
     })),
     shortcutLimit: input.shortcutLimit,
   });

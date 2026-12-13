@@ -4133,7 +4133,7 @@ test("promote reports only the host-determined dispatched batch when sessionMode
   await recipient.delivery.close();
 });
 
-test("multi-message batches carry per-message uploadedImagesByMessageId without leaking images across rows", async () => {
+test("multi-message batches preserve each row’s original pasted text and uploaded images", async () => {
   const clock = createClock();
   const paseoHome = await mkdtemp(join(tmpdir(), "paseo-delivery-per-row-images-"));
   onTestFinished(() => rm(paseoHome, { recursive: true, force: true }));
@@ -4142,6 +4142,7 @@ test("multi-message batches carry per-message uploadedImagesByMessageId without 
   const requests: Array<{
     messageIds: readonly string[];
     uploadedImages: readonly { id: string }[];
+    attachmentsByMessageId?: ReadonlyMap<string, readonly unknown[]>;
     uploadedImagesByMessageId?: ReadonlyMap<string, readonly { id: string }[]>;
   }> = [];
   const delivery = createAgentMessageDelivery({
@@ -4167,17 +4168,24 @@ test("multi-message batches carry per-message uploadedImagesByMessageId without 
     data: "Zmlyc3Q=",
     mimeType: "image/png",
   });
+  const firstPaste = {
+    type: "text",
+    mimeType: "text/plain",
+    text: "same prefix / first tail",
+  } as const;
+  const secondPaste = { ...firstPaste, text: "same prefix / second tail" };
   const first = await delivery.enqueue({
     recipientId: "parent",
     messageId: "with-image",
     text: "Look at this screenshot",
-    attachments: [uploaded],
+    attachments: [uploaded, firstPaste],
     activeTurnBehavior: "queue",
   });
   const second = await delivery.enqueue({
     recipientId: "parent",
     messageId: "text-only",
     text: "And also check the logs",
+    attachments: [secondPaste],
     activeTurnBehavior: "queue",
   });
 
@@ -4192,6 +4200,8 @@ test("multi-message batches carry per-message uploadedImagesByMessageId without 
   ]);
   expect(requests[0]?.uploadedImagesByMessageId?.get("text-only")).toEqual([]);
 
+  expect(requests[0]?.attachmentsByMessageId?.get("with-image")).toEqual([firstPaste]);
+  expect(requests[0]?.attachmentsByMessageId?.get("text-only")).toEqual([secondPaste]);
   await delivery.close();
 });
 

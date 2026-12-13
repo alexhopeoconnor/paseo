@@ -12,7 +12,6 @@ import {
   View,
   Text,
   type GestureResponderEvent,
-  type LayoutChangeEvent,
   type PointerEvent,
   type PressableStateCallbackType,
   type StyleProp,
@@ -96,7 +95,6 @@ import {
   useSidebarListBottomInsets,
   useSidebarGroupReveal,
 } from "@/components/sidebar/sidebar-list-scroll";
-import { SidebarArchivedGroup } from "@/sidebar-archived-group";
 import { getForgePresentation, normalizeForge } from "@/git/forge";
 import { hasVisibleOrderChanged, mergeWithRemainder } from "@/utils/sidebar-reorder";
 import type { SidebarStateBucket } from "@/utils/sidebar-agent-state";
@@ -185,6 +183,16 @@ const workspaceKeyExtractor = (workspace: SidebarWorkspacePlacement) => workspac
 
 const projectViewKeyExtractor = (project: SidebarProjectEntry) => project.viewKey;
 
+function isProjectCollapsed(
+  collapsedProjectKeys: ReadonlySet<string>,
+  project: SidebarProjectEntry,
+): boolean {
+  return (
+    collapsedProjectKeys.has(project.viewKey) ||
+    (project.memberViewKeys ?? []).some((key) => collapsedProjectKeys.has(key))
+  );
+}
+
 const WORKSPACE_STATUS_DOT_WIDTH = 14;
 const ThemedExternalLink = withUnistyles(ExternalLink);
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
@@ -243,7 +251,7 @@ interface SidebarWorkspaceListProps {
   entriesStore: SidebarEntriesStore;
   workspaceEntriesByKey: ReadonlyMap<string, SidebarWorkspaceEntry>;
   collapsedProjectKeys: ReadonlySet<string>;
-  onToggleProjectCollapsed: (projectViewKey: string) => void;
+  onToggleProjectCollapsed: (projectViewKey: string, memberViewKeys?: readonly string[]) => void;
   shortcutIndexByWorkspaceKey: Map<string, number>;
   groupMode: SidebarGroupMode;
   isRefreshing?: boolean;
@@ -1608,7 +1616,7 @@ function ProjectBlock({
   selectionEnabled: boolean;
   showShortcutBadges: boolean;
   shortcutIndexByWorkspaceKey: Map<string, number>;
-  onToggleCollapsed: (projectViewKey: string) => void;
+  onToggleCollapsed: (projectViewKey: string, memberViewKeys?: readonly string[]) => void;
   /** "Show more" on this project's workspaces, owned by the list so a drop's remount keeps it. */
   workspacesExpanded: boolean;
   onToggleWorkspacesExpanded: (projectViewKey: string) => void;
@@ -1743,8 +1751,8 @@ function ProjectBlock({
 
   const handleToggleCollapsed = useCallback(() => {
     if (collapsed) groupReveal.expanding();
-    onToggleCollapsed(project.viewKey);
-  }, [collapsed, groupReveal, onToggleCollapsed, project.viewKey]);
+    onToggleCollapsed(project.viewKey, project.memberViewKeys);
+  }, [collapsed, groupReveal, onToggleCollapsed, project.memberViewKeys, project.viewKey]);
 
   const handleToggleWorkspacesExpanded = useCallback(() => {
     onToggleWorkspacesExpanded(project.viewKey);
@@ -1951,13 +1959,7 @@ export function SidebarWorkspaceList({
 }: SidebarWorkspaceListProps) {
   const pathname = usePathname();
   const hosts = useHosts();
-  // The height the list and Archived share: Archived may take half of it.
-  const [space, setSpace] = useState<number | null>(null);
-  const handleLayout = useCallback((event: LayoutChangeEvent) => {
-    setSpace(event.nativeEvent.layout.height);
-  }, []);
   const rowItems = useSidebarRowItems();
-  const isCompact = useIsCompactFormFactor();
   const { toasts: toastsEnd } = useSidebarListBottomInsets();
   const toastAreaStyle = useMemo(() => [styles.toastArea, { bottom: toastsEnd }], [toastsEnd]);
   // Host badge visibility is a lattice, not three competing switches: this gate is the global
@@ -2056,25 +2058,14 @@ export function SidebarWorkspaceList({
       />
     );
 
-  // Archived sits outside the scroll, so it stays above the footer at every scroll position. The
-  // toast stage ends on Archived's top edge, so a toast never covers it. A phone reaches Archived
-  // from its More sheet instead, and its toasts end above the controls floating over the list.
+  // Archived lives in Command Center's Archived tab (opened from the sidebar footer on desktop
+  // and the More sheet on a phone); the toast stage sits over the bottom edge of the list.
   return (
-    <View style={styles.container} onLayout={handleLayout}>
+    <View style={styles.container}>
       <View style={styles.listArea}>{content}</View>
-      {isCompact ? (
-        <View style={toastAreaStyle} pointerEvents="box-none">
-          <SidebarToastStage />
-        </View>
-      ) : (
-        <SidebarArchivedGroup
-          space={space}
-          hostBadgeByServerId={hostBadgeByServerId}
-          onNavigate={onWorkspacePress}
-        >
-          <SidebarToastStage />
-        </SidebarArchivedGroup>
-      )}
+      <View style={toastAreaStyle} pointerEvents="box-none">
+        <SidebarToastStage />
+      </View>
     </View>
   );
 }
@@ -2320,7 +2311,7 @@ function ProjectModeList({
           items: project.workspaces,
           selection,
           expanded: current.expandedProjectKeys.has(project.viewKey),
-          collapsed: current.collapsedProjectKeys.has(project.viewKey),
+          collapsed: isProjectCollapsed(current.collapsedProjectKeys, project),
           policy,
         });
         if (leadingItem) keys.push(leadingItem.workspaceKey);
@@ -2464,7 +2455,7 @@ function ProjectModeList({
           key={item.viewKey}
           project={item}
           entriesStore={entriesStore}
-          collapsed={collapsedProjectKeys.has(item.viewKey)}
+          collapsed={isProjectCollapsed(collapsedProjectKeys, item)}
           displayName={item.projectName}
           iconDataUri={projectIconByProjectViewKey.get(item.viewKey) ?? null}
           selectionEnabled={selectionEnabled}

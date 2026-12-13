@@ -36,6 +36,7 @@ import {
   type FileTransferFrame,
 } from "@getpaseo/protocol/binary-frames/index";
 import { Session } from "./session.js";
+import { ProjectGroupingInputError } from "./project-grouping-store.js";
 import { createAgentQueueBackend, type AgentQueueBackend } from "./session/agent-queue-source.js";
 import {
   createAgentMessageDelivery,
@@ -5871,6 +5872,8 @@ test("sends project updates only to capable sockets in a retained session", asyn
   ]);
 });
 
+const PROJECT_GROUP_ID = "lpg_11111111-1111-4111-8111-111111111111";
+
 test("project.list returns every active project descriptor", async () => {
   const messages: SessionOutboundMessage[] = [];
   const active = createPersistedProjectRecord({
@@ -5879,6 +5882,14 @@ test("project.list returns every active project descriptor", async () => {
     rootPath: "/tmp/project-active",
     kind: "git",
     displayName: "acme/app",
+    createdAt: "2026-07-17T00:00:00.000Z",
+    updatedAt: "2026-07-17T00:00:00.000Z",
+  });
+  const grouped = createPersistedProjectRecord({
+    projectId: "project-grouped",
+    rootPath: "/tmp/project-grouped",
+    kind: "non_git",
+    displayName: "grouped",
     createdAt: "2026-07-17T00:00:00.000Z",
     updatedAt: "2026-07-17T00:00:00.000Z",
   });
@@ -5893,7 +5904,14 @@ test("project.list returns every active project descriptor", async () => {
   });
   const session = createSessionForTest({
     messages,
-    projectRegistry: { list: vi.fn().mockResolvedValue([active, archived]) },
+    projectRegistry: {
+      list: vi.fn().mockResolvedValue([active, grouped, archived]),
+      getProjectGrouping: vi.fn(async (projectId: string) =>
+        projectId === "project-grouped"
+          ? { logicalGroupId: PROJECT_GROUP_ID, logicalGroupRevision: 2 }
+          : null,
+      ),
+    },
   });
 
   await session.handleMessage({ type: "project.list.request", requestId: "projects-1" });
@@ -5914,10 +5932,155 @@ test("project.list returns every active project descriptor", async () => {
             projectRootPath: "/tmp/project-active",
             projectKind: "git",
           },
+          {
+            projectId: "project-grouped",
+            logicalGroupId: PROJECT_GROUP_ID,
+            logicalGroupRevision: 2,
+            projectDisplayName: "grouped",
+            projectCustomName: null,
+            projectCustomIconRevision: null,
+            projectIconRevision: "automatic:none:v1",
+            projectRootPath: "/tmp/project-grouped",
+            projectKind: "non_git",
+          },
         ],
       },
     },
   ]);
+});
+
+test("project.grouping.set applies the exact mutation and emits the descriptor revision", async () => {
+  const messages: SessionOutboundMessage[] = [];
+  const updated = createPersistedProjectRecord({
+    projectId: "project-grouped",
+    projectKey: "remote:github.com/acme/app",
+    rootPath: "/tmp/project-grouped",
+    kind: "git",
+    displayName: "acme/app",
+    createdAt: "2026-07-17T00:00:00.000Z",
+    updatedAt: "2026-07-17T00:00:05.000Z",
+  });
+  const setProjectGrouping = vi.fn().mockResolvedValue({
+    status: "applied",
+    logicalGroupId: PROJECT_GROUP_ID,
+    revision: 3,
+  });
+  const session = createSessionForTest({
+    messages,
+    projectRegistry: {
+      get: vi.fn().mockResolvedValue(updated),
+      getProjectGrouping: vi
+        .fn()
+        .mockResolvedValue({ logicalGroupId: PROJECT_GROUP_ID, logicalGroupRevision: 3 }),
+      setProjectGrouping,
+    },
+  });
+  const requester = {};
+  const subscriber = {};
+  session.updateClientCapabilities({ [CLIENT_CAPS.projectUpdates]: true }, requester);
+  session.updateClientCapabilities({ [CLIENT_CAPS.projectUpdates]: true }, subscriber);
+
+  await session.handleMessage(
+    {
+      type: "project.grouping.set.request",
+      requestId: "grouping-request",
+      projectId: "project-grouped",
+      logicalGroupId: PROJECT_GROUP_ID,
+      expectedRevision: 2,
+      operationId: "operation-one",
+      mutationId: "operation-one:srv_test:project-grouped",
+      operationFingerprint: "0123456789abcdef",
+    },
+    requester,
+  );
+
+  expect(setProjectGrouping).toHaveBeenCalledWith(
+    expect.objectContaining({
+      projectId: "project-grouped",
+      logicalGroupId: PROJECT_GROUP_ID,
+      expectedRevision: 2,
+      operationId: "operation-one",
+      mutationId: "operation-one:srv_test:project-grouped",
+      operationFingerprint: "0123456789abcdef",
+    }),
+  );
+  expect(findByType(messages, "project.grouping.set.response")?.payload).toEqual({
+    requestId: "grouping-request",
+    status: "applied",
+    logicalGroupId: PROJECT_GROUP_ID,
+    revision: 3,
+  });
+  const updates = messages.flatMap((message) =>
+    message.type === "project.update" ? [message] : [],
+  );
+  expect(updates).toHaveLength(2);
+  expect(updates[0]?.payload).toMatchObject({
+    kind: "upsert",
+    project: {
+      projectId: "project-grouped",
+      logicalGroupId: PROJECT_GROUP_ID,
+      logicalGroupRevision: 3,
+    },
+  });
+});
+
+test("project.grouping.set reports a malformed unlink as an invalid request", async () => {
+  const messages: SessionOutboundMessage[] = [];
+  const session = createSessionForTest({
+    messages,
+    projectRegistry: {
+      setProjectGrouping: vi
+        .fn()
+        .mockRejectedValue(
+          new ProjectGroupingInputError("Unlinking a project requires expectedLogicalGroupId"),
+        ),
+    },
+  });
+
+  await session.handleMessage({
+    type: "project.grouping.set.request",
+    requestId: "grouping-invalid-unlink",
+    projectId: "project-grouped",
+    logicalGroupId: null,
+    expectedRevision: 2,
+    operationId: "operation-unlink",
+    mutationId: "operation-unlink:srv_test:project-grouped",
+    operationFingerprint: "0123456789abcdef",
+  });
+
+  expect(findByType(messages, "rpc_error")?.payload).toMatchObject({
+    requestId: "grouping-invalid-unlink",
+    requestType: "project.grouping.set.request",
+    code: "invalid_request",
+  });
+});
+
+test("project.grouping.set requires workspace.manage", async () => {
+  const messages: SessionOutboundMessage[] = [];
+  const setProjectGrouping = vi.fn();
+  const session = createSessionForTest({
+    messages,
+    permissions: ["workspace.read"],
+    projectRegistry: { setProjectGrouping },
+  });
+
+  await session.handleMessage({
+    type: "project.grouping.set.request",
+    requestId: "grouping-denied",
+    projectId: "project-grouped",
+    logicalGroupId: PROJECT_GROUP_ID,
+    expectedRevision: 2,
+    operationId: "operation-one",
+    mutationId: "operation-one:srv_test:project-grouped",
+    operationFingerprint: "0123456789abcdef",
+  });
+
+  expect(findByType(messages, "rpc_error")?.payload).toMatchObject({
+    requestId: "grouping-denied",
+    requestType: "project.grouping.set.request",
+    code: "access_denied",
+  });
+  expect(setProjectGrouping).not.toHaveBeenCalled();
 });
 
 describe("agent config setters", () => {

@@ -219,6 +219,7 @@ const AgentCapabilitiesSchema = z.strictObject({
   supportsRewindConversation: z.boolean().optional(),
   supportsRewindFiles: z.boolean().optional(),
   supportsRewindBoth: z.boolean().optional(),
+  supportsActiveTurnSteering: z.boolean().optional(),
 });
 
 const StoredProjectCheckoutSchema = z.union([
@@ -392,6 +393,9 @@ const StoredProjectSchema = z.strictObject({
   projectIconRevision: z.string().optional(),
   projectRootPath: z.string(),
   projectKind: z.enum(["git", "non_git", "directory"]),
+  // COMPAT(logicalProjectGroups): optional so caches written before the capability restore.
+  logicalGroupId: z.string().nullable().optional(),
+  logicalGroupRevision: z.number().int().nonnegative().optional(),
 });
 
 const StoredTimelineSchema = z.strictObject({
@@ -779,6 +783,9 @@ function serializeAgentCapabilities(
     ...(capabilities.supportsRewindBoth !== undefined
       ? { supportsRewindBoth: capabilities.supportsRewindBoth }
       : {}),
+    ...(capabilities.supportsActiveTurnSteering !== undefined
+      ? { supportsActiveTurnSteering: capabilities.supportsActiveTurnSteering }
+      : {}),
   };
 }
 
@@ -915,6 +922,10 @@ function serializeProject(project: ProjectDescriptor): StoredProject {
     projectIconRevision: project.projectIconRevision,
     projectRootPath: project.projectRootPath,
     projectKind: project.projectKind,
+    ...(project.logicalGroupId !== undefined ? { logicalGroupId: project.logicalGroupId } : {}),
+    ...(project.logicalGroupRevision !== undefined
+      ? { logicalGroupRevision: project.logicalGroupRevision }
+      : {}),
   };
 }
 

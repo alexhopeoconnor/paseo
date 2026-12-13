@@ -16,6 +16,23 @@ names, and workspace foreign keys. Attached workspaces are independently refresh
 from their own cwd, so an explicit project root never implies a workspace checkout. Empty projects
 are observed too.
 
+### Explicit cross-host membership
+
+A user can link exact host/project pairs even when their paths or Git remotes differ. The
+daemon owns membership for projects on that host in `$PASEO_HOME/projects/project-groups.json`.
+It advertises support through `logicalProjectGroups`. A group has an opaque `lpg_<uuid>` ID and
+at most one member on each daemon. Workspace settings, launch directories and project updates
+continue to use each member's host and project ID. An explicit group takes precedence over
+automatic `projectKey` grouping in the combined display.
+
+The UI and the `list_projects`, `inspect_project_group`, `link_projects` and `unlink_projects`
+tools read membership from the owning daemon. Mutations require `workspace.manage`, an exact
+project, its expected revision and a stable operation and mutation identity. Unlink includes
+the group being left and preserves the revision for the next edit. The sidecar retains a bounded
+receipt history. A retry reads current state so it can report a concurrent change or an
+unreachable host. A client may keep a pending operation to resume after reload. Only
+acknowledged daemon state supplies group membership to other clients.
+
 The workspace registry model defines placement once: initial directory/worktree construction,
 mutable reconciliation fields, and the persisted-to-wire checkout projection. Its update policy
 preserves `displayName` and `baseBranch`. `WorkspaceProvisioningService` owns the corresponding

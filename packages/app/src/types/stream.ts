@@ -337,6 +337,9 @@ function produceUserMessage(
   const merged = createUserMessage({
     ...presentation,
     images: presentation.images ?? fallback.images,
+    // The submitted payload's attachments (pasted text) belong to this row identity;
+    // a canonical row that predates the field falls back to what the client submitted.
+    attachments: presentation.attachments ?? fallback.attachments,
     clientMessageId: incoming.clientMessageId ?? existing.clientMessageId,
     messageId: incoming.messageId ?? existing.messageId,
     ...advanceTimelinePosition(existing.timelineCursor, incoming.timelineCursor),
@@ -1121,6 +1124,7 @@ export interface TurnSummaryItem {
    */
   hostId: string;
   expanded: boolean;
+  isLive?: boolean;
   tools: OverviewSummary;
 }
 
@@ -1203,14 +1207,18 @@ function appendUserMessage(
   timelineCursor?: TimelinePosition,
   turnId?: string,
   images?: UserMessageImageAttachment[],
+  attachments?: AgentAttachment[],
 ): StreamItem[] {
   const { chunk, hasContent } = normalizeChunk(text);
+  const normalizedAttachments = normalizeRowAttachments(attachments);
   const hasImages = Boolean(images && images.length > 0);
-  if (!hasContent && !hasImages) {
+  const hasAttachments = Boolean(normalizedAttachments && normalizedAttachments.length > 0);
+  if (!hasContent && !hasImages && !hasAttachments) {
     return state;
   }
 
-  const chunkSeed = chunk.trim() || chunk || images?.[0]?.id || "image";
+  const chunkSeed =
+    chunk.trim() || chunk || images?.[0]?.id || (hasAttachments ? "attachment" : "image");
   const nextItem = createUserMessage({
     id: clientMessageId || messageId || createUniqueTimelineId(state, "user", chunkSeed, timestamp),
     clientMessageId,
@@ -1219,6 +1227,7 @@ function appendUserMessage(
     turnId,
     text: chunk,
     images,
+    ...(hasAttachments ? { attachments: normalizedAttachments } : {}),
     timestamp,
   });
   return upsertUserMessage(state, nextItem);
@@ -1942,6 +1951,7 @@ function reduceTimelineEvent(
         timelineCursor,
         event.turnId,
         toDaemonUploadedImageAttachments(item.images),
+        item.attachments,
       );
     case "assistant_message":
       return appendAssistantMessage(
@@ -2371,6 +2381,20 @@ function applyCanonicalUserMessageAtTail(input: {
   };
 }
 
+/** Older provider records may omit or contain incomplete text attachments. */
+function normalizeRowAttachments(
+  attachments: readonly AgentAttachment[] | undefined,
+): AgentAttachment[] | undefined {
+  if (!Array.isArray(attachments)) return undefined;
+  const normalized = attachments.filter(
+    (attachment): attachment is Extract<AgentAttachment, { type: "text" }> =>
+      attachment?.type === "text" &&
+      attachment.mimeType === "text/plain" &&
+      typeof attachment.text === "string",
+  );
+  return normalized.length > 0 ? normalized : undefined;
+}
+
 function buildCanonicalUserMessage(params: {
   tail: StreamItem[];
   head: StreamItem[];
@@ -2385,8 +2409,11 @@ function buildCanonicalUserMessage(params: {
   const { tail, head, item, turnId, timestamp, timelineCursor } = params;
   const normalized = normalizeChunk(item.text);
   const images = toDaemonUploadedImageAttachments(item.images);
-  const hasContent = normalized.hasContent || Boolean(images?.length);
-  const fallbackKey = normalized.chunk.trim() || images?.[0]?.id || "image";
+  const attachments = normalizeRowAttachments(item.attachments);
+  const hasContent =
+    normalized.hasContent || Boolean(images?.length) || Boolean(attachments?.length);
+  const fallbackKey =
+    normalized.chunk.trim() || images?.[0]?.id || (attachments?.length ? "attachment" : "image");
   const canonical = createUserMessage({
     id:
       item.clientMessageId ||
@@ -2398,6 +2425,7 @@ function buildCanonicalUserMessage(params: {
     timelineCursor,
     text: normalized.chunk,
     images,
+    ...(attachments?.length ? { attachments } : {}),
     timestamp,
   });
   return { canonical, hasContent };

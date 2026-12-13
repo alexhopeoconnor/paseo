@@ -158,7 +158,9 @@ function workspaceSections(
   if (input.groupMode === "project") {
     return pinnedGroups.unpinnedProjects.map((project) => ({
       workspaces: project.workspaces,
-      collapsed: input.collapsedProjectKeys.has(project.viewKey),
+      collapsed:
+        input.collapsedProjectKeys.has(project.viewKey) ||
+        (project.memberViewKeys ?? []).some((key) => input.collapsedProjectKeys.has(key)),
     }));
   }
   return workspaceGroups.map((group) => ({

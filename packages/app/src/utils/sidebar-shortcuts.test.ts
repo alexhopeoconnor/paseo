@@ -50,9 +50,14 @@ function workspace(input: {
   };
 }
 
-function project(projectKey: string, workspaces: SidebarWorkspaceEntry[]): SidebarProjectEntry {
+function project(
+  projectKey: string,
+  workspaces: SidebarWorkspaceEntry[],
+  memberViewKeys?: readonly string[],
+): SidebarProjectEntry {
   return {
     viewKey: projectKey,
+    memberViewKeys,
     projectName: projectKey,
     projectKind: "git",
     iconWorkingDir: workspaces[0]?.workspaceDirectory ?? "",
@@ -147,6 +152,30 @@ describe("buildSidebarShortcutModel", () => {
     expect(model.shortcutIndexByWorkspaceKey.get("s1:ws-main")).toBe(1);
     expect(model.shortcutIndexByWorkspaceKey.get("s1:ws-feat-a")).toBe(2);
     expect(model.shortcutIndexByWorkspaceKey.get("s1:ws-repo2-main")).toBeUndefined();
+  });
+
+  it("treats a collapsed former member key as the linked project being collapsed", () => {
+    const projects = [
+      project(
+        "group",
+        [
+          workspace({
+            serverId: "s1",
+            workspaceId: "ws-main",
+            workspaceDirectory: "/repo/main",
+            name: "main",
+          }),
+        ],
+        ["member-a", "member-b"],
+      ),
+    ];
+
+    const model = buildSidebarShortcutModel({
+      projects,
+      collapsedProjectKeys: new Set<string>(["member-a"]),
+    });
+
+    expect(model.shortcutTargets).toEqual([]);
   });
 
   it("keeps all traversal targets while numbering only the first 9", () => {

@@ -72,6 +72,11 @@ interface SidebarViewStoreState {
   clearHostFilters: () => void;
   focusHost: (serverId: string) => void;
   toggleProjectFilter: (viewKey: string) => void;
+  setProjectFilter: (
+    viewKey: string,
+    selected: boolean,
+    memberViewKeys?: readonly string[],
+  ) => void;
   clearProjectFilters: () => void;
   toggleLabelFilter: (name: string) => void;
   clearLabelFilter: () => void;
@@ -219,6 +224,15 @@ export const useSidebarViewStore = create<SidebarViewStoreState>()(
         set({ hostFilters: [serverId], projectFilters: [], labelFilter: emptyLabelFilter() }),
       toggleProjectFilter: (viewKey) =>
         set((state) => ({ projectFilters: toggleFilterEntry(state.projectFilters, viewKey) })),
+      setProjectFilter: (viewKey, selected, memberViewKeys = []) =>
+        set((state) => {
+          const next = new Set(state.projectFilters);
+          for (const key of [viewKey, ...memberViewKeys]) {
+            if (selected) next.delete(key);
+            else next.add(viewKey);
+          }
+          return { projectFilters: [...next] };
+        }),
       clearProjectFilters: () => set({ projectFilters: [] }),
       toggleLabelFilter: (name) =>
         set((state) => {

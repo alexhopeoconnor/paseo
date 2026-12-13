@@ -15,10 +15,18 @@ import type { SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list"
 export function resolveActiveProjectFilters(
   projectFilters: readonly string[],
   availableViewKeys: ReadonlySet<string>,
+  memberViewKeysByViewKey?: ReadonlyMap<string, readonly string[]>,
 ): readonly string[] {
   if (projectFilters.length === 0) return EMPTY_PROJECT_FILTERS;
-  const matching = projectFilters.filter((viewKey) => availableViewKeys.has(viewKey));
-  return matching.length > 0 ? matching : EMPTY_PROJECT_FILTERS;
+  const matching = projectFilters.flatMap((viewKey) => {
+    if (availableViewKeys.has(viewKey)) return [viewKey];
+    // A group linked after the filter was stored keeps the old member key meaningful.
+    for (const [groupKey, memberKeys] of memberViewKeysByViewKey ?? []) {
+      if (memberKeys.includes(viewKey) && availableViewKeys.has(groupKey)) return [groupKey];
+    }
+    return [];
+  });
+  return matching.length > 0 ? [...new Set(matching)] : EMPTY_PROJECT_FILTERS;
 }
 
 /**

@@ -7,6 +7,8 @@ function project(input: {
   key: string | null;
   root: string;
   name?: string;
+  logicalGroupId?: string | null;
+  logicalGroupRevision?: number;
 }): ProjectDescriptor {
   return {
     projectId: input.id,
@@ -15,6 +17,8 @@ function project(input: {
     projectCustomName: null,
     projectRootPath: input.root,
     projectKind: "git",
+    logicalGroupId: input.logicalGroupId ?? null,
+    logicalGroupRevision: input.logicalGroupRevision ?? 0,
   };
 }
 
@@ -148,6 +152,108 @@ describe("buildWorkspaceStructureProjects", () => {
     expect(result).toHaveLength(2);
     expect(result.map((item) => item.projectKey)).toEqual([null, null]);
     expect(new Set(result.map((item) => item.viewKey)).size).toBe(2);
+  });
+
+  test("groups explicitly linked projects across hosts even with different automatic keys", () => {
+    const result = buildWorkspaceStructureProjects({
+      sessions: [
+        {
+          serverId: "host-a",
+          projects: [
+            project({
+              id: "prj_a",
+              key: "remote:github.com/acme/app",
+              root: "/a/app",
+              logicalGroupId: "lpg_one",
+              logicalGroupRevision: 2,
+            }),
+          ],
+          workspaces: [workspace("ws-a", "prj_a", "/a/app")],
+        },
+        {
+          serverId: "host-b",
+          projects: [
+            project({
+              id: "prj_b",
+              key: null,
+              root: "/b/app",
+              logicalGroupId: "lpg_one",
+              logicalGroupRevision: 1,
+            }),
+          ],
+          workspaces: [workspace("ws-b", "prj_b", "/b/app")],
+        },
+      ],
+    });
+
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({
+      viewKey: createProjectViewKey({ kind: "logical", logicalGroupId: "lpg_one" }),
+      groupingSource: "logical",
+      logicalGroupId: "lpg_one",
+      projectKey: null,
+      hosts: [
+        { serverId: "host-a", projectId: "prj_a" },
+        { serverId: "host-b", projectId: "prj_b" },
+      ],
+      workspaceKeys: ["host-a:ws-a", "host-b:ws-b"],
+    });
+    expect(result[0]?.memberViewKeys).toEqual(
+      expect.arrayContaining([
+        "remote:github.com/acme/app",
+        createProjectViewKey({ kind: "placement", serverId: "host-b", projectId: "prj_b" }),
+      ]),
+    );
+  });
+
+  test("unlinked projects fall back to automatic/placement keys without joining the group", () => {
+    const result = buildWorkspaceStructureProjects({
+      sessions: [
+        {
+          serverId: "host-a",
+          projects: [
+            project({
+              id: "prj_a",
+              key: "remote:github.com/acme/app",
+              root: "/a",
+              logicalGroupId: "lpg_one",
+            }),
+            project({ id: "prj_b", key: "remote:github.com/acme/other", root: "/b" }),
+          ],
+          workspaces: [],
+        },
+      ],
+    });
+
+    expect(result).toHaveLength(2);
+    expect(result.find((item) => item.logicalGroupId === "lpg_one")?.groupingSource).toBe(
+      "logical",
+    );
+    expect(result.some((item) => item.groupingSource === "equivalence")).toBe(true);
+    expect(
+      result
+        .flatMap((item) => item.hosts)
+        .map((host) => host.projectId)
+        .sort(),
+    ).toEqual(["prj_a", "prj_b"]);
+  });
+
+  test("keeps same-host members of one logical group addressable", () => {
+    const result = buildWorkspaceStructureProjects({
+      sessions: [
+        {
+          serverId: "host-a",
+          projects: [
+            project({ id: "prj_one", key: null, root: "/one", logicalGroupId: "lpg_one" }),
+            project({ id: "prj_two", key: null, root: "/two", logicalGroupId: "lpg_one" }),
+          ],
+          workspaces: [],
+        },
+      ],
+    });
+
+    expect(result).toHaveLength(1);
+    expect(result[0]?.hosts.map((host) => host.projectId)).toEqual(["prj_one", "prj_two"]);
   });
 
   test("keeps opaque project keys separate from placement view keys", () => {

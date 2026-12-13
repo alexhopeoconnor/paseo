@@ -4440,6 +4440,14 @@ describe("send_agent_prompt MCP tool", () => {
     },
     { agentScoped: false, behavior: undefined, steering: "accepted", outcome: "replaced" },
     { agentScoped: false, behavior: "steer", steering: "accepted", outcome: "steered" },
+    {
+      agentScoped: false,
+      behavior: "queue",
+      steering: "accepted",
+      applied: "queue",
+      outcome: "queued",
+      guidance: "A separate steer or interrupt sends its own prompt and leaves this prompt queued.",
+    },
   ] as const)(
     "$behavior from agent-scoped=$agentScoped to a working agent (steering: $steering) is $outcome",
     async (scenario) => {
@@ -4487,7 +4495,7 @@ describe("send_agent_prompt MCP tool", () => {
           },
           outcome !== "queued",
         );
-        if (agentScoped) {
+        if ("applied" in scenario) {
           expect(response.structuredContent).toMatchObject({
             success: true,
             deliveryStatus: "queued",
@@ -9444,6 +9452,710 @@ describe("agent tool shortId prefix resolution (#8556)", () => {
       );
     } finally {
       await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+});
+
+describe("project grouping MCP tools", () => {
+  const NOW = "2026-12-13T00:00:00.000Z";
+  const GROUP_ONE = "lpg_00000000-0000-4000-8000-000000000001";
+  const GROUP_OTHER = "lpg_00000000-0000-4000-8000-000000000002";
+
+  interface TestGroupingSnapshot {
+    logicalGroupId: string | null;
+    logicalGroupRevision: number;
+  }
+
+  function groupingProject(input: {
+    projectId: string;
+    displayName?: string;
+    rootPath?: string;
+    archivedAt?: string | null;
+  }): PersistedProjectRecord {
+    return createPersistedProjectRecord({
+      projectId: input.projectId,
+      rootPath: input.rootPath ?? `/tmp/${input.projectId}`,
+      kind: "git",
+      displayName: input.displayName ?? input.projectId,
+      archivedAt: input.archivedAt ?? null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  }
+
+  function groupingRegistry(input: {
+    projects: PersistedProjectRecord[];
+    grouping?: Map<string, TestGroupingSnapshot>;
+    setProjectGrouping?: (input: {
+      projectId: string;
+      logicalGroupId: string | null;
+      expectedLogicalGroupId?: string | null;
+      expectedRevision: number;
+      operationId: string;
+      mutationId: string;
+      operationFingerprint: string;
+    }) => {
+      status: "applied" | "conflict" | "not_found";
+      logicalGroupId: string | null;
+      revision: number;
+    };
+  }) {
+    const projects = new Map(input.projects.map((project) => [project.projectId, project]));
+    const grouping = input.grouping ?? new Map<string, TestGroupingSnapshot>();
+    return {
+      list: vi.fn(async () => Array.from(projects.values())),
+      get: vi.fn(async (projectId: string) => projects.get(projectId) ?? null),
+      listProjectGrouping: vi.fn(async () => grouping),
+      setProjectGrouping: input.setProjectGrouping
+        ? vi.fn(async (update: Parameters<NonNullable<typeof input.setProjectGrouping>>[0]) => {
+            const result = input.setProjectGrouping!(update);
+            if (result.status === "applied") {
+              grouping.set(update.projectId, {
+                logicalGroupId: result.logicalGroupId,
+                logicalGroupRevision: result.revision,
+              });
+            }
+            return result;
+          })
+        : undefined,
+    };
+  }
+
+  function serverOptions(projectRegistry: ReturnType<typeof groupingRegistry>) {
+    return {
+      serverId: "srv_local",
+      agentManager: new BoundaryAgentManagerFake() as AgentManager,
+      agentStorage: new BoundaryAgentStorageFake() as AgentStorage,
+      providerSnapshotManager:
+        new BoundaryProviderSnapshotManagerFake() as unknown as ProviderSnapshotManager,
+      projectRegistry,
+      logger: createTestLogger(),
+    };
+  }
+
+  it("lists every active authorized project with grouping identity and revision", async () => {
+    const registry = groupingRegistry({
+      projects: [
+        groupingProject({
+          projectId: "prj_alpha",
+          displayName: "Alpha",
+        }),
+        groupingProject({ projectId: "prj_archived", archivedAt: NOW }),
+      ],
+      grouping: new Map([["prj_alpha", { logicalGroupId: GROUP_ONE, logicalGroupRevision: 3 }]]),
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer(serverOptions(registry));
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const result = await client.callTool({ name: "list_projects", arguments: {} });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({
+        serverId: "srv_local",
+        groupingSupported: true,
+        projects: [
+          {
+            projectId: "prj_alpha",
+            projectDisplayName: "Alpha",
+            projectCustomName: null,
+            projectRootPath: "/tmp/prj_alpha",
+            projectKind: "git",
+            projectKey: null,
+            logicalGroupId: GROUP_ONE,
+            logicalGroupRevision: 3,
+          },
+        ],
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("lists only projects inside a restricted caller's scope", async () => {
+    const registry = groupingRegistry({
+      projects: [
+        groupingProject({ projectId: "prj_alpha" }),
+        groupingProject({ projectId: "prj_beta" }),
+      ],
+      grouping: new Map(),
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer({
+      ...serverOptions(registry),
+      callerAgentId: "agent-1",
+      resolveCallerContext: () => ({
+        lockedCwd: "/tmp/prj_alpha",
+        allowCustomCwd: false,
+      }),
+    });
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const result = await client.callTool({ name: "list_projects", arguments: {} });
+      expect(result.isError).not.toBe(true);
+      const projects = z
+        .array(z.record(z.string(), z.unknown()))
+        .parse((result.structuredContent as { projects: unknown }).projects);
+      expect(projects.map((project) => project.projectId)).toEqual(["prj_alpha"]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("does not expose or write an ancestor project that merely contains the caller root", async () => {
+    const registry = groupingRegistry({
+      projects: [
+        groupingProject({ projectId: "prj_parent", rootPath: "/tmp" }),
+        groupingProject({ projectId: "prj_alpha", rootPath: "/tmp/prj_alpha" }),
+      ],
+      grouping: new Map(),
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer({
+      ...serverOptions(registry),
+      callerAgentId: "agent-1",
+      resolveCallerContext: () => ({
+        lockedCwd: "/tmp/prj_alpha",
+        allowCustomCwd: false,
+      }),
+    });
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const listed = await client.callTool({ name: "list_projects", arguments: {} });
+      expect(listed.isError).not.toBe(true);
+      const projects = z
+        .array(z.record(z.string(), z.unknown()))
+        .parse((listed.structuredContent as { projects: unknown }).projects);
+      expect(projects.map((project) => project.projectId)).toEqual(["prj_alpha"]);
+
+      const linked = await client.callTool({
+        name: "link_projects",
+        arguments: {
+          logicalGroupId: GROUP_ONE,
+          operationId: "operation-parent",
+          members: [{ serverId: "srv_local", projectId: "prj_parent", expectedRevision: 0 }],
+        },
+      });
+      expect(linked.isError).not.toBe(true);
+      expect(linked.structuredContent).toMatchObject({
+        results: [{ serverId: "srv_local", projectId: "prj_parent", status: "failed" }],
+      });
+      expect(registry.setProjectGrouping).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("discovers a descendant project but denies writing it when the root is not exact", async () => {
+    const registry = groupingRegistry({
+      projects: [groupingProject({ projectId: "prj_alpha", rootPath: "/tmp/prj_alpha" })],
+      grouping: new Map(),
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer({
+      ...serverOptions(registry),
+      callerAgentId: "agent-1",
+      resolveCallerContext: () => ({ lockedCwd: "/tmp", allowCustomCwd: false }),
+    });
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const linked = await client.callTool({
+        name: "link_projects",
+        arguments: {
+          logicalGroupId: GROUP_ONE,
+          operationId: "operation-descendant",
+          members: [{ serverId: "srv_local", projectId: "prj_alpha", expectedRevision: 0 }],
+        },
+      });
+      expect(linked.isError).not.toBe(true);
+      expect(linked.structuredContent).toMatchObject({
+        results: [{ serverId: "srv_local", projectId: "prj_alpha", status: "failed" }],
+      });
+      expect(registry.setProjectGrouping).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("denies a locked caller's remote target", async () => {
+    const registry = groupingRegistry({
+      projects: [groupingProject({ projectId: "prj_alpha" })],
+      grouping: new Map([["prj_alpha", { logicalGroupId: GROUP_ONE, logicalGroupRevision: 1 }]]),
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer({
+      ...serverOptions(registry),
+      callerAgentId: "agent-1",
+      resolveCallerContext: () => ({
+        lockedCwd: "/tmp/prj_alpha",
+        allowCustomCwd: false,
+      }),
+    });
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const remoteList = await client.callTool({
+        name: "list_projects",
+        arguments: { serverId: "srv_remote" },
+      });
+      expect(remoteList.isError).toBe(true);
+      expect(JSON.stringify(remoteList.content)).toContain(
+        "restricted to its local working directory",
+      );
+
+      const inspected = await client.callTool({
+        name: "inspect_project_group",
+        arguments: { logicalGroupId: GROUP_ONE, serverIds: ["srv_local", "srv_remote"] },
+      });
+      expect(inspected.isError).not.toBe(true);
+      expect(inspected.structuredContent).toMatchObject({
+        logicalGroupId: GROUP_ONE,
+        results: [
+          { serverId: "srv_local", status: "confirmed", projectId: "prj_alpha" },
+          { serverId: "srv_remote", status: "failed" },
+        ],
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("reports an unknown host as unavailable without crashing the whole inspection", async () => {
+    const registry = groupingRegistry({
+      projects: [groupingProject({ projectId: "prj_alpha" })],
+      grouping: new Map([["prj_alpha", { logicalGroupId: GROUP_ONE, logicalGroupRevision: 1 }]]),
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer({
+      ...serverOptions(registry),
+      hosts: (() => ({
+        directory: async () => ({ hosts: [] }),
+        use: async () => {
+          throw new Error("offline");
+        },
+      })) as never,
+    });
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const inspected = await client.callTool({
+        name: "inspect_project_group",
+        arguments: { logicalGroupId: GROUP_ONE, serverIds: ["srv_local", "srv_missing"] },
+      });
+      expect(inspected.isError).not.toBe(true);
+      expect(inspected.structuredContent).toMatchObject({
+        logicalGroupId: GROUP_ONE,
+        results: [
+          { serverId: "srv_local", status: "confirmed", projectId: "prj_alpha" },
+          { serverId: "srv_missing", status: "unavailable" },
+        ],
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("inspects one group across the exact hosts it is asked about", async () => {
+    const registry = groupingRegistry({
+      projects: [groupingProject({ projectId: "prj_alpha" })],
+      grouping: new Map([["prj_alpha", { logicalGroupId: GROUP_ONE, logicalGroupRevision: 4 }]]),
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer(serverOptions(registry));
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const result = await client.callTool({
+        name: "inspect_project_group",
+        arguments: { logicalGroupId: GROUP_ONE, serverIds: ["srv_local"] },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({
+        logicalGroupId: GROUP_ONE,
+        results: [{ serverId: "srv_local", status: "confirmed", projectId: "prj_alpha" }],
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("links an exact local project with stable operation and mutation identity", async () => {
+    const registry = groupingRegistry({
+      projects: [groupingProject({ projectId: "prj_alpha" })],
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer(serverOptions(registry));
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const result = await client.callTool({
+        name: "link_projects",
+        arguments: {
+          logicalGroupId: GROUP_ONE,
+          operationId: "operation-link",
+          members: [{ serverId: "srv_local", projectId: "prj_alpha", expectedRevision: 0 }],
+        },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(registry.setProjectGrouping).toHaveBeenCalledWith({
+        projectId: "prj_alpha",
+        logicalGroupId: GROUP_ONE,
+        expectedLogicalGroupId: null,
+        expectedRevision: 0,
+        operationId: "operation-link",
+        mutationId: "operation-link:srv_local:prj_alpha",
+        operationFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+      });
+      expect(result.structuredContent).toMatchObject({
+        operationId: "operation-link",
+        logicalGroupId: GROUP_ONE,
+        results: [
+          {
+            serverId: "srv_local",
+            projectId: "prj_alpha",
+            status: "confirmed",
+          },
+        ],
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("unlinks the exact source group with expectedLogicalGroupId", async () => {
+    const registry = groupingRegistry({
+      projects: [groupingProject({ projectId: "prj_alpha" })],
+      grouping: new Map([["prj_alpha", { logicalGroupId: GROUP_ONE, logicalGroupRevision: 2 }]]),
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer(serverOptions(registry));
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const result = await client.callTool({
+        name: "unlink_projects",
+        arguments: {
+          logicalGroupId: GROUP_ONE,
+          operationId: "operation-unlink",
+          members: [{ serverId: "srv_local", projectId: "prj_alpha", expectedRevision: 2 }],
+        },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(registry.setProjectGrouping).toHaveBeenCalledWith({
+        projectId: "prj_alpha",
+        logicalGroupId: null,
+        expectedLogicalGroupId: GROUP_ONE,
+        expectedRevision: 2,
+        operationId: "operation-unlink",
+        mutationId: "operation-unlink:srv_local:prj_alpha",
+        operationFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/),
+      });
+      expect(result.structuredContent).toMatchObject({
+        results: [{ serverId: "srv_local", projectId: "prj_alpha", status: "confirmed" }],
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("refuses to unlink a project that now belongs to another group", async () => {
+    const registry = groupingRegistry({
+      projects: [groupingProject({ projectId: "prj_alpha" })],
+      grouping: new Map([["prj_alpha", { logicalGroupId: GROUP_OTHER, logicalGroupRevision: 2 }]]),
+      setProjectGrouping: (update) => ({
+        status: "applied",
+        logicalGroupId: update.logicalGroupId,
+        revision: update.expectedRevision + 1,
+      }),
+    });
+    const server = await createAgentMcpServer(serverOptions(registry));
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const result = await client.callTool({
+        name: "unlink_projects",
+        arguments: {
+          logicalGroupId: GROUP_ONE,
+          operationId: "operation-unlink",
+          members: [{ serverId: "srv_local", projectId: "prj_alpha", expectedRevision: 2 }],
+        },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(registry.setProjectGrouping).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        results: [
+          {
+            serverId: "srv_local",
+            projectId: "prj_alpha",
+            status: "conflict",
+          },
+        ],
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("confirms a retried link after an uncertain response when the group actually changed", async () => {
+    const grouping = new Map<string, TestGroupingSnapshot>();
+    const receipts = new Map<
+      string,
+      TestGroupingSnapshot & {
+        operationFingerprint: string;
+        expectedRevision: number;
+      }
+    >();
+    let mutations = 0;
+    const registry = groupingRegistry({
+      projects: [groupingProject({ projectId: "prj_alpha" })],
+      grouping,
+      setProjectGrouping: (update) => {
+        mutations += 1;
+        const replay = receipts.get(update.mutationId);
+        if (replay) {
+          if (
+            replay.operationFingerprint !== update.operationFingerprint ||
+            replay.expectedRevision !== update.expectedRevision
+          ) {
+            return {
+              status: "conflict",
+              logicalGroupId: replay.logicalGroupId,
+              revision: replay.logicalGroupRevision,
+            };
+          }
+          return {
+            status: "applied",
+            logicalGroupId: replay.logicalGroupId,
+            revision: replay.logicalGroupRevision,
+          };
+        }
+        const applied: TestGroupingSnapshot = {
+          logicalGroupId: update.logicalGroupId,
+          logicalGroupRevision: update.expectedRevision + 1,
+        };
+        grouping.set(update.projectId, applied);
+        receipts.set(update.mutationId, {
+          ...applied,
+          operationFingerprint: update.operationFingerprint,
+          expectedRevision: update.expectedRevision,
+        });
+        // The daemon applied and recorded the receipt, but the response was lost.
+        if (mutations === 1) throw new Error("connection lost after send");
+        return {
+          status: "applied",
+          logicalGroupId: applied.logicalGroupId,
+          revision: applied.logicalGroupRevision,
+        };
+      },
+    });
+    const server = await createAgentMcpServer(serverOptions(registry));
+    const client = await connectInMemoryMcpClient(server);
+    const arguments_ = {
+      logicalGroupId: GROUP_ONE,
+      operationId: "operation-retry",
+      members: [{ serverId: "srv_local", projectId: "prj_alpha", expectedRevision: 0 }],
+    };
+
+    try {
+      const first = await client.callTool({ name: "link_projects", arguments: arguments_ });
+      expect(first.isError).not.toBe(true);
+      expect(first.structuredContent).toMatchObject({
+        results: [{ serverId: "srv_local", projectId: "prj_alpha", status: "uncertain" }],
+      });
+      expect(mutations).toBe(1);
+      expect(grouping.get("prj_alpha")).toEqual({
+        logicalGroupId: GROUP_ONE,
+        logicalGroupRevision: 1,
+      });
+
+      const retried = await client.callTool({ name: "link_projects", arguments: arguments_ });
+      expect(retried.isError).not.toBe(true);
+      expect(retried.structuredContent).toMatchObject({
+        results: [{ serverId: "srv_local", projectId: "prj_alpha", status: "confirmed" }],
+      });
+      expect(grouping.get("prj_alpha")).toEqual({
+        logicalGroupId: GROUP_ONE,
+        logicalGroupRevision: 1,
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("reads destination profiles with the verified responder identity and no local usage", async () => {
+    const registry = groupingRegistry({ projects: [] });
+    const remoteClient = {
+      getLastServerInfoMessage: () => ({
+        status: "server_info",
+        serverId: "srv_remote",
+        features: { agentProfiles: true },
+      }),
+      getDaemonConfig: async () => ({
+        requestId: "config",
+        config: {
+          mcp: { injectIntoAgents: true },
+          agentProfiles: [
+            {
+              id: "remote-profile",
+              name: "Remote profile",
+              provider: "codex",
+              notes: "Use for remote work.",
+            },
+          ],
+        },
+      }),
+    };
+    const server = await createAgentMcpServer({
+      ...serverOptions(registry),
+      hosts: (() => ({
+        directory: async () => ({ hosts: [] }),
+        use: async (_serverId: string, action: (client: unknown) => Promise<unknown>) =>
+          action(remoteClient),
+      })) as never,
+    });
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const result = await client.callTool({
+        name: "list_profiles",
+        arguments: { serverId: "srv_remote" },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({
+        serverId: "srv_remote",
+        profiles: [
+          {
+            id: "remote-profile",
+            name: "Remote profile",
+            provider: "codex",
+            notes: "Use for remote work.",
+          },
+        ],
+      });
+      expect(result.structuredContent).not.toHaveProperty("usage");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("refuses destination profiles when the responder does not advertise support", async () => {
+    const registry = groupingRegistry({ projects: [] });
+    const remoteClient = {
+      getLastServerInfoMessage: () => ({
+        status: "server_info",
+        serverId: "srv_remote",
+        features: {},
+      }),
+      getDaemonConfig: async () => ({
+        requestId: "config",
+        config: { mcp: { injectIntoAgents: true }, agentProfiles: [] },
+      }),
+    };
+    const server = await createAgentMcpServer({
+      ...serverOptions(registry),
+      hosts: (() => ({
+        directory: async () => ({ hosts: [] }),
+        use: async (_serverId: string, action: (client: unknown) => Promise<unknown>) =>
+          action(remoteClient),
+      })) as never,
+    });
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const result = await client.callTool({
+        name: "list_profiles",
+        arguments: { serverId: "srv_remote" },
+      });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain(
+        "Destination does not support agent profiles",
+      );
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("lists legacy projects and labels grouping unsupported when the host lacks it", async () => {
+    const registry = groupingRegistry({
+      projects: [groupingProject({ projectId: "prj_alpha" })],
+    });
+    const server = await createAgentMcpServer(serverOptions(registry));
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const result = await client.callTool({ name: "list_projects", arguments: {} });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({
+        serverId: "srv_local",
+        groupingSupported: false,
+        projects: [
+          {
+            projectId: "prj_alpha",
+            projectDisplayName: "prj_alpha",
+            projectCustomName: null,
+            projectRootPath: "/tmp/prj_alpha",
+            projectKind: "git",
+            projectKey: null,
+            logicalGroupId: null,
+            logicalGroupRevision: 0,
+          },
+        ],
+      });
+    } finally {
+      await client.close();
+      await server.close();
     }
   });
 });

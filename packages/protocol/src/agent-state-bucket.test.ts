@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   deriveAgentStateBucket,
+  deriveWorkspaceAgentStateBucket,
   getAgentStatusPriority,
   getWorkspaceStateBucketPriority,
   isAgentBusy,
@@ -9,6 +10,24 @@ import {
 } from "./agent-state-bucket.js";
 
 describe("deriveAgentStateBucket", () => {
+  it("keeps archive retries and actionable events separate from workspace completion badges", () => {
+    const closed = {
+      status: "closed",
+      requiresAttention: true,
+      attentionReason: "finished",
+      archiveOperation: { state: "unresolved", canRetry: true },
+    } as const;
+    expect(deriveAgentStateBucket(closed)).toBe("attention");
+    expect(deriveWorkspaceAgentStateBucket(closed)).toBe("done");
+    expect(deriveWorkspaceAgentStateBucket({ ...closed, archiveOperation: null })).toBe(
+      "attention",
+    );
+    expect(deriveWorkspaceAgentStateBucket({ ...closed, pendingPermissionCount: 1 })).toBe(
+      "needs_input",
+    );
+    expect(deriveWorkspaceAgentStateBucket({ ...closed, attentionReason: "error" })).toBe("failed");
+  });
+
   it("shows idle agents with background work as waiting while preserving attention precedence", () => {
     const backgroundWork = { count: 1 };
     expect(

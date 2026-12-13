@@ -314,6 +314,7 @@ function createFallbackWorkspaceGitSnapshot(cwd: string): WorkspaceGitRuntimeSna
       isGit: false,
       repoRoot: null,
       mainRepoRoot: null,
+      worktreeRelativeCwd: null,
       currentBranch: null,
       remoteUrl: null,
       isPaseoOwnedWorktree: false,
@@ -972,6 +973,7 @@ export class VoiceAssistantWebSocketServer {
             ...(request.uploadedImagesByMessageId.size > 0
               ? { uploadedImagesByMessageId: request.uploadedImagesByMessageId }
               : {}),
+            attachmentsByMessageId: request.attachmentsByMessageId,
           },
           onAccepted,
           request.isValid,
@@ -997,6 +999,9 @@ export class VoiceAssistantWebSocketServer {
           ...(batch.uploadedImages.length > 0 ? { uploadedImages: batch.uploadedImages } : {}),
           ...(batch.uploadedImagesByMessageId.size > 0
             ? { uploadedImagesByMessageId: batch.uploadedImagesByMessageId }
+            : {}),
+          ...(batch.attachmentsByMessageId && batch.attachmentsByMessageId.size > 0
+            ? { attachmentsByMessageId: batch.attachmentsByMessageId }
             : {}),
           publishPromptBeforeTurnStart: true,
           activeTurnBehavior: batch.activeTurnBehavior,
@@ -2573,6 +2578,8 @@ export class VoiceAssistantWebSocketServer {
         directorySync: true,
         // COMPAT(workspaceLabels): added in v0.5.0, remove after 2027-08-14.
         ...(this.workspaceLabelService ? { workspaceLabels: true } : {}),
+        // COMPAT(logicalProjectGroups): added in v0.21.2.
+        ...(this.projectRegistry.setProjectGrouping ? { logicalProjectGroups: true } : {}),
         // COMPAT(discoveryQuery): added in v0.20.x, remove gate after 2027-06-06.
         discoveryQuery: true,
         terminalCollection: true,

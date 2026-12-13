@@ -4,6 +4,7 @@ import { registerPluginTools } from "./plugin-tools.js";
 import type { FinishSubscriptions, FinishRegistration } from "../finish-subscriptions/index.js";
 import type { AgentMessageDelivery } from "../agent-messages/index.js";
 import type { AgentMessageReceipt } from "../agent-messages/delivery.js";
+import { TOP_LEVEL_QUEUED_PROMPT_GUIDANCE } from "../agent-messages/guidance.js";
 import {
   createHostResolver,
   HostOperationRejectedError,
@@ -16,6 +17,15 @@ import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { z } from "zod";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { LogicalProjectGroupIdSchema } from "@getpaseo/protocol/logical-project-groups";
+import {
+  inspectProjectGroup,
+  ProjectGroupingError,
+  runProjectGrouping,
+  type ProjectGroupingAdapter,
+  type ProjectGroupingListResult,
+  type ProjectGroupingMutationResult,
+} from "@getpaseo/client/project-grouping";
 import { ensureValidJson } from "../../json-utils.js";
 import { CompactUsageReportSchema, projectCompactUsageReport } from "./usage-projection.js";
 import type { TargetUsageReport } from "../../plugins/usage-sources/index.js";
@@ -25,7 +35,6 @@ import type { Logger } from "pino";
 import type { AgentMode, AgentProvider, AgentSessionConfig } from "../agent-sdk-types.js";
 import type { AgentManager, ManagedAgent } from "../agent-manager.js";
 import {
-  ActiveTurnBehaviorSchema,
   AgentActiveTurnBehaviorSchema,
   AgentProfileSchema,
   type DaemonPermission,
@@ -119,6 +128,7 @@ import {
 import type { ForgeService } from "../../../services/forge-service.js";
 import type { WorkspaceGitService } from "../../workspace-git-service.js";
 import {
+  type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
   type ProjectRegistry,
   resolveProjectDisplayName,
@@ -153,6 +163,15 @@ import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-confi
 import { isPaseoToolEnabled } from "../paseo-tool-policy.js";
 import { createAgentCallerPolicy } from "../agent-caller-policy.js";
 
+interface ProjectGroupingSnapshotLike {
+  logicalGroupId: string | null;
+  logicalGroupRevision: number;
+}
+
+interface ProjectGroupingReadRegistry {
+  listProjectGrouping?(): Promise<ReadonlyMap<string, ProjectGroupingSnapshotLike>>;
+}
+
 export interface PaseoToolHostDependencies {
   resolveTargetUsageReports?: (
     targets: { provider: string; model?: string }[],
@@ -183,7 +202,9 @@ export interface PaseoToolHostDependencies {
   archiveWorkspaceRecord?: ArchiveDependencies["archiveWorkspaceRecord"];
   emitWorkspaceUpdatesForWorkspaceIds?: ArchiveDependencies["emitWorkspaceUpdatesForWorkspaceIds"];
   workspaceRegistry?: Pick<WorkspaceRegistry, "get" | "listActive" | "upsert" | "update">;
-  projectRegistry?: Pick<ProjectRegistry, "get" | "list">;
+  projectRegistry?: Pick<ProjectRegistry, "get" | "list"> &
+    Partial<Pick<ProjectRegistry, "setProjectGrouping">> &
+    ProjectGroupingReadRegistry;
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
   getArchivingAt?: (workspaceId: string) => string | null;
   createDirectoryWorkspace?: (
@@ -396,6 +417,22 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
         },
       };
   }
+}
+
+function withVerifiedServerId(
+  response: PaseoToolResult,
+  destination: string | undefined,
+): PaseoToolResult {
+  const structuredContent = response.structuredContent as Record<string, unknown> | undefined;
+  const verified = structuredContent?.serverId;
+  const serverId = typeof verified === "string" ? verified : destination;
+  return {
+    ...response,
+    structuredContent: {
+      ...(structuredContent as object),
+      ...(serverId ? { serverId } : {}),
+    },
+  };
 }
 
 function toProviderSummary(entry: {
@@ -877,6 +914,7 @@ function createToolCatalog(
     ["get_agent_status", "getStatus"],
     ["get_agent_activity", "getActivity"],
     ["list_agents", "listAgents"],
+    ["list_profiles", "listProfiles"],
   ] as const satisfies ReadonlyArray<readonly [string, keyof HostOperations]>);
   const hostResolver = createHostResolver({
     serverId: options.serverId ?? "self",
@@ -901,8 +939,157 @@ function createToolCatalog(
       getStatus: (args, context) => localHostOperations.get("get_agent_status")!(args, context),
       getActivity: (args, context) => localHostOperations.get("get_agent_activity")!(args, context),
       listAgents: (args, context) => localHostOperations.get("list_agents")!(args, context),
+      listProjects: (args, context) => localHostOperations.get("list_projects")!(args, context),
+      setProjectGrouping: (args, context) =>
+        localHostOperations.get("set_project_grouping")!(args, context),
+      listProfiles: (args, context) => localHostOperations.get("list_profiles")!(args, context),
     },
   });
+
+  const projectGroupingSetArgsSchema = z.object({
+    projectId: z.string().min(1).max(512),
+    logicalGroupId: LogicalProjectGroupIdSchema.nullable(),
+    expectedLogicalGroupId: LogicalProjectGroupIdSchema.nullable().optional(),
+    expectedRevision: z.number().int().nonnegative(),
+    operationId: z.string().min(1).max(512),
+    mutationId: z.string().min(1).max(1024),
+    operationFingerprint: z.string().min(1).max(1024),
+  });
+
+  const localProjectGroupingSupported = () =>
+    typeof options.projectRegistry?.setProjectGrouping === "function" &&
+    typeof options.projectRegistry?.listProjectGrouping === "function";
+
+  const callerLockedPath = (): string | null => {
+    const lockedCwd = callerContext?.lockedCwd?.trim();
+    return lockedCwd ? expandUserPath(lockedCwd) : null;
+  };
+
+  // Discovery never walks up to an ancestor project; only the restricted root
+  // and projects below it are visible.
+  const projectIsVisibleToCaller = (project: PersistedProjectRecord): boolean => {
+    const lockedPath = callerLockedPath();
+    if (!lockedPath) return true;
+    return isSameOrDescendantPath(lockedPath, expandUserPath(project.rootPath));
+  };
+
+  // A restricted caller may write only its own exact project root. Sharing an
+  // ancestor directory is not ownership of that project.
+  const projectIsWritableByCaller = (project: PersistedProjectRecord): boolean => {
+    const lockedPath = callerLockedPath();
+    if (!lockedPath) return true;
+    const projectRoot = expandUserPath(project.rootPath);
+    return (
+      isSameOrDescendantPath(lockedPath, projectRoot) &&
+      isSameOrDescendantPath(projectRoot, lockedPath)
+    );
+  };
+
+  const listLocalProjects = async (): Promise<PaseoToolResult> => {
+    const registry = options.projectRegistry;
+    if (!registry) {
+      return {
+        content: [],
+        structuredContent: { supported: false, projects: [] },
+      };
+    }
+    const supportsGrouping = localProjectGroupingSupported();
+    const grouping = supportsGrouping ? await registry.listProjectGrouping!.call(registry) : null;
+    const projects = (await registry.list())
+      .filter((project) => !project.archivedAt && projectIsVisibleToCaller(project))
+      .map((project) => {
+        const current = grouping?.get(project.projectId);
+        return {
+          projectId: project.projectId,
+          projectDisplayName: resolveProjectDisplayName(project),
+          projectCustomName: project.customName ?? null,
+          projectRootPath: project.rootPath,
+          projectKind: project.kind,
+          projectKey: project.projectKey ?? null,
+          logicalGroupId: current?.logicalGroupId ?? null,
+          logicalGroupRevision: current?.logicalGroupRevision ?? 0,
+        };
+      })
+      .sort(
+        (left, right) =>
+          left.projectDisplayName.localeCompare(right.projectDisplayName) ||
+          left.projectId.localeCompare(right.projectId),
+      );
+    return {
+      content: [],
+      structuredContent: { supported: supportsGrouping, projects },
+    };
+  };
+
+  const setLocalProjectGrouping = async (
+    args: Record<string, unknown>,
+  ): Promise<PaseoToolResult> => {
+    const parsed = projectGroupingSetArgsSchema.safeParse(args);
+    if (!parsed.success) {
+      throw new PaseoToolInputError(parsed.error.message, parsed.error.issues);
+    }
+    const registry = options.projectRegistry;
+    const setProjectGrouping = registry?.setProjectGrouping;
+    if (!registry || !localProjectGroupingSupported() || !setProjectGrouping) {
+      throw new PaseoToolInputError("Project grouping is not supported by this daemon");
+    }
+    const project = await registry.get(parsed.data.projectId);
+    if (!project) {
+      return {
+        content: [],
+        structuredContent: { status: "not_found", logicalGroupId: null, revision: 0 },
+      };
+    }
+    if (!projectIsWritableByCaller(project)) {
+      throw new ProjectGroupingError(
+        "failed",
+        `permission_denied: project ${parsed.data.projectId} is outside the allowed cwd`,
+      );
+    }
+    const result = await setProjectGrouping.call(registry, parsed.data);
+    return {
+      content: [],
+      structuredContent: {
+        status: result.status,
+        logicalGroupId: result.logicalGroupId,
+        revision: result.revision,
+      },
+    };
+  };
+
+  localHostOperations.set("list_projects", () => listLocalProjects());
+  localHostOperations.set("set_project_grouping", (args) => setLocalProjectGrouping(args));
+
+  const assertGroupingDestinationAllowed = (serverId: string) => {
+    const localServerId = options.serverId ?? "self";
+    if (callerContext?.lockedCwd && serverId !== localServerId) {
+      throw new ProjectGroupingError(
+        "failed",
+        "permission_denied: project grouping is restricted to the caller's local host",
+      );
+    }
+  };
+
+  const projectGroupingAdapter: ProjectGroupingAdapter = {
+    async listProjects(serverId) {
+      assertGroupingDestinationAllowed(serverId);
+      const response = await hostResolver.use(serverId, (host) => host.listProjects({}, {}));
+      return response.structuredContent as ProjectGroupingListResult;
+    },
+    async setProjectGrouping(serverId, input) {
+      assertGroupingDestinationAllowed(serverId);
+      const parsed = projectGroupingSetArgsSchema.safeParse(input);
+      if (!parsed.success) {
+        throw new ProjectGroupingError("failed", `invalid_input: ${parsed.error.message}`);
+      }
+      const inputRecord: Record<string, unknown> = { ...parsed.data };
+      const response = await hostResolver.use(serverId, (host) =>
+        host.setProjectGrouping(inputRecord, {}),
+      );
+      return response.structuredContent as ProjectGroupingMutationResult;
+    },
+  };
+
   const toolsConfig: ResolvedDaemonToolsConfig = options.toolsConfig ?? {
     enabled: true,
     groups: normalizeDaemonToolGroups(undefined, options.browserToolsEnabled),
@@ -973,13 +1160,9 @@ function createToolCatalog(
           if (response.isError) await remoteNotification?.reject();
           else remoteNotification?.accept();
           await registerRemoteCreation(name, destination, input, response);
-          return {
-            ...response,
-            structuredContent: {
-              ...(response.structuredContent as object),
-              ...(destination ? { serverId: destination } : {}),
-            },
-          };
+          // A destination may report the server_info identity it verified before
+          // answering; never replace that with the untrusted requested target.
+          return withVerifiedServerId(response, destination);
         } catch (error) {
           // A lost response does not establish whether the remote daemon admitted the prompt.
           // Reconcile the child rather than silently dropping notification intent.
@@ -1522,8 +1705,8 @@ function createToolCatalog(
   };
   const topLevelSendAgentPromptInputSchema = {
     ...commonSendAgentPromptInputSchema,
-    activeTurnBehavior: ActiveTurnBehaviorSchema.optional().describe(
-      'Default "interrupt": the running turn stops and a new turn starts with the prompt. "steer": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead.',
+    activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional().describe(
+      'Default "interrupt": the running turn stops and a new turn starts with the prompt. "steer": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead. "queue": ordinary prompts wait for the running turn to end. Some provider commands can run alongside an active turn.',
     ),
     notifyOnFinish: z
       .boolean()
@@ -1956,6 +2139,181 @@ function createToolCatalog(
         }),
       };
     },
+  );
+
+  registerTool(
+    "list_projects",
+    {
+      title: "List projects",
+      description:
+        "List every active project on the selected host with its logical-group identity and revision. " +
+        "Omit serverId for the local host. Legacy hosts still return their known projects with " +
+        "groupingSupported:false. Use the exact projectId values returned here when linking or " +
+        "unlinking; this tool never resolves a path or name to a project.",
+      inputSchema: {
+        serverId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Destination server ID from list_hosts; omit for this host."),
+      },
+      outputSchema: {
+        serverId: z.string().optional(),
+        groupingSupported: z.boolean(),
+        projects: z.array(
+          z.object({
+            projectId: z.string(),
+            projectDisplayName: z.string(),
+            projectCustomName: z.string().nullable().optional(),
+            projectRootPath: z.string(),
+            projectKind: z.enum(["git", "non_git", "directory"]),
+            projectKey: z.string().nullable().optional(),
+            logicalGroupId: z.string().nullable().optional(),
+            logicalGroupRevision: z.number().int().nonnegative().optional(),
+          }),
+        ),
+      },
+    },
+    async ({ serverId }, context) => {
+      const response = await hostResolver.use(serverId, (host) => host.listProjects({}, context));
+      const payload = response.structuredContent as ProjectGroupingListResult | undefined;
+      const destination = serverId ?? options.serverId;
+      return {
+        content: [],
+        structuredContent: ensureValidJson({
+          ...(destination ? { serverId: destination } : {}),
+          groupingSupported: payload?.supported === true,
+          projects: payload?.projects ?? [],
+        }),
+      };
+    },
+  );
+
+  registerTool(
+    "inspect_project_group",
+    {
+      title: "Inspect project group",
+      description:
+        "Read which exact project on each named host belongs to a logical group. Returns confirmed, " +
+        "absent, unavailable, unsupported, or failed per host without mutating anything.",
+      inputSchema: {
+        logicalGroupId: LogicalProjectGroupIdSchema.describe(
+          "Logical group ID, lpg_<uuid>, from list_projects or a previous group.",
+        ),
+        serverIds: z
+          .array(z.string().min(1))
+          .min(1)
+          .max(64)
+          .describe("Exact destination server IDs from list_hosts; include every host to read."),
+      },
+      outputSchema: {
+        logicalGroupId: z.string(),
+        results: z.array(
+          z.object({
+            serverId: z.string(),
+            status: z.enum(["confirmed", "absent", "unavailable", "unsupported", "failed"]),
+            projectId: z.string().optional(),
+            detail: z.string().optional(),
+          }),
+        ),
+      },
+    },
+    async ({ logicalGroupId, serverIds }) => {
+      const result = await inspectProjectGroup(logicalGroupId, serverIds, projectGroupingAdapter);
+      return {
+        content: [],
+        structuredContent: ensureValidJson(result),
+      };
+    },
+  );
+
+  const projectGroupingMemberSchema = z.object({
+    serverId: z.string().min(1),
+    projectId: z.string().min(1),
+    expectedRevision: z.number().int().nonnegative(),
+  });
+
+  const projectGroupingMutationResultSchema = {
+    operationId: z.string(),
+    logicalGroupId: z.string(),
+    results: z.array(
+      z.object({
+        serverId: z.string(),
+        projectId: z.string(),
+        status: z.enum([
+          "confirmed",
+          "conflict",
+          "unsupported",
+          "failed",
+          "unavailable",
+          "uncertain",
+        ]),
+        detail: z.string().optional(),
+      }),
+    ),
+  };
+
+  const registerProjectGroupingMutation = (
+    name: "link_projects" | "unlink_projects",
+    action: "link" | "unlink",
+    title: string,
+    description: string,
+  ) => {
+    registerTool(
+      name,
+      {
+        title,
+        description,
+        inputSchema: {
+          logicalGroupId: LogicalProjectGroupIdSchema.describe(
+            "Logical group ID, lpg_<uuid>. For unlink, the group the members currently belong to.",
+          ),
+          operationId: z
+            .string()
+            .min(1)
+            .max(512)
+            .optional()
+            .describe(
+              "Reuse this exact operationId to retry an incomplete operation. Each member gets a stable mutationId from it.",
+            ),
+          members: z.array(projectGroupingMemberSchema).min(1).max(64),
+        },
+        outputSchema: projectGroupingMutationResultSchema,
+      },
+      async ({ logicalGroupId, operationId, members }) => {
+        const result = await runProjectGrouping(
+          {
+            action,
+            logicalGroupId,
+            operationId: operationId ?? randomUUID(),
+            members,
+          },
+          projectGroupingAdapter,
+        );
+        return {
+          content: [],
+          structuredContent: ensureValidJson(result),
+        };
+      },
+    );
+  };
+
+  registerProjectGroupingMutation(
+    "link_projects",
+    "link",
+    "Link projects",
+    "Link exact existing projects into one logical group. Supply one exact (serverId, projectId, " +
+      "expectedRevision) member per host. The operation refuses to move a project that already belongs " +
+      "to another group. Retry an incomplete operation with the same operationId.",
+  );
+
+  registerProjectGroupingMutation(
+    "unlink_projects",
+    "unlink",
+    "Unlink projects",
+    "Remove exact existing projects from one logical group. The logicalGroupId must be the group they " +
+      "currently belong to; a project in a different group is left untouched. Retry an incomplete " +
+      "operation with the same operationId.",
   );
 
   registerTool(
@@ -2399,6 +2757,12 @@ function createToolCatalog(
   const PROMPTED_AGENT_NOTIFICATION_GUIDANCE =
     "You will get notified when the prompted agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
 
+  async function assertQueueRecipientExists(agentId: string): Promise<void> {
+    if (!agentManager.getAgent(agentId) && !(await agentStorage.get(agentId))) {
+      throw new PaseoToolInputError(`Agent ${agentId} not found`);
+    }
+  }
+
   registerTool(
     "send_agent_prompt",
     {
@@ -2406,7 +2770,7 @@ function createToolCatalog(
       description:
         scope === "agent"
           ? "Send a message to another agent. The response returns at once. Its guidance says whether the message steers the running turn, waits for it to end, or interrupts it, and how to deliver a waiting message now. By default activeTurnBehavior is steer (or queue if the provider cannot steer); pass queue to wait for turn end. The recipient reads your messages in the order you sent them. A steer the recipient has not read is lost if its turn stops or is interrupted, along with the agent-queued messages it carried. Completion reports include the target’s last response by default. Paseo supplies caller identity."
-          : "Send a prompt to an agent. A running turn is interrupted unless activeTurnBehavior is steer.",
+          : "Send a prompt to an agent. With activeTurnBehavior queue, ordinary prompts wait for a running turn to end. Some provider commands can run alongside an active turn. The default is interrupt.",
       inputSchema: sendAgentPromptInputSchema,
       outputSchema: {
         success: z.boolean(),
@@ -2426,9 +2790,8 @@ function createToolCatalog(
       activeTurnBehavior,
     }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
-      if (callerAgentId && !agentManager.getAgent(agentId) && !(await agentStorage.get(agentId))) {
-        throw new PaseoToolInputError(`Agent ${agentId} not found`);
-      }
+      const useQueue = Boolean(callerAgentId) || activeTurnBehavior === "queue";
+      if (useQueue) await assertQueueRecipientExists(agentId);
       if (sessionMode !== undefined) {
         await callerPolicy.assertSelfWithinCeiling({ agentId, modeId: sessionMode });
       }
@@ -2462,6 +2825,7 @@ function createToolCatalog(
         void receipt.dispatched.catch(() => {
           rejectNotification();
         });
+        const guidance = callerAgentId ? receipt.guidance : TOP_LEVEL_QUEUED_PROMPT_GUIDANCE;
         return {
           content: [],
           structuredContent: {
@@ -2470,24 +2834,24 @@ function createToolCatalog(
             messageId: receipt.messageId,
             activeTurnBehavior: receipt.activeTurnBehavior,
             status: agentManager.getAgent(agentId)?.lifecycle ?? "idle",
-            guidance: notifying
-              ? `${receipt.guidance} ${PROMPTED_AGENT_NOTIFICATION_GUIDANCE}`
-              : receipt.guidance,
+            guidance: notifying ? `${guidance} ${PROMPTED_AGENT_NOTIFICATION_GUIDANCE}` : guidance,
           },
         };
       }
 
-      if (callerAgentId) {
+      if (useQueue) {
         const receipt = await agentMessages()
           .enqueue({
             recipientId: agentId,
             messageId,
             text: prompt,
-            source: {
-              kind: "agent-message",
-              agentId: callerAgentId,
-              title: resolveCallerAgent()?.config.title ?? undefined,
-            },
+            source: callerAgentId
+              ? {
+                  kind: "agent-message",
+                  agentId: callerAgentId,
+                  title: resolveCallerAgent()?.config.title ?? undefined,
+                }
+              : undefined,
             sessionMode,
             activeTurnBehavior: activeTurnBehavior ?? "steer",
             onDispatch: confirmDispatch,
@@ -3754,6 +4118,7 @@ function createToolCatalog(
         "Factor usage, exhaustion, reset times and staleness into profile choice alongside notes.",
       inputSchema: {},
       outputSchema: {
+        serverId: z.string().optional(),
         usage: z.record(z.string(), CompactUsageReportSchema).optional(),
         profiles: z.array(
           AgentProfileSchema.extend({ usageReportIds: z.array(z.string()).optional() }),

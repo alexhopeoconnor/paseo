@@ -27,6 +27,7 @@ import {
   type DirectorySourceToken,
   type DirectoryTransaction,
 } from "./transaction";
+import { isWorkspaceArchivePending } from "@/contexts/session-workspace-upserts";
 import { workspaceLabels } from "@/workspace-labels";
 import type {
   CachedDirectory,
@@ -40,11 +41,40 @@ import type { TurnLivenessTransition } from "@/timeline/turn-liveness";
 type FetchAgentsPayload = Awaited<ReturnType<DaemonClient["fetchAgents"]>>;
 type FetchWorkspacesPayload = Awaited<ReturnType<DaemonClient["fetchWorkspaces"]>>;
 
+/** A route lookup must not hold the loading gate open indefinitely. */
+const WORKSPACE_ROUTE_LOOKUP_TIMEOUT_MS = 5_000;
+/** Enough historical removals to resolve stale tabs without unbounded growth. */
+const MAX_WORKSPACE_REMOVAL_TOMBSTONES = 256;
+
+export type WorkspaceRouteLookupOutcome =
+  | {
+      kind: "found";
+      workspace: WorkspaceDescriptor;
+      source: "live" | "cache" | "authoritative";
+    }
+  | { kind: "missing" }
+  | { kind: "unsupported" }
+  | { kind: "offline" }
+  | { kind: "stale" }
+  | { kind: "error"; error: string };
+
 const PAGE_LIMIT = 200;
 const AGENT_SORT: NonNullable<FetchAgentsOptions["sort"]> = [
   { key: "updated_at", direction: "desc" },
 ];
 const WORKSPACE_DELTA_BATCH_FALLBACK_MS = 16;
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 interface WorkspaceDeltaFlushHandle {
   cancel: () => void;
@@ -204,6 +234,9 @@ export class DirectorySync {
   private cacheAccepted = false;
   private revision = 0;
   private workspaceRevision = 0;
+  private readonly workspaceLookups = new Map<string, Promise<WorkspaceRouteLookupOutcome>>();
+  /** Monotonic revision of the last authoritative removal for each workspace id. */
+  private readonly workspaceRemovalRevision = new Map<string, number>();
   private readonly routeDemandIds = new Set<string>();
   private readonly fullDemandSources = new Set<object>();
   private readonly scriptStatusDemand = new Map<object, string>();
@@ -244,6 +277,7 @@ export class DirectorySync {
       return false;
     }
     this.flushPendingWorkspaceDeltas();
+    this.workspaceLookups.clear();
     this.flushAbortedTransactions();
     this.releaseSubscriptions();
     this.releaseScriptStatusEvents();
@@ -309,8 +343,10 @@ export class DirectorySync {
   }
 
   dispose(): void {
+    this.connection = { ...this.connection, client: null, status: "offline" };
     this.stopObservingReplies?.();
     this.stopObservingReplies = null;
+    this.workspaceLookups.clear();
     this.cancelPendingWorkspaceDeltas();
     this.flushAbortedTransactions();
     this.abortPendingSessionWaits();
@@ -409,6 +445,11 @@ export class DirectorySync {
     if (batch.length === 0) return;
     const mutations = this.workspaces.applyDeltas(batch.map((entry) => entry.delta));
     for (const { source, delta } of batch) {
+      if (delta.kind === "remove" && !("projectId" in delta || "project" in delta)) {
+        this.recordWorkspaceRemoval(delta.id);
+      } else if ("workspace" in delta) {
+        this.workspaceRemovalRevision.delete(delta.workspace.id);
+      }
       if (delta.kind !== "script_status" && this.extendsRefreshedBaseline(source)) {
         this.noteLiveCursor(
           "projectId" in delta || "project" in delta ? "projects" : "workspaces",
@@ -544,23 +585,194 @@ export class DirectorySync {
   async prepareAgentRoute(agentId: string): Promise<void> {
     await this.loadCachedAgent(agentId);
     const agent = useSessionStore.getState().sessions[this.serverId]?.agents.get(agentId);
-    if (agent?.workspaceId) await this.loadCachedWorkspace(agent.workspaceId);
+    if (!agent?.workspaceId) return;
+    const cached = await this.loadCachedWorkspace(agent.workspaceId);
+    if (cached) return;
+    // A known agent is exact identity, so one bounded authoritative lookup can
+    // repair a missing workspace without broad directory hydration.
+    await this.lookupAuthoritativeWorkspace(agent.workspaceId);
   }
 
-  async prepareWorkspaceRoute(workspaceId: string): Promise<void> {
-    await this.loadCachedWorkspace(workspaceId);
+  /**
+   * Resolves a workspace route from the live replica, then the cache, then one
+   * bounded authoritative lookup. The result is safe to ignore after navigation:
+   * the lookup only commits a workspace that is still absent and current.
+   */
+  async prepareWorkspaceRoute(workspaceId: string): Promise<WorkspaceRouteLookupOutcome> {
+    const live = this.getLiveWorkspace(workspaceId);
+    if (live) return { kind: "found", workspace: live, source: "live" };
+    const cached = await this.loadCachedWorkspace(workspaceId);
+    if (cached) return { kind: "found", workspace: cached, source: "cache" };
+    return await this.lookupAuthoritativeWorkspace(workspaceId);
   }
 
-  private async loadCachedWorkspace(workspaceId: string): Promise<void> {
-    if (!this.checkpoints) return;
-    if (useSessionStore.getState().sessions[this.serverId]?.workspaces.has(workspaceId)) return;
+  private getLiveWorkspace(workspaceId: string): WorkspaceDescriptor | null {
+    return this.workspaces.snapshot().workspaces.get(workspaceId) ?? null;
+  }
+
+  private async loadCachedWorkspace(workspaceId: string): Promise<WorkspaceDescriptor | null> {
+    const live = this.getLiveWorkspace(workspaceId);
+    if (live) return live;
+    // A cached row must not resurrect a workspace this client already saw the
+    // host remove. The live replica is authoritative once a removal exists.
+    if (this.workspaceRemovalRevision.has(workspaceId)) return null;
+    if (!this.checkpoints) return null;
     const revision = this.workspaceRevision;
+    const connection = this.connection;
     const cached = await this.checkpoints.readWorkspace(this.serverId, workspaceId);
-    if (!cached) return;
-    if (this.workspaceRevision !== revision) return;
+    if (!cached) return null;
+    // A cache read that crosses a reconnect or archive transition must not
+    // republish the previous connection's row.
+    if (
+      this.connection.client !== connection.client ||
+      this.connection.source.clientGeneration !== connection.source.clientGeneration ||
+      this.connection.source.connectionEpoch !== connection.source.connectionEpoch ||
+      this.workspaceRevision !== revision ||
+      this.workspaceRemovalRevision.has(workspaceId) ||
+      isWorkspaceArchivePending({ serverId: this.serverId, workspaceId })
+    ) {
+      return this.getLiveWorkspace(workspaceId);
+    }
     const session = useSessionStore.getState().sessions[this.serverId];
-    if (!session) return;
+    if (!session) return null;
     this.workspaces.commitCachedWorkspace(cached.workspace, cached.project);
+    return this.getLiveWorkspace(workspaceId);
+  }
+
+  private lookupAuthoritativeWorkspace(workspaceId: string): Promise<WorkspaceRouteLookupOutcome> {
+    const online = this.getOnlineConnection();
+    if (!online) return Promise.resolve({ kind: "offline" });
+    // COMPAT(discoveryQuery): added in v0.20.x, remove gate after 2027-06-06.
+    const exact =
+      useSessionStore.getState().sessions[this.serverId]?.serverInfo?.features?.discoveryQuery ===
+      true;
+    const mode = exact ? "exact" : "legacy";
+    const { client, source } = online;
+    const key = `${mode}\u0000${workspaceId}\u0000${source.clientGeneration}\u0000${source.connectionEpoch}`;
+    const existing = this.workspaceLookups.get(key);
+    if (existing) return existing;
+    let tracked: Promise<WorkspaceRouteLookupOutcome>;
+    tracked = this.performWorkspaceLookup(workspaceId, client, source, mode).finally(() => {
+      if (this.workspaceLookups.get(key) === tracked) this.workspaceLookups.delete(key);
+    });
+    this.workspaceLookups.set(key, tracked);
+    return tracked;
+  }
+
+  private async performWorkspaceLookup(
+    workspaceId: string,
+    client: DaemonClient,
+    source: DirectorySourceToken,
+    mode: "exact" | "legacy",
+  ): Promise<WorkspaceRouteLookupOutcome> {
+    this.flushPendingWorkspaceDeltas();
+    const live = this.getLiveWorkspace(workspaceId);
+    if (live) return { kind: "found", workspace: live, source: "live" };
+    if (
+      isWorkspaceArchivePending({
+        serverId: this.serverId,
+        workspaceId,
+      })
+    ) {
+      return { kind: "missing" };
+    }
+    const startedRevision = this.workspaceRevision;
+    try {
+      const entry =
+        mode === "exact"
+          ? await client.fetchWorkspace(workspaceId, {
+              timeout: WORKSPACE_ROUTE_LOOKUP_TIMEOUT_MS,
+            })
+          : await withTimeout(
+              // A legacy host can page indefinitely. Inspect one filtered page;
+              // a miss on this path has no authority to declare absence.
+              client
+                .fetchWorkspaces({
+                  filter: {
+                    query: workspaceId,
+                    ...(client.supportsBackgroundWorkspaces() ? { includeBackground: true } : {}),
+                  },
+                  page: { limit: PAGE_LIMIT },
+                })
+                .then((page) => page.entries.find((row) => row.id === workspaceId)),
+              WORKSPACE_ROUTE_LOOKUP_TIMEOUT_MS,
+              "Timed out waiting for the host to look up this workspace",
+            );
+      // A reply can arrive before the workspace update it caused. Apply buffered
+      // updates before deciding whether the row still needs to be written.
+      this.flushPendingWorkspaceDeltas();
+      if (!this.isCurrent(client, source)) return { kind: "stale" };
+      const current = this.getLiveWorkspace(workspaceId);
+      if (current) return { kind: "found", workspace: current, source: "live" };
+      const removalRevision = this.workspaceRemovalRevision.get(workspaceId);
+      if (
+        removalRevision !== undefined &&
+        (mode === "legacy" || removalRevision > startedRevision)
+      ) {
+        // A newer removal wins over an in-flight response. A subsequent exact
+        // daemon read can observe a recreation whose update this client missed.
+        return { kind: "missing" };
+      }
+      if (this.workspaceRevision !== startedRevision) {
+        // A newer directory transaction/delta is in flight. Do not write an
+        // older row over it; the guarded retry runs after the next revision.
+        return { kind: "stale" };
+      }
+      if (!entry) {
+        // A legacy paged lookup cannot distinguish a genuinely missing active
+        // workspace from a row the old host hides. Never call that absence.
+        return mode === "legacy" ? { kind: "unsupported" } : { kind: "missing" };
+      }
+      const workspace = normalizeWorkspaceDescriptor(entry);
+      if (workspace.id !== workspaceId) {
+        return {
+          kind: "error",
+          error: "The host returned a different workspace than the route requested.",
+        };
+      }
+      if (
+        isWorkspaceArchivePending({
+          serverId: this.serverId,
+          workspaceId: workspace.id,
+        })
+      ) {
+        return { kind: "missing" };
+      }
+      this.commitAuthoritativeWorkspace(workspace);
+      const committed = this.getLiveWorkspace(workspace.id);
+      if (!committed) return { kind: "missing" };
+      return { kind: "found", workspace: committed, source: "authoritative" };
+    } catch (error) {
+      if (!this.isCurrent(client, source)) return { kind: "stale" };
+      if (!this.getOnlineConnection()) return { kind: "offline" };
+      return {
+        kind: "error",
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  private commitAuthoritativeWorkspace(workspace: WorkspaceDescriptor): void {
+    const projects = this.workspaces.snapshot().projects;
+    const existingProject = projects.get(workspace.projectId);
+    const project = existingProject ?? legacyProjectDescriptorFromWorkspace(workspace);
+    this.workspaces.commitCachedWorkspace(workspace, project);
+    this.workspaceRemovalRevision.delete(workspace.id);
+    this.workspaceRevision += 1;
+    this.revision += 1;
+    this.checkpoints?.commitDirectoryMutations(this.serverId, [
+      { kind: "workspace", type: "upsert", id: workspace.id, value: workspace },
+      ...(existingProject
+        ? []
+        : [
+            {
+              kind: "project" as const,
+              type: "upsert" as const,
+              id: project.projectId,
+              value: project,
+            },
+          ]),
+    ]);
   }
 
   private loadCachedDirectory(): Promise<void> {
@@ -822,6 +1034,7 @@ export class DirectorySync {
 
   acceptWorkspaces(workspaces: readonly WorkspaceDescriptor[]): void {
     this.flushPendingWorkspaceDeltas();
+    for (const workspace of workspaces) this.workspaceRemovalRevision.delete(workspace.id);
     const mutations = this.workspaces.acceptWorkspaces(workspaces);
     this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
   }
@@ -851,7 +1064,20 @@ export class DirectorySync {
   removeWorkspace(workspaceId: string): void {
     this.flushPendingWorkspaceDeltas();
     const mutations = this.workspaces.removeWorkspaceSnapshot(workspaceId);
+    this.workspaceRevision += 1;
+    this.revision += 1;
+    this.recordWorkspaceRemoval(workspaceId);
     this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
+  }
+
+  private recordWorkspaceRemoval(workspaceId: string): void {
+    this.workspaceRemovalRevision.delete(workspaceId);
+    this.workspaceRemovalRevision.set(workspaceId, this.workspaceRevision);
+    while (this.workspaceRemovalRevision.size > MAX_WORKSPACE_REMOVAL_TOMBSTONES) {
+      const oldest = this.workspaceRemovalRevision.keys().next().value;
+      if (oldest === undefined) break;
+      this.workspaceRemovalRevision.delete(oldest);
+    }
   }
 
   markWorkspacesHydrated(hydrated: boolean): void {
@@ -1079,6 +1305,13 @@ export class DirectorySync {
 
   private applyWorkspaceDeltaBatch(deltas: readonly WorkspaceDirectoryDelta[]): void {
     const mutations = this.workspaces.applyDeltas(deltas);
+    for (const delta of deltas) {
+      if (delta.kind === "remove" && !("projectId" in delta || "project" in delta)) {
+        this.recordWorkspaceRemoval(delta.id);
+      } else if ("workspace" in delta) {
+        this.workspaceRemovalRevision.delete(delta.workspace.id);
+      }
+    }
     this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
   }
 
@@ -1099,6 +1332,13 @@ export class DirectorySync {
       const value = next.projects.get(id);
       if (value) mutations.push({ kind: "project", type: "upsert", id, value });
       else if (previous.projects.has(id)) mutations.push({ kind: "project", type: "delete", id });
+    }
+    for (const mutation of mutations) {
+      if (mutation.kind === "workspace" && mutation.type === "delete") {
+        this.recordWorkspaceRemoval(mutation.id);
+      } else if (mutation.kind === "workspace") {
+        this.workspaceRemovalRevision.delete(mutation.id);
+      }
     }
     this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
   }

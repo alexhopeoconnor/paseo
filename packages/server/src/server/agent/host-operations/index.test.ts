@@ -1207,3 +1207,237 @@ test("older remote POSIX daemon preserves case and backslashes regardless of cal
     agents: [expect.objectContaining({ agentId: "ag_lower" })],
   });
 });
+
+class GroupingHostSocket extends OlderHostSocket {
+  readonly groupingRequests: Array<Record<string, unknown>> = [];
+
+  constructor(
+    private readonly logicalProjectGroups: boolean,
+    private readonly agentProfiles = true,
+    private readonly responderServerId = "srv_group",
+  ) {
+    super();
+  }
+
+  override send(data: string): void {
+    const frame = JSON.parse(data);
+    if (frame.type === "hello") {
+      this.onmessage?.({
+        data: JSON.stringify({
+          type: "session",
+          message: {
+            type: "status",
+            payload: {
+              status: "server_info",
+              serverId: this.responderServerId,
+              hostname: null,
+              version: null,
+              features: {
+                logicalProjectGroups: this.logicalProjectGroups,
+                agentProfiles: this.agentProfiles,
+              },
+            },
+          },
+        }),
+      });
+      return;
+    }
+    if (frame.type === "session") {
+      const message = frame.message as Record<string, unknown>;
+      this.groupingRequests.push(message);
+      if (message.type === "project.list.request") {
+        this.onmessage?.({
+          data: JSON.stringify({
+            type: "session",
+            message: {
+              type: "project.list.response",
+              payload: {
+                requestId: message.requestId,
+                projects: [
+                  {
+                    projectId: "prj_group",
+                    projectDisplayName: "Grouped project",
+                    projectRootPath: "/repo/group",
+                    projectKind: "git",
+                    logicalGroupId: null,
+                    logicalGroupRevision: 0,
+                  },
+                ],
+              },
+            },
+          }),
+        });
+        return;
+      }
+      if (message.type === "project.grouping.set.request") {
+        this.onmessage?.({
+          data: JSON.stringify({
+            type: "session",
+            message: {
+              type: "project.grouping.set.response",
+              payload: {
+                requestId: message.requestId,
+                status: "applied",
+                logicalGroupId: message.logicalGroupId,
+                revision: (message.expectedRevision as number) + 1,
+              },
+            },
+          }),
+        });
+        return;
+      }
+      if (message.type === "get_daemon_config_request") {
+        this.onmessage?.({
+          data: JSON.stringify({
+            type: "session",
+            message: {
+              type: "get_daemon_config_response",
+              payload: {
+                requestId: message.requestId,
+                config: {
+                  mcp: { injectIntoAgents: true },
+                  agentProfiles: [{ id: "profile-1", name: "Remote profile", provider: "codex" }],
+                },
+              },
+            },
+          }),
+        });
+        return;
+      }
+    }
+    super.send(data);
+  }
+}
+
+async function groupingHost(
+  logicalProjectGroups = true,
+  agentProfiles = true,
+  responderServerId = "srv_group",
+) {
+  const socket = new GroupingHostSocket(logicalProjectGroups, agentProfiles, responderServerId);
+  const client = new DaemonClient({
+    url: "ws://group.test",
+    clientId: "group-host-test",
+    webSocketFactory: () => socket,
+    reconnect: { enabled: false },
+  });
+  clients.push(client);
+  await client.connect();
+  return { client, socket };
+}
+
+test("lists remote projects with grouping only when the destination advertises it", async () => {
+  const { client } = await groupingHost(true);
+  const response = await resolverFor(client, null).use("srv_group", (host) =>
+    host.listProjects({}, {} as never),
+  );
+  expect(response.structuredContent).toEqual({
+    supported: true,
+    projects: [
+      {
+        projectId: "prj_group",
+        projectDisplayName: "Grouped project",
+        projectCustomName: null,
+        projectRootPath: "/repo/group",
+        projectKind: "git",
+        projectKey: null,
+        logicalGroupId: null,
+        logicalGroupRevision: 0,
+      },
+    ],
+  });
+
+  const unsupported = await groupingHost(false);
+  const unsupportedResponse = await resolverFor(unsupported.client, null).use("srv_group", (host) =>
+    host.listProjects({}, {} as never),
+  );
+  expect(unsupportedResponse.structuredContent).toEqual({
+    supported: false,
+    projects: [
+      {
+        projectId: "prj_group",
+        projectDisplayName: "Grouped project",
+        projectCustomName: null,
+        projectRootPath: "/repo/group",
+        projectKind: "git",
+        projectKey: null,
+        logicalGroupId: null,
+        logicalGroupRevision: 0,
+      },
+    ],
+  });
+});
+
+test("forwards an exact project grouping mutation and preserves its idempotency fields", async () => {
+  const { client, socket } = await groupingHost(true);
+  const input = {
+    projectId: "prj_group",
+    logicalGroupId: "lpg_00000000-0000-4000-8000-000000000001",
+    expectedRevision: 0,
+    operationId: "operation-1",
+    mutationId: "operation-1:srv_group:prj_group",
+    operationFingerprint: "fingerprint-1",
+  };
+  const response = await resolverFor(client, null).use("srv_group", (host) =>
+    host.setProjectGrouping({ ...input }, {} as never),
+  );
+  expect(response.structuredContent).toEqual({
+    status: "applied",
+    logicalGroupId: "lpg_00000000-0000-4000-8000-000000000001",
+    revision: 1,
+  });
+  expect(socket.groupingRequests).toContainEqual(
+    expect.objectContaining({ type: "project.grouping.set.request", ...input }),
+  );
+});
+
+test("refuses exact-target grouping and profile reads when the responder identity differs", async () => {
+  const { client, socket } = await groupingHost(true, true, "srv_impostor");
+  const resolver = resolverFor(client, null);
+  const mismatch = /identified itself as srv_impostor/;
+
+  await expect(
+    resolver.use("srv_group", (host) => host.listProjects({}, {} as never)),
+  ).rejects.toThrow(mismatch);
+  await expect(
+    resolver.use("srv_group", (host) =>
+      host.setProjectGrouping(
+        {
+          projectId: "prj_group",
+          logicalGroupId: "lpg_00000000-0000-4000-8000-000000000001",
+          expectedRevision: 0,
+          operationId: "operation-1",
+          mutationId: "operation-1:srv_group:prj_group",
+          operationFingerprint: "fingerprint-1",
+        },
+        {} as never,
+      ),
+    ),
+  ).rejects.toThrow(mismatch);
+  await expect(
+    resolver.use("srv_group", (host) => host.listProfiles({}, {} as never)),
+  ).rejects.toThrow(mismatch);
+
+  const requestTypes = socket.groupingRequests.map((request) => request.type);
+  expect(requestTypes).not.toContain("project.list.request");
+  expect(requestTypes).not.toContain("project.grouping.set.request");
+  expect(requestTypes).not.toContain("get_daemon_config_request");
+});
+
+test("reads destination agent profiles through the remote host operation", async () => {
+  const { client } = await groupingHost(true);
+  const response = await resolverFor(client, null).use("srv_group", (host) =>
+    host.listProfiles({}, {} as never),
+  );
+  expect(response.structuredContent).toEqual({
+    serverId: "srv_group",
+    profiles: [{ id: "profile-1", name: "Remote profile", provider: "codex" }],
+  });
+});
+
+test("refuses destination profiles when the host does not advertise them", async () => {
+  const { client } = await groupingHost(true, false);
+  await expect(
+    resolverFor(client, null).use("srv_group", (host) => host.listProfiles({}, {} as never)),
+  ).rejects.toThrow("Destination does not support agent profiles");
+});

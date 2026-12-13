@@ -1315,6 +1315,7 @@ test("falls back to password when localCredential is rejected with hello.rejecte
     auth: { kind: "localCredential", token: "rejected-local-token" },
   });
 
+  // Server rejects localCredential on non-loopback transport.
   // A stale credential can be rejected over any transport. An attempted submission
   // during admission must never ride the subsequent authenticated connection.
   const messageId = "draft-test-during-auth";
@@ -4756,6 +4757,101 @@ test("readFile resolves from binary file frames when the daemon supports them", 
     modifiedAt: "2026-05-02T00:00:00.000Z",
   });
   expect(new TextDecoder().decode(result.bytes)).toBe("hello");
+});
+
+test("readFileConditional sends ifRevision and handles notModified without binary bytes", async () => {
+  const { mock, client } = await connectFileClient("clsk_file_cond_hit");
+
+  const responsePromise = client.readFileConditional("/tmp/project", "logo.png", {
+    ifRevision: "1:2:5:100",
+    requestId: "req-cond-hit",
+  });
+
+  expect(JSON.parse(assertStr(mock.sent[0]))).toEqual({
+    type: "session",
+    message: {
+      type: "file_explorer_request",
+      cwd: "/tmp/project",
+      path: "logo.png",
+      mode: "file",
+      acceptBinary: true,
+      ifRevision: "1:2:5:100",
+      requestId: "req-cond-hit",
+    },
+  });
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "file_explorer_response",
+      payload: {
+        cwd: "/tmp/project",
+        path: "logo.png",
+        mode: "file",
+        directory: null,
+        file: null,
+        error: null,
+        requestId: "req-cond-hit",
+        notModified: true,
+        revision: "1:2:5:100",
+        modifiedAt: "2026-12-10T00:00:00.000Z",
+        size: 5,
+        mimeType: "image/png",
+        kind: "image",
+      },
+    }),
+  );
+
+  await expect(responsePromise).resolves.toEqual({
+    status: "not_modified",
+    path: "logo.png",
+    mime: "image/png",
+    size: 5,
+    kind: "image",
+    modifiedAt: "2026-12-10T00:00:00.000Z",
+    revision: "1:2:5:100",
+  });
+});
+
+test("readFileConditional resolves modified bytes when changed or when old daemon ignores ifRevision", async () => {
+  const { mock, client } = await connectFileClient("clsk_file_cond_modified");
+
+  const responsePromise = client.readFileConditional("/tmp/project", "logo.png", {
+    ifRevision: "old-rev",
+    requestId: "req-cond-mod",
+  });
+
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileBegin,
+      requestId: "req-cond-mod",
+      metadata: {
+        mime: "image/png",
+        size: 5,
+        encoding: "binary",
+        modifiedAt: "2026-12-10T01:00:00.000Z",
+        revision: "new-rev",
+      },
+    }),
+  );
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileChunk,
+      requestId: "req-cond-mod",
+      payload: new TextEncoder().encode("world"),
+    }),
+  );
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileEnd,
+      requestId: "req-cond-mod",
+    }),
+  );
+
+  const result = await responsePromise;
+  expect(result.status).toBe("modified");
+  if (result.status !== "modified") throw new Error("expected modified");
+  expect(result.revision).toBe("new-rev");
+  expect(new TextDecoder().decode(result.bytes)).toBe("world");
 });
 
 test("readFile drops an old daemon's over-budget binary chunks and reports the refusal", async () => {
@@ -12451,5 +12547,101 @@ describe("agent queue RPCs and observation", () => {
         subscriptionId: "sub-q",
       }),
     );
+  });
+
+  test("listArchivedWorkspaces aborts pre-aborted and in-flight requests via AbortSignal", async () => {
+    const { client, transport } = await connectQueueClient({ workspaceArchiveList: true });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      client.listArchivedWorkspaces({ limit: 20, query: "billing", signal: preAborted.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(transport.sent).toHaveLength(0);
+
+    const controller = new AbortController();
+    const pending = client.listArchivedWorkspaces({
+      limit: 20,
+      query: "billing",
+      includeBackground: true,
+      signal: controller.signal,
+    });
+    const sentFrame = await vi.waitFor(() => {
+      const sent = parseSentFrame(transport.sent.at(-1));
+      expect(sent).toEqual({
+        type: "workspace.archive.list.request",
+        requestId: expect.any(String),
+        limit: 20,
+        query: "billing",
+        includeBackground: true,
+      });
+      return sent;
+    });
+
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+    // A late wire response after abort is harmlessly ignored.
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "workspace.archive.list.response",
+        payload: { requestId: sentFrame.requestId, workspaces: [], hasMore: false },
+      }),
+    );
+  });
+});
+
+test("setProjectGrouping sends the exact logical grouping request", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "project-grouping",
+    transportFactory: () => mock.transport,
+    reconnect: { enabled: false },
+  });
+  clients.push(client);
+
+  const connected = client.connect();
+  mock.triggerOpen({
+    features: { logicalProjectGroups: true, ownedSubscriptions: true },
+  });
+  await connected;
+
+  const resultPromise = client.setProjectGrouping({
+    projectId: "prj_one",
+    logicalGroupId: "lpg_11111111-1111-4111-8111-111111111111",
+    expectedRevision: 4,
+    operationId: "operation-one",
+    mutationId: "operation-one:srv_one:prj_one",
+    operationFingerprint: "0123456789abcdef",
+  });
+  const request = parseSentFrame(mock.sent.at(-1));
+  expect(request).toMatchObject({
+    type: "project.grouping.set.request",
+    projectId: "prj_one",
+    logicalGroupId: "lpg_11111111-1111-4111-8111-111111111111",
+    expectedRevision: 4,
+    operationId: "operation-one",
+    mutationId: "operation-one:srv_one:prj_one",
+    operationFingerprint: "0123456789abcdef",
+  });
+  expect(typeof request.requestId).toBe("string");
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "project.grouping.set.response",
+      payload: {
+        requestId: request.requestId,
+        status: "applied",
+        logicalGroupId: "lpg_11111111-1111-4111-8111-111111111111",
+        revision: 5,
+      },
+    }),
+  );
+  await expect(resultPromise).resolves.toEqual({
+    requestId: request.requestId,
+    status: "applied",
+    logicalGroupId: "lpg_11111111-1111-4111-8111-111111111111",
+    revision: 5,
   });
 });

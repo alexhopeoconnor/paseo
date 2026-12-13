@@ -69,6 +69,9 @@ export interface SidebarWorkspaceEntry extends SidebarStatusWorkspacePlacement {
 
 export interface SidebarProjectEntry {
   viewKey: string;
+  memberViewKeys?: readonly string[];
+  groupingSource?: WorkspaceStructureProject["groupingSource"];
+  logicalGroupId?: string | null;
   projectName: string;
   projectKind: WorkspaceStructureProject["projectKind"];
   iconWorkingDir: string;
@@ -423,6 +426,9 @@ export function buildSidebarProjectsFromStructure(input: {
   return buildSidebarProjectsFromHostProjects({
     projects: input.projects.map((project) => ({
       viewKey: project.viewKey,
+      memberViewKeys: project.memberViewKeys,
+      groupingSource: project.groupingSource,
+      logicalGroupId: project.logicalGroupId,
       projectKey: project.projectKey,
       projectName: project.projectName,
       projectKind: project.projectKind,
@@ -442,6 +448,9 @@ export function buildSidebarProjectsFromHostProjects(input: {
 
   return input.projects.map((project) => ({
     viewKey: project.viewKey,
+    memberViewKeys: project.memberViewKeys,
+    groupingSource: project.groupingSource,
+    logicalGroupId: project.logicalGroupId,
     projectName: project.projectName,
     projectKind: project.projectKind,
     iconWorkingDir: project.iconWorkingDir,

@@ -10,6 +10,7 @@ import {
   toggleArchivedExpanded,
   togglePinnedCollapsed,
   toggleProjectCollapsed,
+  toggleProjectCollapsedWithAliases,
   toggleWorkspaceGroupCollapsed,
   toggleWorkspacesCollapsed,
 } from "@/stores/sidebar-collapsed-sections-store/state";
@@ -36,6 +37,15 @@ describe("sidebar collapsed projects transitions", () => {
 
     expect(Array.from(state.collapsedProjectKeys)).toEqual(["project-b"]);
     expect(Array.from(state.collapsedWorkspaceGroupKeys)).toEqual(["running"]);
+  });
+
+  it("uses a member alias as the same collapsed linked group and clears every alias", () => {
+    let state = emptyState();
+    state = toggleProjectCollapsed(state, "member-a");
+    state = toggleProjectCollapsedWithAliases(state, "group", ["member-a", "member-b"]);
+    expect(state.collapsedProjectKeys.size).toBe(0);
+    state = toggleProjectCollapsedWithAliases(state, "group", ["member-a"]);
+    expect(Array.from(state.collapsedProjectKeys)).toEqual(["group"]);
   });
 
   it("serializes collapsed project keys for preference storage", () => {

@@ -156,6 +156,35 @@ it("commits the authoritative snapshot before buffered project updates", () => {
   store.clearSession(serverId);
 });
 
+it("applies logical grouping fields from a project update", () => {
+  const serverId = "project-grouping-update";
+  const store = useSessionStore.getState();
+  store.initializeSession(serverId, null as unknown as DaemonClient);
+  const replica = new WorkspaceDirectoryReplica(serverId);
+  const base = {
+    projectId: "grouped",
+    projectDisplayName: "Grouped project",
+    projectRootPath: "/repo/grouped",
+    projectKind: "git" as const,
+  };
+
+  replica.commitSnapshot({ workspaces: new Map(), projects: new Map() }, []);
+  replica.applyDelta({
+    kind: "upsert",
+    project: { ...base, logicalGroupId: "lpg_group", logicalGroupRevision: 2 },
+  });
+  replica.applyDelta({
+    kind: "upsert",
+    project: { ...base, logicalGroupId: null, logicalGroupRevision: 3 },
+  });
+
+  expect(useSessionStore.getState().sessions[serverId]?.projects.get("grouped")).toMatchObject({
+    logicalGroupId: null,
+    logicalGroupRevision: 3,
+  });
+  store.clearSession(serverId);
+});
+
 it("preserves unchanged project identity when another project changes", () => {
   const serverId = "project-identity";
   const store = useSessionStore.getState();

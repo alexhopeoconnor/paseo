@@ -1,4 +1,5 @@
 import { AgentMessageSchema } from "./agent-message.js";
+import { LogicalProjectGroupIdSchema } from "./logical-project-groups.js";
 import { AgentQueueCollection } from "./sync/resources.js";
 import {
   DAEMON_PERMISSIONS,
@@ -561,6 +562,7 @@ const AgentCapabilityFlagsSchema: z.ZodType<AgentCapabilityFlags> = z
     supportsRewindFiles: z.boolean().optional().default(false),
     // COMPAT(rewind): added in v0.1.X, drop when floor >= v0.1.X.
     supportsRewindBoth: z.boolean().optional().default(false),
+    supportsActiveTurnSteering: z.boolean().optional(),
   })
   .catchall(z.boolean());
 
@@ -870,6 +872,26 @@ export const UploadedImageSchema = z.object({
   path: z.string(),
 });
 
+export const ExternalResourceAttachmentMetadataSchema = z.object({
+  provider: z.string(),
+  providerLabel: z.string(),
+  resourceType: z.string(),
+  id: z.string(),
+  identifier: z.string(),
+  title: z.string(),
+  url: z.string(),
+});
+
+/** Canonical history retains submitted text and its display metadata across reloads. */
+export const TimelineTextAttachmentSchema = z.object({
+  type: z.literal("text"),
+  mimeType: z.literal("text/plain"),
+  title: z.string().nullable().optional(),
+  text: z.string(),
+  contextKind: z.literal("chat_history").optional(),
+  externalResource: ExternalResourceAttachmentMetadataSchema.optional(),
+});
+
 // zod-aot 0.20.4 miscompiles this as a nested discriminated union by omitting
 // the inner tool_call branch from the generated outer dispatch.
 export const AgentTimelineItemPayloadSchema: z.ZodType<AgentTimelineItem, unknown> = z.union([
@@ -879,6 +901,9 @@ export const AgentTimelineItemPayloadSchema: z.ZodType<AgentTimelineItem, unknow
     messageId: z.string().optional(),
     clientMessageId: z.string().optional(),
     images: z.array(UploadedImageSchema).optional(),
+    // Optional and additive: daemons that retain sent attachments (pasted text) publish
+    // them here; older daemons omit the field and clients degrade to no pill.
+    attachments: z.array(TimelineTextAttachmentSchema).optional(),
   }),
   z.object({
     type: z.literal("assistant_message"),
@@ -1256,6 +1281,20 @@ export const ProjectRemoveRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const ProjectGroupingSetRequestSchema = z.object({
+  type: z.literal("project.grouping.set.request"),
+  requestId: z.string(),
+  projectId: z.string(),
+  // Null unlinks. An unlink must name the source group it expects to leave.
+  logicalGroupId: LogicalProjectGroupIdSchema.nullable(),
+  // COMPAT(logicalProjectGroups): added in v0.21.2; required for unlink at the store.
+  expectedLogicalGroupId: LogicalProjectGroupIdSchema.nullable().optional(),
+  expectedRevision: z.number().int().nonnegative(),
+  operationId: z.string().min(1).max(512),
+  mutationId: z.string().min(1).max(1024),
+  operationFingerprint: z.string().min(1).max(1024),
+});
+
 export const WorkspaceTitleSetRequestSchema = z.object({
   type: z.literal("workspace.title.set.request"),
   workspaceId: z.string(),
@@ -1428,29 +1467,12 @@ export const ForgeIssueAttachmentSchema = z.object({
   projectPath: z.string().optional(),
 });
 
-export const ExternalResourceAttachmentMetadataSchema = z.object({
-  provider: z.string(),
-  providerLabel: z.string(),
-  resourceType: z.string(),
-  id: z.string(),
-  identifier: z.string(),
-  title: z.string(),
-  url: z.string(),
-});
-
-export const TextAttachmentSchema = z
-  .object({
-    type: z.literal("text"),
-    mimeType: z.literal("text/plain"),
-    contextKind: z.string().optional(),
-    title: z.string().nullable().optional(),
-    text: z.string(),
-    externalResource: ExternalResourceAttachmentMetadataSchema.optional(),
-  })
-  .transform(({ contextKind, ...attachment }) => ({
-    ...attachment,
-    ...(contextKind === "chat_history" ? { contextKind } : {}),
-  }));
+export const TextAttachmentSchema = TimelineTextAttachmentSchema.extend({
+  contextKind: z.string().optional(),
+}).transform(({ contextKind, ...attachment }) => ({
+  ...attachment,
+  ...(contextKind === "chat_history" ? { contextKind } : {}),
+}));
 
 export const ReviewAttachmentContextLineSchema = z.object({
   oldLineNumber: z.number().int().positive().nullable(),
@@ -2660,6 +2682,16 @@ export const ProjectRemoveResponseSchema = z.object({
   payload: ProjectRemoveResponsePayloadSchema,
 });
 
+export const ProjectGroupingSetResponseSchema = z.object({
+  type: z.literal("project.grouping.set.response"),
+  payload: z.object({
+    requestId: z.string(),
+    status: z.enum(["applied", "conflict", "not_found"]),
+    logicalGroupId: LogicalProjectGroupIdSchema.nullable(),
+    revision: z.number().int().nonnegative(),
+  }),
+});
+
 export const WorkspaceTitleSetResponsePayloadSchema = z.object({
   requestId: z.string(),
   workspaceId: z.string(),
@@ -3458,6 +3490,7 @@ export const FileExplorerRequestSchema = z.object({
   requestId: z.string(),
   acceptBinary: z.boolean().optional(),
   maxBytes: z.number().int().positive().optional(),
+  ifRevision: z.string().optional(),
 });
 
 export const FileVersionSchema = z.discriminatedUnion("status", [
@@ -3997,6 +4030,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ProjectRenameRequestSchema,
   ProjectIconSetRequestSchema,
   ProjectRemoveRequestSchema,
+  ProjectGroupingSetRequestSchema,
   WorkspaceTitleSetRequestSchema,
   AgentMetadataUpdateRequestSchema,
   WorkspaceMetadataUpdateRequestSchema,
@@ -4424,6 +4458,8 @@ export const ServerInfoStatusPayloadSchema = z
         directorySync: z.boolean().optional(),
         // COMPAT(workspaceLabels): added in v0.5.0, remove after 2027-08-14.
         workspaceLabels: z.boolean().optional(),
+        // COMPAT(logicalProjectGroups): added in v0.21.2.
+        logicalProjectGroups: z.boolean().optional(),
         // COMPAT(archivedAgentsFilter): added in v0.21.0, remove gate after 2027-06-08.
         archivedAgentsFilter: z.boolean().optional(),
         terminalCollection: z.boolean().optional(),
@@ -5210,6 +5246,10 @@ export const WorkspaceProjectDescriptorPayloadSchema = z.object({
   projectId: z.string(),
   // COMPAT(projectKey): added in v0.2.4 on 2026-07-28; remove optional after 2027-01-28.
   projectKey: z.string().optional(),
+  // Explicit logical grouping override, separate from the derived projectKey.
+  // COMPAT(logicalProjectGroups): added in v0.21.2; old daemons omit it.
+  logicalGroupId: LogicalProjectGroupIdSchema.nullable().optional(),
+  logicalGroupRevision: z.number().int().nonnegative().optional(),
   projectDisplayName: z.string(),
   projectCustomName: z.string().nullable().optional(),
   // COMPAT(projectCustomIcon): added in v0.2.0, remove after 2027-01-20.
@@ -6518,6 +6558,11 @@ const CheckoutStatusCommonSchema = z.object({
   // pushRemote read it to offer a first push; newer clients read pushRemote instead. Absent from
   // daemons that predate it.
   firstPushRemote: z.string().nullable().optional(),
+  // Relative POSIX path from the repository worktree root (`repoRoot`) to `cwd`, resolved by the
+  // daemon with realpath awareness. "" at the worktree root (including through a directory symlink
+  // or Windows case variation), "packages/foo" in a subdirectory, and null when outside or not
+  // a git checkout. Absent from daemons that predate it.
+  worktreeRelativeCwd: z.string().nullable().optional(),
   forgeWeb: ForgeWebSchema.optional(),
 });
 
@@ -7314,6 +7359,12 @@ export const FileExplorerResponseSchema = z.object({
     file: FileExplorerFileSchema.nullable(),
     error: z.string().nullable(),
     requestId: z.string(),
+    notModified: z.boolean().optional(),
+    revision: z.string().optional(),
+    modifiedAt: z.string().optional(),
+    size: z.number().optional(),
+    mimeType: z.string().optional(),
+    kind: z.enum(["text", "image", "binary"]).optional(),
   }),
 });
 
@@ -8625,6 +8676,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ProjectRenameResponseSchema,
   ProjectIconSetResponseSchema,
   ProjectRemoveResponseSchema,
+  ProjectGroupingSetResponseSchema,
   WorkspaceTitleSetResponseSchema,
   AgentMetadataUpdateResponseSchema,
   WorkspaceMetadataUpdateResponseSchema,
@@ -9049,6 +9101,10 @@ export type ProjectIconSource = z.infer<typeof ProjectIconSourceSchema>;
 export type ProjectRenameRequest = z.infer<typeof ProjectRenameRequestSchema>;
 export type ProjectIconSetRequest = z.infer<typeof ProjectIconSetRequestSchema>;
 export type ProjectRemoveRequest = z.infer<typeof ProjectRemoveRequestSchema>;
+export type ProjectGroupingSetRequest = z.infer<typeof ProjectGroupingSetRequestSchema>;
+export type ProjectGroupingSetResponse = z.infer<typeof ProjectGroupingSetResponseSchema>;
+export type ProjectGroupingSetResponseMessage = ProjectGroupingSetResponse;
+export type ProjectGroupingSetResponsePayload = ProjectGroupingSetResponse["payload"];
 export type WorkspaceTitleSetRequest = z.infer<typeof WorkspaceTitleSetRequestSchema>;
 export type WorkspacePinSetRequest = z.infer<typeof WorkspacePinSetRequestSchema>;
 export type AgentMetadataUpdateRequest = z.infer<typeof AgentMetadataUpdateRequestSchema>;

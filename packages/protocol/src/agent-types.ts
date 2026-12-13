@@ -204,6 +204,7 @@ export interface AgentCapabilityFlags {
   supportsRewindConversation?: boolean;
   supportsRewindFiles?: boolean;
   supportsRewindBoth?: boolean;
+  supportsActiveTurnSteering?: boolean;
 }
 
 export interface AgentPersistenceHandle {
@@ -459,6 +460,8 @@ export type AgentTimelineItem =
       messageId?: string;
       clientMessageId?: string;
       images?: UploadedImage[];
+      /** Structured attachments the daemon retained for display, led by pasted text. */
+      attachments?: AgentAttachment[];
     }
   | { type: "assistant_message"; text: string; messageId?: string }
   | { type: "reasoning"; text: string }

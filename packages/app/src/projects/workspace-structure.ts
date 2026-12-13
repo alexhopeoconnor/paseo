@@ -9,10 +9,18 @@ export interface WorkspaceStructureHostPlacement {
   worktreeSupport: "supported" | "unsupported" | "unknown";
   customIconRevision?: string | null;
   iconRevision?: string;
+  logicalGroupId?: string | null;
+  logicalGroupRevision?: number;
 }
+
+export type ProjectGroupingSource = "logical" | "equivalence" | "placement";
 
 export interface WorkspaceStructureProject {
   viewKey: string;
+  /** Every member's stable automatic/placement key, used to preserve old filters/collapse. */
+  memberViewKeys?: string[];
+  groupingSource?: ProjectGroupingSource;
+  logicalGroupId?: string | null;
   projectKey: string | null;
   projectName: string;
   projectKind: WorkspaceDescriptor["projectKind"] | "unknown";
@@ -41,6 +49,9 @@ interface WorkspaceSortItem {
 
 interface ProjectDraft {
   viewKey: string;
+  memberViewKeys: Set<string>;
+  groupingSource: ProjectGroupingSource;
+  logicalGroupId: string | null;
   projectKey: string | null;
   projectName: string;
   hasCustomName: boolean;
@@ -48,6 +59,12 @@ interface ProjectDraft {
   iconWorkingDir: string;
   hosts: Map<string, WorkspaceStructureHostPlacement>;
   workspaces: WorkspaceSortItem[];
+}
+
+interface BaseProjectView {
+  viewKey: string;
+  memberViewKey: string;
+  groupingSource: Exclude<ProjectGroupingSource, "logical">;
 }
 
 /** The single app boundary that turns host-local projects into grouped display projects. */
@@ -76,10 +93,21 @@ export function buildWorkspaceStructureProjects(input: {
   );
 
   for (const { serverId, project } of projectEntries) {
-    const viewKey = addProjectToView({
-      byProject,
+    const base = resolveBaseProjectView({
       keyCountsByServer,
       allocatedViewKeys,
+      serverId,
+      project,
+    });
+    const viewKey = project.logicalGroupId
+      ? createProjectViewKey({ kind: "logical", logicalGroupId: project.logicalGroupId })
+      : base.viewKey;
+    allocatedViewKeys.add(viewKey);
+    addProjectToView({
+      byProject,
+      viewKey,
+      base,
+      logicalGroupId: project.logicalGroupId ?? null,
       serverId,
       project,
     });
@@ -104,6 +132,9 @@ export function buildWorkspaceStructureProjects(input: {
   return Array.from(byProject.values())
     .map((draft) => ({
       viewKey: draft.viewKey,
+      memberViewKeys: Array.from(draft.memberViewKeys),
+      groupingSource: draft.groupingSource,
+      logicalGroupId: draft.logicalGroupId,
       projectKey: draft.projectKey,
       projectName: draft.projectName,
       projectKind: draft.projectKind,
@@ -123,11 +154,17 @@ export function buildWorkspaceStructureProjects(input: {
 export function createProjectViewKey(
   identity:
     | { kind: "equivalence"; projectKey: string }
-    | { kind: "placement"; serverId: string; projectId: string },
+    | { kind: "placement"; serverId: string; projectId: string }
+    | { kind: "logical"; logicalGroupId: string },
 ): string {
-  return identity.kind === "equivalence"
-    ? identity.projectKey
-    : JSON.stringify([identity.serverId, identity.projectId]);
+  switch (identity.kind) {
+    case "equivalence":
+      return identity.projectKey;
+    case "placement":
+      return JSON.stringify([identity.serverId, identity.projectId]);
+    case "logical":
+      return JSON.stringify(["logical", identity.logicalGroupId]);
+  }
 }
 
 function allocatePlacementViewKey(
@@ -149,20 +186,41 @@ function allocatePlacementViewKey(
   }
 }
 
-function addProjectToView(input: {
-  byProject: Map<string, ProjectDraft>;
+function resolveBaseProjectView(input: {
   keyCountsByServer: Map<string, Map<string, number>>;
   allocatedViewKeys: Set<string>;
   serverId: string;
   project: ProjectDescriptor;
-}): string {
-  const { byProject, keyCountsByServer, serverId, project } = input;
+}): BaseProjectView {
+  const { keyCountsByServer, allocatedViewKeys, serverId, project } = input;
   const sharedKey = project.projectKey ?? null;
   const canUseSharedKey =
     sharedKey !== null && keyCountsByServer.get(serverId)?.get(sharedKey) === 1;
-  const viewKey = canUseSharedKey
-    ? createProjectViewKey({ kind: "equivalence", projectKey: sharedKey })
-    : allocatePlacementViewKey(input.allocatedViewKeys, serverId, project.projectId);
+  if (canUseSharedKey) {
+    return {
+      viewKey: createProjectViewKey({ kind: "equivalence", projectKey: sharedKey }),
+      memberViewKey: sharedKey,
+      groupingSource: "equivalence",
+    };
+  }
+  const placementKey = allocatePlacementViewKey(allocatedViewKeys, serverId, project.projectId);
+  return {
+    viewKey: placementKey,
+    memberViewKey: placementKey,
+    groupingSource: "placement",
+  };
+}
+
+function addProjectToView(input: {
+  byProject: Map<string, ProjectDraft>;
+  viewKey: string;
+  base: BaseProjectView;
+  logicalGroupId: string | null;
+  serverId: string;
+  project: ProjectDescriptor;
+}): void {
+  const { byProject, viewKey, base, logicalGroupId, serverId, project } = input;
+  const sharedKey = project.projectKey ?? null;
   const placement: WorkspaceStructureHostPlacement = {
     serverId,
     projectId: project.projectId,
@@ -170,12 +228,20 @@ function addProjectToView(input: {
     worktreeSupport: project.projectKind === "git" ? "supported" : "unsupported",
     customIconRevision: project.projectCustomIconRevision,
     iconRevision: project.projectIconRevision,
+    ...(project.logicalGroupId ? { logicalGroupId: project.logicalGroupId } : {}),
+    ...(project.logicalGroupRevision !== undefined
+      ? { logicalGroupRevision: project.logicalGroupRevision }
+      : {}),
   };
   const draft = byProject.get(viewKey);
   if (!draft) {
     byProject.set(viewKey, {
       viewKey,
-      projectKey: sharedKey,
+      memberViewKeys: new Set([base.memberViewKey]),
+      groupingSource: logicalGroupId ? "logical" : base.groupingSource,
+      logicalGroupId,
+      // An explicit logical group is not an automatic projectKey equivalence.
+      projectKey: logicalGroupId ? null : sharedKey,
       projectName:
         project.projectCustomName ??
         project.projectDisplayName ??
@@ -183,17 +249,22 @@ function addProjectToView(input: {
       hasCustomName: Boolean(project.projectCustomName),
       projectKind: project.projectKind,
       iconWorkingDir: project.projectRootPath,
-      hosts: new Map([[serverId, placement]]),
+      hosts: new Map([[`${serverId}:${project.projectId}`, placement]]),
       workspaces: [],
     });
   } else {
+    draft.memberViewKeys.add(base.memberViewKey);
+    if (logicalGroupId && !draft.logicalGroupId) {
+      draft.logicalGroupId = logicalGroupId;
+      draft.groupingSource = "logical";
+      draft.projectKey = null;
+    }
     if (project.projectCustomName && !draft.hasCustomName) {
       draft.projectName = project.projectCustomName;
       draft.hasCustomName = true;
     }
-    draft.hosts.set(serverId, placement);
+    draft.hosts.set(`${serverId}:${project.projectId}`, placement);
   }
-  return viewKey;
 }
 
 function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {

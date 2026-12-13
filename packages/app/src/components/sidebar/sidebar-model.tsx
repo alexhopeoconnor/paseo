@@ -204,6 +204,7 @@ export function SidebarModelProvider({
       resolveActiveProjectFilters(
         projectFilters,
         new Set(list.projects.map((project) => project.viewKey)),
+        new Map(list.projects.map((project) => [project.viewKey, project.memberViewKeys ?? []])),
       ),
     [projectFilters, list.projects],
   );

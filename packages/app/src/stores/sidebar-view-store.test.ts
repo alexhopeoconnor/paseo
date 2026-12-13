@@ -202,6 +202,15 @@ describe("sidebar view store", () => {
     expect(useSidebarViewStore.getState().projectFilters).toEqual([]);
   });
 
+  it("clears old member keys when a linked project is deselected", () => {
+    const store = useSidebarViewStore.getState();
+    useSidebarViewStore.setState({ projectFilters: ["member-a", "member-b"] });
+    store.setProjectFilter("group", true, ["member-a", "member-b"]);
+    expect(useSidebarViewStore.getState().projectFilters).toEqual([]);
+    store.setProjectFilter("group", false, ["member-a"]);
+    expect(useSidebarViewStore.getState().projectFilters).toEqual(["group"]);
+  });
+
   it("keeps the other facets when the project filter is cleared", () => {
     useSidebarViewStore.setState({
       groupMode: "status",

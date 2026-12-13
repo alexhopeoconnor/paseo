@@ -54,9 +54,19 @@ export function toggleProjectCollapsed(
   state: CollapsedProjectsState,
   projectKey: string,
 ): CollapsedProjectsState {
+  return toggleProjectCollapsedWithAliases(state, projectKey, []);
+}
+
+/** Toggle a grouped project, treating any former member key as the same collapsed row. */
+export function toggleProjectCollapsedWithAliases(
+  state: CollapsedProjectsState,
+  projectKey: string,
+  aliases: readonly string[],
+): CollapsedProjectsState {
+  const keys = [projectKey, ...aliases];
   const next = new Set(state.collapsedProjectKeys);
-  if (next.has(projectKey)) {
-    next.delete(projectKey);
+  if (keys.some((key) => next.has(key))) {
+    for (const key of keys) next.delete(key);
   } else {
     next.add(projectKey);
   }

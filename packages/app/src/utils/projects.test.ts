@@ -8,6 +8,7 @@ function descriptor(
   key: string,
   root: string,
   iconRevision?: string,
+  grouping?: { logicalGroupId: string; logicalGroupRevision: number },
 ): ProjectDescriptor {
   return {
     projectId: id,
@@ -17,6 +18,7 @@ function descriptor(
     projectIconRevision: iconRevision,
     projectRootPath: root,
     projectKind: "git",
+    ...grouping,
   };
 }
 
@@ -42,6 +44,46 @@ function workspace(id: string, projectId: string, root: string): WorkspaceDescri
 }
 
 describe("buildProjects", () => {
+  test("exposes explicit logical grouping and per-host revisions to settings", () => {
+    const result = buildProjects({
+      hosts: [
+        {
+          serverId: "host-a",
+          serverName: "Host A",
+          isOnline: true,
+          projects: [
+            descriptor("prj_a", "remote:github.com/acme/app", "/a", "rev-a", {
+              logicalGroupId: "lpg_one",
+              logicalGroupRevision: 3,
+            }),
+          ],
+          workspaces: [workspace("ws-a", "prj_a", "/a")],
+        },
+        {
+          serverId: "host-b",
+          serverName: "Host B",
+          isOnline: true,
+          projects: [
+            descriptor("prj_b", "remote:github.com/acme/other", "/b", "rev-b", {
+              logicalGroupId: "lpg_one",
+              logicalGroupRevision: 5,
+            }),
+          ],
+          workspaces: [workspace("ws-b", "prj_b", "/b")],
+        },
+      ],
+    });
+
+    expect(result.projects).toHaveLength(1);
+    expect(result.projects[0]).toMatchObject({
+      viewKey: createProjectViewKey({ kind: "logical", logicalGroupId: "lpg_one" }),
+      groupingSource: "logical",
+      logicalGroupId: "lpg_one",
+      hostCount: 2,
+    });
+    expect(result.projects[0]?.hosts.map((host) => host.logicalGroupRevision)).toEqual([3, 5]);
+  });
+
   test("uses the grouped project list while retaining each host project id", () => {
     const key = "remote:github.com/acme/app";
     const result = buildProjects({

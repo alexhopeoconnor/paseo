@@ -1,5 +1,9 @@
 import type { AgentLifecycleStatus } from "./agent-lifecycle.js";
-import type { AgentBackgroundWorkSummary, WorkspaceStateBucket } from "./messages.js";
+import type {
+  AgentArchiveOperation,
+  AgentBackgroundWorkSummary,
+  WorkspaceStateBucket,
+} from "./messages.js";
 
 export type { WorkspaceStateBucket };
 export type AgentAttentionReason = "finished" | "error" | "permission" | null | undefined;
@@ -91,6 +95,29 @@ export function deriveAgentStateBucket(input: AgentStateBucketInput): WorkspaceS
     return "attention";
   }
   return "done";
+}
+
+type WorkspaceAgentAttentionInput = Pick<AgentStateBucketInput, "status"> & {
+  archiveOperation?: AgentArchiveOperation | null;
+};
+
+// A closed agent retained for archive recovery need not have a conversation tab to visit.
+export function canMarkWorkspaceAgentUnread(agent: WorkspaceAgentAttentionInput): boolean {
+  return agent.status !== "closed" || !agent.archiveOperation;
+}
+
+export function deriveWorkspaceAgentStateBucket(
+  input: AgentStateBucketInput & WorkspaceAgentAttentionInput,
+): WorkspaceStateBucket {
+  const bucket = deriveAgentStateBucket(input);
+  if (
+    bucket === "attention" &&
+    input.attentionReason === "finished" &&
+    !canMarkWorkspaceAgentUnread(input)
+  ) {
+    return "done";
+  }
+  return bucket;
 }
 
 export function getWorkspaceStateBucketPriority(bucket: WorkspaceStateBucket): number {

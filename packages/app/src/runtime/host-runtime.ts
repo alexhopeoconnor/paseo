@@ -92,7 +92,11 @@ import {
   applyFailedStartupSettings,
   discardFailedStartupSettings,
 } from "@/composer/provider-switch";
-import { DirectorySync, type RefreshAgentDirectoryResult } from "@/runtime/directory-sync";
+import {
+  DirectorySync,
+  type RefreshAgentDirectoryResult,
+  type WorkspaceRouteLookupOutcome,
+} from "@/runtime/directory-sync";
 import { ReplicaCache } from "@/runtime/replica-cache";
 import type { ReplicaRowStore } from "@/runtime/replica-cache/row-store";
 import { createReplicaRowStore } from "@/runtime/replica-cache/row-store-factory";
@@ -3253,10 +3257,13 @@ export class HostRuntimeStore {
     await directory.prepareAgentRoute(agentId);
   }
 
-  async prepareWorkspaceRoute(serverId: string, workspaceId: string): Promise<void> {
+  async prepareWorkspaceRoute(
+    serverId: string,
+    workspaceId: string,
+  ): Promise<WorkspaceRouteLookupOutcome> {
     const directory = this.directorySyncByServer.get(serverId);
     if (!directory) throw new Error(`Unknown host runtime for serverId ${serverId}`);
-    await directory.prepareWorkspaceRoute(workspaceId);
+    return await directory.prepareWorkspaceRoute(workspaceId);
   }
 
   async prepareAgentTimeline(serverId: string, agentId: string): Promise<void> {

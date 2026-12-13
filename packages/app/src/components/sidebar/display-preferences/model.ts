@@ -48,6 +48,11 @@ export interface SidebarDisplayPreferences {
   /** Raw stored selection. For anything the user sees, use the model's resolved list instead. */
   projectFilters: readonly string[];
   toggleProjectFilter: (viewKey: string) => void;
+  setProjectFilter: (
+    viewKey: string,
+    selected: boolean,
+    memberViewKeys?: readonly string[],
+  ) => void;
   clearProjectFilters: () => void;
   labelFilter: SidebarLabelFilter;
   toggleLabelFilter: (name: string) => void;
@@ -74,6 +79,7 @@ export function useSidebarDisplayPreferences(): SidebarDisplayPreferences {
   const clearHostFilters = useSidebarViewStore((state) => state.clearHostFilters);
   const projectFilters = useSidebarViewStore((state) => state.projectFilters);
   const toggleProjectFilter = useSidebarViewStore((state) => state.toggleProjectFilter);
+  const setProjectFilter = useSidebarViewStore((state) => state.setProjectFilter);
   const clearProjectFilters = useSidebarViewStore((state) => state.clearProjectFilters);
   const labelFilter = useSidebarViewStore((state) => state.labelFilter);
   const toggleLabelFilter = useSidebarViewStore((state) => state.toggleLabelFilter);
@@ -166,6 +172,7 @@ export function useSidebarDisplayPreferences(): SidebarDisplayPreferences {
       clearHostFilters,
       projectFilters,
       toggleProjectFilter,
+      setProjectFilter,
       clearProjectFilters,
       labelFilter,
       toggleLabelFilter,
@@ -194,6 +201,7 @@ export function useSidebarDisplayPreferences(): SidebarDisplayPreferences {
       clearHostFilters,
       projectFilters,
       toggleProjectFilter,
+      setProjectFilter,
       clearProjectFilters,
       labelFilter,
       toggleLabelFilter,

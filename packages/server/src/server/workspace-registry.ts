@@ -1,5 +1,6 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { promises as fs } from "node:fs";
+import path from "node:path";
 
 import type { Logger } from "pino";
 import { z } from "zod";
@@ -7,6 +8,12 @@ import { z } from "zod";
 import { writeJsonFileAtomic } from "./atomic-file.js";
 import { applyRecordPatch } from "./record-patch.js";
 import { areEquivalentPaths } from "../utils/path.js";
+import {
+  FileBackedProjectGroupingStore,
+  type ProjectGroupingSetInput,
+  type ProjectGroupingSetResult,
+  type ProjectGroupingSnapshot,
+} from "./project-grouping-store.js";
 import {
   generateProjectId,
   type PersistedProjectKind,
@@ -159,6 +166,14 @@ export interface ProjectRegistry {
   ): Promise<PersistedProjectRecord | null>;
   archive(projectId: string, archivedAt: string): Promise<void>;
   remove(projectId: string): Promise<void>;
+  /** Atomic explicit logical-grouping mutation with bounded replay receipts. */
+  setProjectGrouping?(
+    input: ProjectGroupingSetInput & { timestamp?: string },
+  ): Promise<ProjectGroupingSetResult>;
+  /** Reads one sidecar grouping row, independent of the persisted project record. */
+  getProjectGrouping?(projectId: string): Promise<ProjectGroupingSnapshot | null>;
+  /** Reads every sidecar grouping row, independent of the persisted project records. */
+  listProjectGrouping?(): Promise<ReadonlyMap<string, ProjectGroupingSnapshot>>;
   /** Central lifecycle seam for daemon-global project observers. */
   subscribeToMutations?(listener: (mutation: ProjectMutation) => void | Promise<void>): () => void;
 }
@@ -408,6 +423,7 @@ export class FileBackedProjectRegistry
     return this.listAll();
   }
 
+  private readonly groupingStore: FileBackedProjectGroupingStore;
   private allocationQueue: Promise<void> = Promise.resolve();
   private readonly projectIdFactory: () => string;
   private readonly mutationListeners = new Set<
@@ -423,6 +439,7 @@ export class FileBackedProjectRegistry
     logger: Logger,
     options?: {
       projectIdFactory?: () => string;
+      projectGroupingFilePath?: string;
       writeRecords?: (
         filePath: string,
         records: readonly PersistedProjectRecord[],
@@ -438,6 +455,23 @@ export class FileBackedProjectRegistry
       writeRecords: options?.writeRecords,
     });
     this.projectIdFactory = options?.projectIdFactory ?? generateProjectId;
+    this.groupingStore = new FileBackedProjectGroupingStore(
+      options?.projectGroupingFilePath ?? path.join(path.dirname(filePath), "project-groups.json"),
+      logger,
+    );
+  }
+
+  override async initialize(): Promise<void> {
+    await super.initialize();
+    await this.groupingStore.initialize();
+  }
+
+  getProjectGrouping(projectId: string): Promise<ProjectGroupingSnapshot | null> {
+    return this.groupingStore.get(projectId);
+  }
+
+  listProjectGrouping(): Promise<ReadonlyMap<string, ProjectGroupingSnapshot>> {
+    return this.groupingStore.list();
   }
 
   async getOrCreateActiveByRoot(input: {
@@ -492,6 +526,32 @@ export class FileBackedProjectRegistry
     } finally {
       release();
     }
+  }
+
+  async setProjectGrouping(
+    input: ProjectGroupingSetInput & { timestamp?: string },
+  ): Promise<ProjectGroupingSetResult> {
+    const timestamp = input.timestamp ?? new Date().toISOString();
+    const activeProjectIds = new Set((await this.listActive()).map((project) => project.projectId));
+    const outcome = await this.groupingStore.apply(input, activeProjectIds, timestamp);
+    if (outcome.changed) {
+      const project = await this.get(input.projectId);
+      if (project && !project.archivedAt) {
+        try {
+          await this.notifyMutation({
+            kind: "upsert",
+            projectId: project.projectId,
+            project,
+          });
+        } catch (error) {
+          this.logger.warn(
+            { err: error, projectId: project.projectId },
+            "Project grouping mutation listener failed",
+          );
+        }
+      }
+    }
+    return outcome.result;
   }
 
   subscribeToMutations(

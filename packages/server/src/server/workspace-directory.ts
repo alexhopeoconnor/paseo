@@ -13,7 +13,7 @@ import type {
   WorkspaceDescriptorPayload,
 } from "./messages.js";
 import {
-  deriveAgentStateBucket,
+  deriveWorkspaceAgentStateBucket,
   getAgentWaitingOn,
   isAgentBusy,
   isAgentTurnRunning,
@@ -25,6 +25,7 @@ import { expandUserPath, isSameOrDescendantPath } from "./path-utils.js";
 import { CursorError } from "./pagination/cursor.js";
 import { SortablePager } from "./pagination/sortable-pager.js";
 import type { WorkspaceGitRuntimeSnapshot } from "./workspace-git-service.js";
+import type { ProjectGroupingSnapshot } from "./project-grouping-store.js";
 import {
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
@@ -107,6 +108,7 @@ export interface WorkspaceDirectoryDeps {
   logger: pino.Logger;
   projectRegistry: {
     list(): Promise<PersistedProjectRecord[]>;
+    listProjectGrouping?(): Promise<ReadonlyMap<string, ProjectGroupingSnapshot>>;
   };
   workspaceRegistry: {
     listActive(): Promise<PersistedWorkspaceRecord[]>;
@@ -724,8 +726,9 @@ export class WorkspaceDirectory {
         continue;
       }
       const bucket = isWorkspaceRoot
-        ? deriveAgentStateBucket({
+        ? deriveWorkspaceAgentStateBucket({
             status: agent.status,
+            archiveOperation: agent.archiveOperation,
             pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
             requiresAttention: agent.requiresAttention,
             attentionReason: agent.attentionReason ?? null,
@@ -875,8 +878,9 @@ export class WorkspaceDirectory {
   ): string | null {
     const agentTimestamps = contributingAgents
       .filter((agent) => {
-        const derived = deriveAgentStateBucket({
+        const derived = deriveWorkspaceAgentStateBucket({
           status: agent.status,
+          archiveOperation: agent.archiveOperation,
           pendingPermissionCount: agent.pendingPermissions?.length ?? 0,
           requiresAttention: agent.requiresAttention,
           attentionReason: agent.attentionReason ?? null,
@@ -910,16 +914,19 @@ export class WorkspaceDirectory {
   async listEmptyProjects(options?: {
     includeBackground?: boolean;
   }): Promise<WorkspaceProjectDescriptor[]> {
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
+    const [persistedWorkspaces, persistedProjects, grouping] = await Promise.all([
       this.deps.workspaceRegistry.listActive(),
       this.deps.projectRegistry.list(),
+      this.deps.projectRegistry.listProjectGrouping?.() ??
+        Promise.resolve(new Map<string, ProjectGroupingSnapshot>()),
     ]);
-    return this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, options);
+    return this.emptyProjectsFromRecords(persistedWorkspaces, persistedProjects, grouping, options);
   }
 
   private emptyProjectsFromRecords(
     persistedWorkspaces: PersistedWorkspaceRecord[],
     persistedProjects: PersistedProjectRecord[],
+    grouping: ReadonlyMap<string, ProjectGroupingSnapshot>,
     options?: { includeBackground?: boolean },
   ): WorkspaceProjectDescriptor[] {
     // A project whose only workspaces are hidden reads as empty to that caller.
@@ -937,15 +944,23 @@ export class WorkspaceDirectory {
       .filter(
         (project) => !project.archivedAt && !projectIdsWithActiveWorkspaces.has(project.projectId),
       )
-      .map((project) => ({
-        projectId: project.projectId,
-        projectKey: project.projectKey ?? undefined,
-        projectDisplayName: resolveProjectDisplayName(project),
-        projectCustomName: project.customName ?? null,
-        projectCustomIconRevision: project.customIconRevision ?? null,
-        projectRootPath: project.rootPath,
-        projectKind: project.kind,
-      }));
+      .map((project): WorkspaceProjectDescriptor => {
+        const descriptor: WorkspaceProjectDescriptor = {
+          projectId: project.projectId,
+          projectKey: project.projectKey ?? undefined,
+          projectDisplayName: resolveProjectDisplayName(project),
+          projectCustomName: project.customName ?? null,
+          projectCustomIconRevision: project.customIconRevision ?? null,
+          projectRootPath: project.rootPath,
+          projectKind: project.kind,
+        };
+        const current = grouping.get(project.projectId);
+        if (current && (current.logicalGroupId !== null || current.logicalGroupRevision > 0)) {
+          descriptor.logicalGroupId = current.logicalGroupId;
+          descriptor.logicalGroupRevision = current.logicalGroupRevision;
+        }
+        return descriptor;
+      });
   }
 
   async listObservationTargets(): Promise<
@@ -1181,15 +1196,18 @@ export class WorkspaceDirectory {
   }> {
     const filter = normalizeFetchWorkspacesFilter(request);
     const sort = this.pager.normalizeSort(request.sort);
-    const [persistedWorkspaces, persistedProjects] = await Promise.all([
+    const [persistedWorkspaces, persistedProjects, grouping] = await Promise.all([
       this.deps.workspaceRegistry.listActive(),
       this.deps.projectRegistry.list(),
+      this.deps.projectRegistry.listProjectGrouping?.() ??
+        Promise.resolve(new Map<string, ProjectGroupingSnapshot>()),
     ]);
     const limit = request.page?.limit ?? 200;
     const cursorToken = request.page?.cursor;
     const emptyProjects = this.resolveFetchEmptyProjects({
       persistedWorkspaces,
       persistedProjects,
+      grouping,
       filter,
       cursorToken,
     });
@@ -1255,14 +1273,20 @@ export class WorkspaceDirectory {
   private resolveFetchEmptyProjects(input: {
     persistedWorkspaces: PersistedWorkspaceRecord[];
     persistedProjects: PersistedProjectRecord[];
+    grouping: ReadonlyMap<string, ProjectGroupingSnapshot>;
     filter: FetchWorkspacesRequestFilter | undefined;
     cursorToken: string | undefined;
   }): WorkspaceProjectDescriptor[] {
     if (input.cursorToken) return [];
     const projectIdFilter = input.filter?.projectId?.trim();
-    return this.emptyProjectsFromRecords(input.persistedWorkspaces, input.persistedProjects, {
-      includeBackground: input.filter?.includeBackground,
-    }).filter((project) => !projectIdFilter || project.projectId === projectIdFilter);
+    return this.emptyProjectsFromRecords(
+      input.persistedWorkspaces,
+      input.persistedProjects,
+      input.grouping,
+      {
+        includeBackground: input.filter?.includeBackground,
+      },
+    ).filter((project) => !projectIdFilter || project.projectId === projectIdFilter);
   }
 
   private async listSortedFetchEntries(input: {

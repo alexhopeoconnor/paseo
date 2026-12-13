@@ -377,14 +377,30 @@ function LocalUserMessageImagePill({
   );
 }
 
+/** One-line collapsed preview of an attached text blob; the sheet holds the full content. */
+function textAttachmentPreview(text: string): string {
+  const firstLine =
+    text
+      .split("\n")
+      .find((line) => line.trim().length > 0)
+      ?.trim() ?? "";
+  return firstLine.length > 160 ? `${firstLine.slice(0, 160)}…` : firstLine;
+}
+
+function countTextCodePoints(text: string): number {
+  return Array.from(text).length;
+}
+
 function UserMessageTextPill({
   text,
   title,
+  characterCount,
   onOpen,
   children,
 }: {
   text: string;
   title: string;
+  characterCount: number;
   onOpen: (input: { text: string; title: string }) => void;
   children: ReactNode;
 }) {
@@ -393,7 +409,7 @@ function UserMessageTextPill({
     <AttachmentFrame
       testID="user-message-text-attachment"
       onPress={handlePress}
-      accessibilityLabel={`Open text attachment: ${title}`}
+      accessibilityLabel={`Text attachment: ${title}, ${characterCount.toLocaleString()} characters. Opens a read-only preview.`}
     >
       {children}
     </AttachmentFrame>
@@ -588,14 +604,20 @@ export const UserMessage = memo(function UserMessage({
                     />
                   );
                   if (attachment.type === "text") {
+                    const preview = textAttachmentPreview(attachment.text);
                     return (
                       <UserMessageTextPill
                         key={key}
                         text={attachment.text}
                         title={content.title}
+                        characterCount={countTextCodePoints(attachment.text)}
                         onOpen={handleOpenTextAttachment}
                       >
-                        {label}
+                        <AttachmentLabel
+                          icon={content.icon}
+                          title={content.title}
+                          subtitle={preview || content.subtitle}
+                        />
                       </UserMessageTextPill>
                     );
                   }

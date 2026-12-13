@@ -27,6 +27,7 @@ import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { Switch } from "@/components/ui/switch";
 import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
 import { ProjectEditSheet } from "@/components/project-edit-sheet";
+import { ProjectGroupingSection } from "@/components/project-grouping-section";
 import { Field, FormTextInput } from "@/components/ui/form-field";
 import { SettingsGroup } from "@/components/settings/headings/settings-group";
 import { SettingsSection } from "@/components/settings/headings/settings-section";
@@ -387,7 +388,14 @@ function ProjectSettingsBody({
       })}
 
       {!readQuery.isLoading && !isHostGone ? (
-        <ProjectDangerZone removing={isRemoving} onRemove={onRemoveProject} />
+        <>
+          <ProjectGroupingSection
+            key={`${selectedHost.serverId}:${selectedHost.projectId}`}
+            project={project}
+            selectedHost={selectedHost}
+          />
+          <ProjectDangerZone removing={isRemoving} onRemove={onRemoveProject} />
+        </>
       ) : null}
     </View>
   );

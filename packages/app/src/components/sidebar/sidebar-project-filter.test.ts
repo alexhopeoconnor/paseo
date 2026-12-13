@@ -56,6 +56,17 @@ describe("resolveActiveProjectFilters", () => {
     expect(resolveActiveProjectFilters(["alpha"], new Set(["beta"]))).toEqual([]);
     expect(resolveActiveProjectFilters(["alpha"], new Set())).toEqual([]);
   });
+
+  test("resolves a filter stored against a member to its linked group", () => {
+    const groupKey = JSON.stringify(["logical", "lpg_one"]);
+    expect(
+      resolveActiveProjectFilters(
+        ["member-a"],
+        new Set([groupKey]),
+        new Map([[groupKey, ["member-a", "member-b"]]]),
+      ),
+    ).toEqual([groupKey]);
+  });
 });
 
 describe("filterWorkspacesByProjects", () => {

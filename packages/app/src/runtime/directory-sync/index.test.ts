@@ -1,11 +1,11 @@
 import { DatabaseSync } from "node:sqlite";
-import { ReplicaCache } from "@/runtime/replica-cache";
+import { ReplicaCache, type CachedWorkspace } from "@/runtime/replica-cache";
 import {
   createSqliteReplicaRowStore,
   type ReplicaSqliteConnection,
   type SqliteValue,
 } from "@/runtime/replica-cache/row-store-sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   DaemonClient,
   WorkspaceLabelListPayload,
@@ -23,6 +23,10 @@ import {
 import { normalizeAgentSnapshot, projectAgentSnapshot } from "@/utils/agent-snapshots";
 import { deriveProjectPlacementFromCwd } from "@/utils/project-placement";
 import { selectWorkspaceDirectoryServerIds } from "@/stores/session-store-hooks/selectors";
+import {
+  clearWorkspaceArchivePending,
+  markWorkspaceArchivePending,
+} from "@/contexts/session-workspace-upserts";
 import { useWorkspaceLabels } from "@/workspace-labels";
 import type { DirectoryCheckpoint, DirectoryReplicaMutation } from "@/runtime/replica-cache";
 import {
@@ -51,6 +55,11 @@ class FakeDirectoryClient {
   fetchWorkspacesCalls = 0;
   observeWorkspacesCalls = 0;
   lastWorkspaceOptions: unknown;
+  fetchWorkspaceCalls = 0;
+  workspaceResult: WorkspaceFetchResult["entries"][number] | null = null;
+  workspaceLookupError: Error | null = null;
+  private pendingWorkspaceLookup: Promise<WorkspaceFetchResult["entries"][number] | null> | null =
+    null;
   listProjectsCalls = 0;
   lastProjectOptions: unknown;
   projectResult: ProjectListResult | null = null;
@@ -107,6 +116,14 @@ class FakeDirectoryClient {
     return complete;
   }
 
+  holdWorkspaceLookup(): (result: WorkspaceFetchResult["entries"][number] | null) => void {
+    let complete!: (result: WorkspaceFetchResult["entries"][number] | null) => void;
+    this.pendingWorkspaceLookup = new Promise((resolve) => {
+      complete = resolve;
+    });
+    return complete;
+  }
+
   holdAgentFetch(): (result: AgentFetchResult) => void {
     let complete!: (result: AgentFetchResult) => void;
     this.pendingAgentFetch = new Promise((resolve) => {
@@ -152,6 +169,20 @@ class FakeDirectoryClient {
       emptyProjects: [],
       pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
     };
+  }
+
+  async fetchWorkspace(
+    _workspaceId: string,
+    _options?: { requestId?: string; timeout?: number },
+  ): Promise<WorkspaceFetchResult["entries"][number] | null> {
+    this.fetchWorkspaceCalls += 1;
+    if (this.workspaceLookupError) throw this.workspaceLookupError;
+    if (this.pendingWorkspaceLookup) {
+      const pending = this.pendingWorkspaceLookup;
+      this.pendingWorkspaceLookup = null;
+      return pending;
+    }
+    return this.workspaceResult;
   }
 
   async listProjects(options?: unknown): Promise<ProjectListResult> {
@@ -2633,4 +2664,283 @@ it("applies workspace updates the host sent before a reply by the time the reply
   } finally {
     directory.dispose();
   }
+});
+
+describe("workspace route lookup", () => {
+  function initialize(serverId: string, client: FakeDirectoryClient) {
+    const store = useSessionStore.getState();
+    store.initializeSession(serverId, client as unknown as DaemonClient, 1);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: "test",
+      features: { discoveryQuery: true },
+    });
+  }
+
+  it("dedupes concurrent authoritative lookups and commits one workspace", async () => {
+    const serverId = "workspace-route-dedupe";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    const complete = client.holdWorkspaceLookup();
+    const first = directory.prepareWorkspaceRoute("ws-route-dedupe");
+    const second = directory.prepareWorkspaceRoute("ws-route-dedupe");
+    complete(createWorkspaceEntry("ws-route-dedupe"));
+    const [left, right] = await Promise.all([first, second]);
+    expect(left).toMatchObject({ kind: "found", source: "authoritative" });
+    expect(right).toMatchObject({ kind: "found", source: "authoritative" });
+    expect(client.fetchWorkspaceCalls).toBe(1);
+    expect(
+      useSessionStore.getState().sessions[serverId]?.workspaces.get("ws-route-dedupe")?.name,
+    ).toBe("ws-route-dedupe");
+    directory.dispose();
+  });
+
+  it("does not resurrect a workspace removed while its lookup is in flight", async () => {
+    const serverId = "workspace-route-removed";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    const complete = client.holdWorkspaceLookup();
+    const pending = directory.prepareWorkspaceRoute("ws-route-removed");
+    await vi.waitFor(() => expect(client.fetchWorkspaceCalls).toBe(1));
+    directory.removeWorkspace("ws-route-removed");
+    complete(createWorkspaceEntry("ws-route-removed"));
+    await expect(pending).resolves.toEqual({ kind: "missing" });
+    expect(useSessionStore.getState().sessions[serverId]?.workspaces.has("ws-route-removed")).toBe(
+      false,
+    );
+    directory.dispose();
+  });
+
+  it("reports an authoritative miss without inventing a workspace", async () => {
+    const serverId = "workspace-route-missing";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    await expect(directory.prepareWorkspaceRoute("ws-route-missing")).resolves.toEqual({
+      kind: "missing",
+    });
+    expect(client.fetchWorkspaceCalls).toBe(1);
+    directory.dispose();
+  });
+
+  it("uses the bounded legacy exact lookup when discoveryQuery is unavailable", async () => {
+    const serverId = "workspace-route-old-host-found";
+    const { client, directory } = createDirectory(serverId);
+    const store = useSessionStore.getState();
+    store.initializeSession(serverId, client as unknown as DaemonClient, 1);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: "test",
+      features: {},
+    });
+    const deliver = client.holdWorkspaceFetch();
+    deliver({
+      requestId: "legacy",
+      entries: [createWorkspaceEntry("ws-route-old-host-found")],
+      emptyProjects: [],
+      pageInfo: { hasMore: true, nextCursor: "another-page", prevCursor: null },
+    });
+    await expect(directory.prepareWorkspaceRoute("ws-route-old-host-found")).resolves.toMatchObject(
+      {
+        kind: "found",
+        source: "authoritative",
+      },
+    );
+    expect(client.fetchWorkspaceCalls).toBe(0);
+    expect(client.fetchWorkspacesCalls).toBe(1);
+    directory.dispose();
+  });
+
+  it("never reports a legacy lookup miss as a missing workspace", async () => {
+    const serverId = "workspace-route-old-host-missing";
+    const { client, directory } = createDirectory(serverId);
+    const store = useSessionStore.getState();
+    store.initializeSession(serverId, client as unknown as DaemonClient, 1);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: "test",
+      features: {},
+    });
+    await expect(directory.prepareWorkspaceRoute("ws-route-old-host-missing")).resolves.toEqual({
+      kind: "unsupported",
+    });
+    expect(client.fetchWorkspaceCalls).toBe(0);
+    expect(client.fetchWorkspacesCalls).toBe(1);
+    directory.dispose();
+  });
+
+  it("rejects an authoritative response that names a different workspace", async () => {
+    const serverId = "workspace-route-wrong-id";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    client.workspaceResult = createWorkspaceEntry("ws-other");
+    await expect(directory.prepareWorkspaceRoute("ws-route-wrong-id")).resolves.toEqual({
+      kind: "error",
+      error: "The host returned a different workspace than the route requested.",
+    });
+    expect(useSessionStore.getState().sessions[serverId]?.workspaces.has("ws-other")).toBe(false);
+    directory.dispose();
+  });
+
+  it("bounds removal tombstones so historical ids cannot accumulate", async () => {
+    const serverId = "workspace-route-tombstone-cap";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    for (let index = 0; index < 300; index += 1) {
+      directory.removeWorkspace(`ws-old-${index}`);
+    }
+    client.workspaceResult = createWorkspaceEntry("ws-old-0");
+    await expect(directory.prepareWorkspaceRoute("ws-old-0")).resolves.toMatchObject({
+      kind: "found",
+      source: "authoritative",
+    });
+    directory.dispose();
+  });
+
+  it("accepts an exact recreation after the client missed the corresponding upsert", async () => {
+    const serverId = "workspace-route-missed-recreation";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    directory.removeWorkspace("ws-recreated");
+    client.workspaceResult = createWorkspaceEntry("ws-recreated");
+    await expect(directory.prepareWorkspaceRoute("ws-recreated")).resolves.toMatchObject({
+      kind: "found",
+      source: "authoritative",
+    });
+    directory.dispose();
+  });
+
+  it("discards a reply after the directory was disposed", async () => {
+    const serverId = "workspace-route-disposed";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    const complete = client.holdWorkspaceLookup();
+    const pending = directory.prepareWorkspaceRoute("ws-disposed");
+    await vi.waitFor(() => expect(client.fetchWorkspaceCalls).toBe(1));
+    directory.dispose();
+    complete(createWorkspaceEntry("ws-disposed"));
+    await expect(pending).resolves.toEqual({ kind: "stale" });
+    expect(useSessionStore.getState().sessions[serverId]?.workspaces.has("ws-disposed")).toBe(
+      false,
+    );
+  });
+
+  it("allows a legitimate recreation after a removal", async () => {
+    const serverId = "workspace-route-recreated";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    directory.removeWorkspace("ws-recreated");
+    directory.acceptWorkspaces([
+      normalizeWorkspaceDescriptor(createWorkspaceEntry("ws-recreated")),
+    ]);
+    await expect(directory.prepareWorkspaceRoute("ws-recreated")).resolves.toMatchObject({
+      kind: "found",
+      source: "live",
+    });
+    expect(client.fetchWorkspaceCalls).toBe(0);
+    directory.dispose();
+  });
+
+  it("repairs a known agent's missing workspace with one exact lookup", async () => {
+    const serverId = "workspace-route-agent-repair";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    directory.acceptAgent({
+      ...createAgent(serverId, "agent-route-repair"),
+      workspaceId: "ws-agent-repair",
+    });
+    client.workspaceResult = createWorkspaceEntry("ws-agent-repair");
+    await directory.prepareAgentRoute("agent-route-repair");
+    expect(client.fetchWorkspaceCalls).toBe(1);
+    expect(useSessionStore.getState().sessions[serverId]?.workspaces.has("ws-agent-repair")).toBe(
+      true,
+    );
+    directory.dispose();
+  });
+
+  it("does not republish a cached workspace read across a reconnect", async () => {
+    const serverId = "workspace-route-cache-reconnect";
+    serverIds.add(serverId);
+    const client = new FakeDirectoryClient();
+    let resolveCache!: (value: CachedWorkspace | undefined) => void;
+    const cache = new Promise<CachedWorkspace | undefined>((resolve) => {
+      resolveCache = resolve;
+    });
+    const directory = new DirectorySync(
+      serverId,
+      {
+        markAgentLoading: () => undefined,
+        markAgentReady: () => undefined,
+        markAgentError: () => undefined,
+      },
+      {
+        readAgent: async () => undefined,
+        readWorkspace: async () => await cache,
+        readDirectory: async () => ({
+          agents: new Map(),
+          workspaces: new Map(),
+          projects: new Map(),
+        }),
+        commitDirectoryMutations: () => undefined,
+      },
+    );
+    directory.connectionChanged({
+      client: client as unknown as DaemonClient,
+      status: "online",
+      source: { clientGeneration: 1, connectionEpoch: 1 },
+    });
+    initialize(serverId, client);
+    const pending = directory.prepareWorkspaceRoute("ws-cache-reconnect");
+    directory.connectionChanged({
+      client: client as unknown as DaemonClient,
+      status: "online",
+      source: { clientGeneration: 1, connectionEpoch: 2 },
+    });
+    resolveCache({
+      workspace: normalizeWorkspaceDescriptor(createWorkspaceEntry("ws-cache-reconnect")),
+    });
+    await expect(pending).resolves.toEqual({ kind: "missing" });
+    expect(
+      useSessionStore.getState().sessions[serverId]?.workspaces.has("ws-cache-reconnect"),
+    ).toBe(false);
+    directory.dispose();
+  });
+
+  it("returns the bounded lookup error and offline outcome without caching them", async () => {
+    const serverId = "workspace-route-errors";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    client.workspaceLookupError = new Error("lookup failed");
+    await expect(directory.prepareWorkspaceRoute("ws-route-error")).resolves.toEqual({
+      kind: "error",
+      error: "lookup failed",
+    });
+    directory.connectionChanged({
+      client: null,
+      status: "offline",
+      source: { clientGeneration: 2, connectionEpoch: 2 },
+    });
+    await expect(directory.prepareWorkspaceRoute("ws-route-offline")).resolves.toEqual({
+      kind: "offline",
+    });
+    directory.dispose();
+  });
+
+  it("honors a locally pending archive instead of fetching a removed route back", async () => {
+    const serverId = "workspace-route-archive-pending";
+    const { client, directory } = createDirectory(serverId);
+    initialize(serverId, client);
+    markWorkspaceArchivePending({ serverId, workspaceId: "ws-route-archiving" });
+    try {
+      await expect(directory.prepareWorkspaceRoute("ws-route-archiving")).resolves.toEqual({
+        kind: "missing",
+      });
+      expect(client.fetchWorkspaceCalls).toBe(0);
+    } finally {
+      clearWorkspaceArchivePending({ serverId, workspaceId: "ws-route-archiving" });
+      directory.dispose();
+    }
+  });
 });

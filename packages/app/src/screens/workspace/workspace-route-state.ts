@@ -36,7 +36,13 @@ export type WorkspaceRouteState =
  */
 export type WorkspaceLoadingSource = "cache" | "connection" | "workspace";
 
-export function resolveWorkspaceRouteState(input: {
+export const WORKSPACE_LOOKUP_STALE_RETRY_LIMIT = 2;
+
+export function canRetryWorkspaceLookup(staleRetries: number): boolean {
+  return staleRetries < WORKSPACE_LOOKUP_STALE_RETRY_LIMIT;
+}
+
+interface WorkspaceRouteInput {
   hostName: string;
   connectionStatus: HostRuntimeConnectionStatus;
   lastError: string | null;
@@ -48,7 +54,16 @@ export function resolveWorkspaceRouteState(input: {
   recovery: WorkspaceRecoveryModel;
   /** The host has not yet said whether it holds this workspace archived. */
   isLookingUpArchive: boolean;
-}): WorkspaceRouteState {
+  /** A bounded authoritative lookup is in flight for a route the local directory did not have. */
+  isLookingUpWorkspace?: boolean;
+  /** The last authoritative lookup failed; retry is user- or reconnect-driven. */
+  workspaceLookupError?: string | null;
+  /** An older host cannot prove whether a route workspace exists by id. */
+  workspaceLookupUnsupported?: boolean;
+  workspaceLookupMissing?: boolean;
+}
+
+export function resolveWorkspaceRouteState(input: WorkspaceRouteInput): WorkspaceRouteState {
   const helloRejection = input.helloRejection ?? null;
   if (input.workspace) {
     if (input.connectionStatus === "online") {
@@ -86,12 +101,31 @@ export function resolveWorkspaceRouteState(input: {
     };
   }
 
-  if (!input.hasHydratedWorkspaces) {
+  return resolveOnlineWorkspaceRoute(input);
+}
+
+function resolveOnlineWorkspaceRoute(input: WorkspaceRouteInput): WorkspaceRouteState {
+  const lookupSettled =
+    input.workspaceLookupMissing || input.workspaceLookupError || input.workspaceLookupUnsupported;
+  if (!input.hasHydratedWorkspaces && !lookupSettled) {
     return { kind: "loading", hostName: input.hostName, waitingFor: "workspace" };
   }
   if (input.recovery.kind === "idle") {
+    if (input.isLookingUpWorkspace) {
+      return { kind: "loading", hostName: input.hostName, waitingFor: "workspace" };
+    }
+    if (input.workspaceLookupError) {
+      return {
+        kind: "recoveryInspectionFailed",
+        hostName: input.hostName,
+        error: input.workspaceLookupError,
+      };
+    }
     if (input.isLookingUpArchive) {
       return { kind: "loading", hostName: input.hostName, waitingFor: "workspace" };
+    }
+    if (input.workspaceLookupUnsupported) {
+      return { kind: "needsHostUpgrade", hostName: input.hostName };
     }
     return { kind: "missing", hostName: input.hostName };
   }

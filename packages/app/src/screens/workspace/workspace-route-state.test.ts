@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { WorkspaceDescriptor } from "@/stores/session-store";
 import type { WorkspaceRecoveryModel } from "@/workspace-recovery/model";
-import { resolveWorkspaceRouteState, type WorkspaceRouteState } from "./workspace-route-state";
+import {
+  canRetryWorkspaceLookup,
+  resolveWorkspaceRouteState,
+  WORKSPACE_LOOKUP_STALE_RETRY_LIMIT,
+  type WorkspaceRouteState,
+} from "./workspace-route-state";
 import {
   areAutoOpenAgentTabsReconciled,
   canSyncVisibleAgents,
@@ -36,6 +41,10 @@ function resolve(input: {
   hasHydratedWorkspaces?: boolean;
   hasRestoredCachedDirectory?: boolean;
   isLookingUpArchive?: boolean;
+  isLookingUpWorkspace?: boolean;
+  workspaceLookupError?: string | null;
+  workspaceLookupUnsupported?: boolean;
+  workspaceLookupMissing?: boolean;
   recovery?: WorkspaceRecoveryModel;
 }) {
   return resolveWorkspaceRouteState({
@@ -51,6 +60,10 @@ function resolve(input: {
     hasRestoredCachedDirectory: input.hasRestoredCachedDirectory ?? true,
     recovery: input.recovery ?? { kind: "checking" },
     isLookingUpArchive: input.isLookingUpArchive ?? false,
+    isLookingUpWorkspace: input.isLookingUpWorkspace ?? false,
+    workspaceLookupError: input.workspaceLookupError ?? null,
+    workspaceLookupUnsupported: input.workspaceLookupUnsupported ?? false,
+    workspaceLookupMissing: input.workspaceLookupMissing ?? false,
   });
 }
 
@@ -159,6 +172,74 @@ describe("resolveWorkspaceRouteState", () => {
       hostName: "Laptop",
       waitingFor: "workspace",
     });
+  });
+
+  it("keeps loading while a bounded authoritative lookup is in flight", () => {
+    expect(resolve({ recovery: { kind: "idle" }, isLookingUpWorkspace: true })).toEqual({
+      kind: "loading",
+      hostName: "Laptop",
+      waitingFor: "workspace",
+    });
+  });
+
+  it("surfaces an authoritative lookup failure for retry instead of claiming the workspace is missing", () => {
+    expect(
+      resolve({
+        recovery: { kind: "idle" },
+        workspaceLookupError: "Timed out waiting for fetch_workspace_response",
+      }),
+    ).toEqual({
+      kind: "recoveryInspectionFailed",
+      hostName: "Laptop",
+      error: "Timed out waiting for fetch_workspace_response",
+    });
+  });
+
+  it("reports a failed exact lookup while the broader directory refresh is unfinished", () => {
+    expect(
+      resolve({
+        hasHydratedWorkspaces: false,
+        recovery: { kind: "idle" },
+        workspaceLookupError: "host read failed",
+      }),
+    ).toMatchObject({
+      kind: "recoveryInspectionFailed",
+      error: "host read failed",
+    });
+  });
+
+  it("does not call an older host's lookup failure a missing workspace", () => {
+    expect(
+      resolve({
+        recovery: { kind: "idle" },
+        workspaceLookupUnsupported: true,
+      }),
+    ).toEqual({ kind: "needsHostUpgrade", hostName: "Laptop" });
+  });
+
+  it("keeps stale-lookup retry exhaustion retryable rather than showing missing", () => {
+    expect(canRetryWorkspaceLookup(0)).toBe(true);
+    expect(canRetryWorkspaceLookup(WORKSPACE_LOOKUP_STALE_RETRY_LIMIT - 1)).toBe(true);
+    expect(canRetryWorkspaceLookup(WORKSPACE_LOOKUP_STALE_RETRY_LIMIT)).toBe(false);
+    expect(
+      resolve({
+        recovery: { kind: "idle" },
+        workspaceLookupError: "The workspace changed repeatedly while it was being looked up.",
+      }),
+    ).toEqual({
+      kind: "recoveryInspectionFailed",
+      hostName: "Laptop",
+      error: "The workspace changed repeatedly while it was being looked up.",
+    });
+  });
+
+  it("lets an archived result win over a lookup failure", () => {
+    expect(
+      resolve({
+        recovery: recoverable,
+        workspaceLookupError: "lookup failed",
+      }),
+    ).toEqual({ kind: "archived", hostName: "Laptop", recovery: recoverable });
   });
 
   it("keeps an ordinary missing route distinct from an explicit recovery request", () => {

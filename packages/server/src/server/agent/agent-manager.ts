@@ -1,4 +1,8 @@
-import type { AgentArchiveOperation, ProviderRosterSnapshot } from "@getpaseo/protocol/messages";
+import type {
+  AgentArchiveOperation,
+  AgentAttachment,
+  ProviderRosterSnapshot,
+} from "@getpaseo/protocol/messages";
 import type {
   AttachedAgentTool,
   PluginSessionsRuntime,
@@ -81,7 +85,7 @@ import {
 } from "./agent-sdk-types.js";
 import { buildArchivedAgentRecord, type ArchivedStoredAgentRecord } from "./agent-archive.js";
 import type { JsonValue, ProviderOptions, UploadedImage } from "@getpaseo/protocol/agent-types";
-import { toStoredAgentRecord } from "./agent-projections.js";
+import { sessionCanSteer, toStoredAgentRecord } from "./agent-projections.js";
 import { sanitizeAgentMetrics, withModelMetric } from "./agent-metrics.js";
 import {
   applyProviderOptionsPatch,
@@ -154,6 +158,7 @@ import {
   parseAgentMessage,
   projectAgentMessages,
 } from "./agent-messages/index.js";
+import { promptTextAttachments, resolveRowAttachments } from "./prompt-attachments.js";
 import { isStaleProviderSessionError } from "./stale-provider-session-error.js";
 import { DefaultProviderExecutableNotFoundError } from "./provider-launch-config.js";
 import { AgentMcpTokenRegistry } from "./mcp-token-registry.js";
@@ -204,6 +209,7 @@ const STORED_AGENT_CAPABILITIES: AgentCapabilityFlags = {
   supportsRewindConversation: false,
   supportsRewindFiles: false,
   supportsRewindBoth: false,
+  supportsActiveTurnSteering: false,
 };
 
 type TimeoutResult = "completed" | "timed_out";
@@ -729,6 +735,8 @@ export interface AgentPromptSubmissionOptions extends AgentRunOptions {
   uploadedImages?: readonly UploadedImage[];
   /** Per-message uploaded images for multi-row queued batches so images never leak across rows. */
   uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
+  /** Per-message structured text attachments (pasted text) for flattened queued batches. */
+  attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>;
   /** Publish canonical prompt before turn_started and hold start settlement until published. */
   publishPromptBeforeTurnStart?: boolean;
 }
@@ -738,6 +746,8 @@ export interface AgentPromptSteerOptions extends AgentSteerOptions {
   uploadedImages?: readonly UploadedImage[];
   /** Per-message uploaded images for multi-row queued batches so images never leak across rows. */
   uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
+  /** Per-message structured text attachments (pasted text) for flattened queued batches. */
+  attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>;
   /** Publish canonical prompt before turn_started if steering falls back to replacing the turn. */
   publishPromptBeforeTurnStart?: boolean;
   /** Whether unavailable/rejected mid-turn steering may cancel and replace the running turn. */
@@ -757,15 +767,25 @@ function formatSubmittedTimelineItem(input: {
   clientMessageId: string;
   messageId: string | undefined;
   perMessageImages: ReadonlyMap<string, readonly UploadedImage[]> | undefined;
+  promptAttachments: readonly AgentAttachment[] | undefined;
+  perMessageAttachments: ReadonlyMap<string, readonly AgentAttachment[]> | undefined;
+  projectedRowCount: number;
 }): AgentTimelineItem {
   const { item, clientMessageId, messageId, perMessageImages } = input;
   if (item.type !== "user_message") return item;
   const rowClientMessageId = item.clientMessageId ?? messageId ?? clientMessageId;
   const rowImages = perMessageImages ? [...(perMessageImages.get(rowClientMessageId) ?? [])] : null;
+  const rowAttachments = resolveRowAttachments({
+    rowClientMessageId,
+    promptAttachments: input.promptAttachments,
+    perMessageAttachments: input.perMessageAttachments,
+    projectedRowCount: input.projectedRowCount,
+  });
   return {
     ...item,
     ...(messageId ? { messageId: item.clientMessageId ?? messageId } : {}),
     ...(rowImages && rowImages.length > 0 ? { images: rowImages } : {}),
+    ...(rowAttachments && rowAttachments.length > 0 ? { attachments: rowAttachments } : {}),
   };
 }
 
@@ -774,6 +794,7 @@ function toProviderRunOptions(options?: AgentPromptSubmissionOptions): AgentRunO
   const {
     uploadedImages: _,
     uploadedImagesByMessageId: _byMsg,
+    attachmentsByMessageId: _attachByMsg,
     publishPromptBeforeTurnStart: _publishBefore,
     ...providerOptions
   } = options;
@@ -785,6 +806,7 @@ function toProviderSteerOptions(options?: AgentPromptSteerOptions): AgentSteerOp
   const {
     uploadedImages: _,
     uploadedImagesByMessageId: _byMsg,
+    attachmentsByMessageId: _attachByMsg,
     publishPromptBeforeTurnStart: _publishBefore,
     allowReplace: _allowReplace,
     ...providerOptions
@@ -1614,7 +1636,12 @@ export class AgentManager {
   private readonly timedOutStopRuns = new WeakSet<object>();
   private readonly pendingSubmittedPrompts = new Map<
     string,
-    { displayText: string; providerPromptText: string }
+    {
+      displayText: string;
+      providerPromptText: string;
+      /** Structured text attachments the accepted prompt carried; echoed rows replay them. */
+      promptAttachments?: AgentAttachment[];
+    }
   >();
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
   private mcpBaseUrl: string | null;
@@ -2024,7 +2051,7 @@ export class AgentManager {
    * steerActiveTurn. A provider can still refuse one steer; the prompt then replaces the turn.
    */
   canSteer(agentId: string): boolean {
-    return Boolean(this.agents.get(agentId)?.session?.steerActiveTurn);
+    return sessionCanSteer(this.agents.get(agentId)?.session);
   }
 
   private reserveProviderSwitch(
@@ -6923,6 +6950,33 @@ export class AgentManager {
     await this.unarchiveSnapshot(matched.id);
   }
 
+  /**
+   * Replaces the prompt and tool policy kept for a closed agent, so its next open starts from them.
+   * A reload that fails after closing the old session leaves the agent closed with the config it had
+   * before the reload. A live agent is left alone: its config is the one its session runs with.
+   */
+  async rewriteClosedAgentConfig(options: {
+    agentId: string;
+    config: Pick<AgentSessionConfig, "systemPrompt" | "toolPolicy">;
+  }): Promise<void> {
+    const { agentId, config } = options;
+    await this.runLifecycleMutation(agentId, async () => {
+      if (this.agents.has(agentId)) return;
+      const registry = this.requireRegistry();
+      const record = await registry.get(agentId);
+      if (!record) return;
+      const { systemPrompt: _systemPrompt, toolPolicy: _toolPolicy, ...rest } = record.config ?? {};
+      await registry.upsert({
+        ...record,
+        config: {
+          ...rest,
+          ...(config.systemPrompt ? { systemPrompt: config.systemPrompt } : {}),
+          ...(config.toolPolicy ? { toolPolicy: structuredClone(config.toolPolicy) } : {}),
+        },
+      });
+    });
+  }
+
   async updateAgentMetadata(
     agentId: string,
     updates: {
@@ -7086,6 +7140,7 @@ export class AgentManager {
       await this.recordSubmittedPrompt(agent, prompt, options.clientMessageId, "accepted", {
         uploadedImages: options.uploadedImages,
         uploadedImagesByMessageId: options.uploadedImagesByMessageId,
+        attachmentsByMessageId: options.attachmentsByMessageId,
       });
       this.emitState(agent);
     }
@@ -7251,6 +7306,7 @@ export class AgentManager {
     this.pendingSubmittedPrompts.set(options.clientMessageId, {
       displayText: submittedPromptText(effectivePrompt),
       providerPromptText: renderProviderPromptText(effectivePrompt),
+      promptAttachments: promptTextAttachments(effectivePrompt),
     });
   }
 
@@ -7301,6 +7357,7 @@ export class AgentManager {
                 messageId: options.clientMessageId,
                 uploadedImages: options.uploadedImages,
                 uploadedImagesByMessageId: options.uploadedImagesByMessageId,
+                attachmentsByMessageId: options.attachmentsByMessageId,
               },
             );
           }
@@ -7344,6 +7401,7 @@ export class AgentManager {
               messageId: options.clientMessageId,
               uploadedImages: options.uploadedImages,
               uploadedImagesByMessageId: options.uploadedImagesByMessageId,
+              attachmentsByMessageId: options.attachmentsByMessageId,
             },
           );
         }
@@ -7687,6 +7745,7 @@ export class AgentManager {
         turnId,
         uploadedImages: options.uploadedImages,
         uploadedImagesByMessageId: options.uploadedImagesByMessageId,
+        attachmentsByMessageId: options.attachmentsByMessageId,
         providerMessageId: echoItem?.messageId,
         providerPromptText: echoItem ? echoItem.text : renderProviderPromptText(effectivePrompt),
       },
@@ -7732,6 +7791,7 @@ export class AgentManager {
         turnId,
         uploadedImages: options.uploadedImages,
         uploadedImagesByMessageId: options.uploadedImagesByMessageId,
+        attachmentsByMessageId: options.attachmentsByMessageId,
         providerMessageId: echoItem?.messageId,
         providerPromptText: echoItem ? echoItem.text : renderProviderPromptText(effectivePrompt),
       },
@@ -7879,6 +7939,7 @@ export class AgentManager {
           admission.providerMessageId,
           options?.uploadedImages,
           options?.uploadedImagesByMessageId,
+          options?.attachmentsByMessageId,
         );
       }
       return admission;
@@ -7926,6 +7987,7 @@ export class AgentManager {
               admission.providerMessageId,
               options?.uploadedImages,
               options?.uploadedImagesByMessageId,
+              options?.attachmentsByMessageId,
             );
           }
           return admission;
@@ -8119,6 +8181,7 @@ export class AgentManager {
     providerMessageId: string | undefined,
     uploadedImages?: readonly UploadedImage[],
     uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>,
+    attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>,
   ): Promise<void> {
     if (!clientMessageId) {
       return;
@@ -8128,6 +8191,7 @@ export class AgentManager {
       turnId: expectedTurnId,
       uploadedImages,
       uploadedImagesByMessageId,
+      attachmentsByMessageId,
       ...(providerMessageId ? { providerMessageId } : {}),
     });
     this.emitState(agent);
@@ -9510,7 +9574,10 @@ export class AgentManager {
       owner: options?.owner,
       launchEnv: options?.launchEnv,
       session,
-      capabilities: session.capabilities,
+      capabilities: {
+        ...session.capabilities,
+        supportsActiveTurnSteering: sessionCanSteer(session),
+      },
       config,
       // What the session opened with. Provider defaults edited later reach it when it next opens.
       effectiveOptions,
@@ -10818,10 +10885,15 @@ export class AgentManager {
       turnId?: string;
       uploadedImages?: readonly UploadedImage[];
       uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
+      attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>;
     },
   ): Promise<void> {
     const images = options?.uploadedImages ? [...options.uploadedImages] : [];
     const perMessageImages = options?.uploadedImagesByMessageId;
+    // Enveloping flattens queued batches into marked provider text, so a structured seed
+    // only exists for prompts that were not flattened. Each row takes its own message's
+    // attachments from the per-message map; a row never borrows another message's paste.
+    const promptAttachments = promptTextAttachments(prompt);
     const items = projectAgentMessages({
       type: "user_message",
       text: submittedPromptText(prompt),
@@ -10838,6 +10910,9 @@ export class AgentManager {
         clientMessageId,
         messageId: options?.messageId,
         perMessageImages,
+        promptAttachments,
+        perMessageAttachments: options?.attachmentsByMessageId,
+        projectedRowCount: items.length,
       });
       writes.push(
         this.recordSubmittedPromptItem(agent, submittedItem, {
@@ -10892,6 +10967,9 @@ export class AgentManager {
           ...item,
           text: pending ? pending.displayText : item.text,
           messageId: clientMessageId,
+          // A provider echo recorded before the canonical write replays the submitted
+          // text attachments so reload keeps the original pasted content.
+          ...(pending?.promptAttachments?.length ? { attachments: pending.promptAttachments } : {}),
         },
         {
           ...(providerMessageId ? { providerMessageId } : {}),
