@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ProjectGroupingError,
   type ProjectGroupInspectionResult,
@@ -6,7 +6,7 @@ import {
 import { ProjectGroupingPanel } from "@/components/project-grouping-panel";
 import { useProjects } from "@/hooks/use-projects";
 import { useHostFeature } from "@/runtime/host-features";
-import { useHosts } from "@/runtime/host-runtime";
+import { useHostRuntimeConnectionStatuses, useHosts } from "@/runtime/host-runtime";
 import type { ProjectHostEntry, ProjectSummary } from "@/utils/projects";
 import {
   createLogicalGroupId,
@@ -76,6 +76,31 @@ function useConfiguredHosts(selectedHost: ProjectHostEntry): GroupingPanelConfig
   }, [hosts, selectedHost.serverId, selectedHost.serverName]);
 }
 
+const emptyLists: ReadonlyMap<string, GroupingPanelListRead> = new Map();
+
+interface GroupingReads {
+  key: string;
+  inspection: ProjectGroupInspectionResult | null;
+  lists: ReadonlyMap<string, GroupingPanelListRead>;
+  error?: string;
+}
+
+async function readHostProjects(
+  serverId: string,
+): Promise<readonly [string, GroupingPanelListRead]> {
+  try {
+    const result = await listAppProjectGroupingProjects(serverId);
+    return [
+      serverId,
+      result.supported
+        ? { status: "ready", supported: true, projects: result.projects.map(toPanelProject) }
+        : { status: "unsupported" },
+    ];
+  } catch (cause) {
+    return [serverId, listReadFailure(cause)];
+  }
+}
+
 function useCachedProjects(projects: readonly ProjectSummary[]): GroupingPanelCachedProject[] {
   return useMemo(
     () =>
@@ -118,68 +143,54 @@ export function ProjectGroupingSection({
   const currentGroupId = selectedHost.logicalGroupId ?? project.logicalGroupId ?? null;
   const pendingGroupId = pending?.action === "link" ? pending.logicalGroupId : null;
   const activeGroupId = currentGroupId ?? pendingGroupId;
-
-  const [inspection, setInspection] = useState<ProjectGroupInspectionResult | null>(null);
-  const [listReads, setListReads] = useState<ReadonlyMap<string, GroupingPanelListRead>>(new Map());
-  const [readsLoading, setReadsLoading] = useState(false);
-  const [readsError, setReadsError] = useState<string | null>(null);
-  const readSequence = useRef(0);
-
-  const refreshReads = useCallback(async () => {
-    const sequence = ++readSequence.current;
-    if (!supported || serverIds.length === 0) {
-      setInspection(null);
-      setListReads(new Map());
-      setReadsLoading(false);
-      setReadsError(null);
-      return;
-    }
-    setReadsLoading(true);
-    setReadsError(null);
-    const inspectionPromise = activeGroupId
-      ? inspectAppProjectGroup({ logicalGroupId: activeGroupId, serverIds })
-      : Promise.resolve(null);
-    const listPromises = serverIds.map(async (serverId) => {
-      try {
-        const result = await listAppProjectGroupingProjects(serverId);
-        return [
+  const connectionStatuses = useHostRuntimeConnectionStatuses(serverIds);
+  // Other clients can change membership without changing the selected group.
+  // Only grouping and host changes invalidate these authoritative reads.
+  const readKey = useMemo(
+    () =>
+      JSON.stringify([
+        activeGroupId,
+        Array.from(connectionStatuses),
+        cachedProjects.map(({ serverId, projectId, logicalGroupId, logicalGroupRevision }) => [
           serverId,
-          result.supported
-            ? {
-                status: "ready" as const,
-                supported: true,
-                projects: result.projects.map(toPanelProject),
-              }
-            : { status: "unsupported" as const },
-        ] as const;
-      } catch (cause) {
-        return [serverId, listReadFailure(cause)] as const;
-      }
-    });
-    try {
-      const [nextInspection, entries] = await Promise.all([
-        inspectionPromise,
-        Promise.all(listPromises),
-      ]);
-      if (sequence !== readSequence.current) return;
-      setInspection(nextInspection);
-      setListReads(new Map(entries));
-    } catch (cause) {
-      if (sequence !== readSequence.current) return;
-      setInspection(null);
-      setListReads(new Map());
-      setReadsError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      if (sequence === readSequence.current) setReadsLoading(false);
-    }
-  }, [activeGroupId, serverIds, supported]);
+          projectId,
+          logicalGroupId,
+          logicalGroupRevision,
+        ]),
+      ]),
+    [activeGroupId, cachedProjects, connectionStatuses],
+  );
+  const [reads, setReads] = useState<GroupingReads | null>(null);
+  const currentReads = supported && reads?.key === readKey ? reads : null;
+  const currentInspection = currentReads?.inspection ?? null;
+  const listReads = currentReads?.lists ?? emptyLists;
+  const readsError = currentReads?.error ?? null;
+  const readsLoading = supported && serverIds.length > 0 && !currentReads;
 
   useEffect(() => {
-    void refreshReads();
+    if (!supported || serverIds.length === 0) return;
+    let cancelled = false;
+    async function load() {
+      try {
+        const [inspection, entries] = await Promise.all([
+          activeGroupId
+            ? inspectAppProjectGroup({ logicalGroupId: activeGroupId, serverIds })
+            : null,
+          Promise.all(serverIds.map(readHostProjects)),
+        ]);
+        if (!cancelled) setReads({ key: readKey, inspection, lists: new Map(entries) });
+      } catch (cause) {
+        if (!cancelled) {
+          const error = cause instanceof Error ? cause.message : String(cause);
+          setReads({ key: readKey, inspection: null, lists: emptyLists, error });
+        }
+      }
+    }
+    void load();
     return () => {
-      readSequence.current += 1;
+      cancelled = true;
     };
-  }, [refreshReads]);
+  }, [activeGroupId, readKey, serverIds, supported]);
 
   const selectedHostTarget = useMemo(() => {
     const read = listReads.get(selectedHost.serverId);
@@ -204,11 +215,18 @@ export function ProjectGroupingSection({
         groupId: activeGroupId,
         selectedHost: selectedHostTarget,
         hosts: configuredHosts,
-        inspection,
+        inspection: currentInspection,
         lists: listReads,
         cachedProjects,
       }),
-    [activeGroupId, cachedProjects, configuredHosts, inspection, listReads, selectedHostTarget],
+    [
+      activeGroupId,
+      cachedProjects,
+      configuredHosts,
+      currentInspection,
+      listReads,
+      selectedHostTarget,
+    ],
   );
 
   const [result, setResult] = useState<AppProjectGroupingResult | null>(null);
@@ -216,10 +234,10 @@ export function ProjectGroupingSection({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!pending || readsLoading || !inspection) return;
+    if (!pending || readsLoading || !currentInspection) return;
     if (activeGroupId !== pending.logicalGroupId) return;
     const complete = pending.members.every((member) => {
-      const host = inspection.results.find((entry) => entry.serverId === member.serverId);
+      const host = currentInspection.results.find((entry) => entry.serverId === member.serverId);
       if (!host) return false;
       if (pending.action === "link") {
         return host.status === "confirmed" && host.projectId === member.projectId;
@@ -233,7 +251,7 @@ export function ProjectGroupingSection({
       setResult(null);
       forget(pending.operationId);
     }
-  }, [activeGroupId, forget, inspection, pending, readsLoading]);
+  }, [activeGroupId, currentInspection, forget, pending, readsLoading]);
 
   const execute = useCallback(
     async (input: {
@@ -272,7 +290,6 @@ export function ProjectGroupingSection({
           });
         }
         void refetch();
-        void refreshReads();
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
         setError(message);
@@ -300,12 +317,11 @@ export function ProjectGroupingSection({
             updatedAt: Date.now(),
           });
         }
-        void refreshReads();
       } finally {
         setBusy(false);
       }
     },
-    [busy, forget, refetch, refreshReads, remember],
+    [busy, forget, refetch, remember],
   );
 
   const linkSelected = useCallback(
@@ -367,7 +383,7 @@ export function ProjectGroupingSection({
     <ProjectGroupingPanel
       supported={supported}
       loading={readsLoading}
-      currentGroupId={activeGroupId}
+      currentGroupId={selectedHostIsMember(model.members, selectedHost) ? activeGroupId : null}
       canUnlink={Boolean(currentGroupId)}
       model={model}
       pending={pending}
