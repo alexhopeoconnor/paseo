@@ -1991,9 +1991,6 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
 
     const handleSendMessage = useCallback(() => {
       const liveValue = textInputRef.current?.getText() ?? valueRef.current;
-      if (!preserveHeightOnSubmit) {
-        updateLiveTextPresence("");
-      }
       sendMessageImpl({
         value: liveValue,
         attachments,
@@ -2019,7 +2016,6 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       preserveHeightOnSubmit,
       isFullscreen,
       onSubmitFullscreenExit,
-      updateLiveTextPresence,
       exitFullscreen,
     ]);
 

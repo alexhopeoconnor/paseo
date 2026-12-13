@@ -1,5 +1,9 @@
-import { indexedDB as fakeIndexedDb, IDBKeyRange as FakeIDBKeyRange } from "fake-indexeddb";
-import { describe, expect, it } from "vitest";
+import {
+  indexedDB as fakeIndexedDb,
+  IDBDatabase as FakeIDBDatabase,
+  IDBKeyRange as FakeIDBKeyRange,
+} from "fake-indexeddb";
+import { describe, expect, it, vi } from "vitest";
 import type { ComposerAttachment } from "@/attachments/types";
 import {
   collectRecoveryAttachmentIds,
@@ -11,6 +15,7 @@ import {
   createUnavailableSubmissionRecoveryStore,
   getSubmissionRecoveryInspectionState,
   hasEquivalentOriginalDraftSnapshot,
+  SubmissionRecoveryDatabaseBlockedError,
   type SubmissionRecoveryRecord,
 } from "./workspace-draft-submission-recovery";
 
@@ -1251,6 +1256,77 @@ describe("submission recovery store", () => {
     const retained = await store.listRetainedPage({ limit: 50 });
     expect(retained.records).toEqual([active]);
     expect(retained.nextAfterId).toBeNull();
+  });
+
+  it("shares a blocked v2 upgrade and recovers when the old window closes", async () => {
+    const databaseName = `blocked-upgrade-${sequence++}`;
+    const original = createRecord();
+    const legacy = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = fakeIndexedDb.open(databaseName, 2);
+      request.addEventListener("upgradeneeded", () => {
+        request.result.createObjectStore("submissions", { keyPath: "id" }).put(original);
+      });
+      request.addEventListener("success", () => resolve(request.result));
+      request.addEventListener("error", () => reject(request.error));
+    });
+    const store = createIndexedDbSubmissionRecoveryStore({ databaseName });
+    const open = vi.spyOn(fakeIndexedDb, "open");
+    try {
+      await expect(store.inspectOwner(ownerScope(original))).rejects.toThrow(/blocked/i);
+      const next = createRecord();
+      const retries = Promise.allSettled([store.listUnreadable(), store.putIfAbsent(next)]);
+      expect(open).toHaveBeenCalledTimes(1);
+      for (const result of await retries) {
+        expect(result).toMatchObject({
+          status: "rejected",
+          reason: expect.any(SubmissionRecoveryDatabaseBlockedError),
+        });
+      }
+      const [upgrade] = open.mock.results;
+      if (upgrade?.type !== "return") throw new Error("Expected the pending upgrade request");
+      const request = upgrade.value;
+      const upgraded = new Promise<void>((resolve, reject) => {
+        request.addEventListener("success", () => resolve());
+        request.addEventListener("error", () => reject(request.error));
+      });
+      legacy.close();
+      await upgraded;
+      expect((await store.inspectOwner(ownerScope(original))).records).toEqual([original]);
+      await expect(store.putIfAbsent(next)).resolves.toEqual(next);
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      legacy.close();
+      open.mockRestore();
+    }
+  });
+
+  it("shares a cold inventory failure and retries the inventory once for concurrent readers", async () => {
+    const store = createIndexedDbSubmissionRecoveryStore({
+      databaseName: `inventory-${sequence++}`,
+    });
+    const record = createRecord();
+    await store.putIfAbsent(record);
+    const transactions = vi.spyOn(FakeIDBDatabase.prototype, "transaction");
+    const read = () =>
+      Promise.allSettled([store.listUnreadable(), store.inspectOwner(ownerScope(record))]);
+    try {
+      const error = new DOMException("Inventory transaction failed", "AbortError");
+      transactions.mockImplementationOnce(() => {
+        throw error;
+      });
+      expect(await read()).toEqual([
+        { status: "rejected", reason: error },
+        { status: "rejected", reason: error },
+      ]);
+      expect(await read()).toEqual([
+        { status: "fulfilled", value: [] },
+        { status: "fulfilled", value: { records: [record], unreadable: [] } },
+      ]);
+      await store.listUnreadable();
+      expect(transactions.mock.calls.filter(([, mode]) => mode === "readwrite")).toHaveLength(2);
+    } finally {
+      transactions.mockRestore();
+    }
   });
 
   it("closes on a version change and retries a failed older-version reopen", async () => {

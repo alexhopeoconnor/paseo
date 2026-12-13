@@ -154,6 +154,7 @@ import { __setAttachmentStoreForTests } from "@/attachments/store";
 import type { ComposerTextSource } from "@/composer/text-source";
 import {
   __setSubmissionRecoveryStoreForTests,
+  createIndexedDbSubmissionRecoveryStore,
   createSubmissionRecoveryRecord,
   type SubmissionRecoveryInspection,
   type SubmissionRecoveryLease,
@@ -3231,6 +3232,228 @@ describe("Composer submission lifecycle", () => {
     expect(
       composer.container.querySelectorAll('[data-testid="composer-submission-needs-review"]'),
     ).toHaveLength(0);
+  });
+
+  it("rechecks a failed recovery read before reserving an unbound send", async () => {
+    const onPut = vi.fn();
+    const onSubmit = vi.fn(async () => undefined);
+    const store = createRecoveryStore({ putGate: Promise.resolve(), onPut });
+    const inspect = store.inspectOwner.bind(store);
+    let blocked = true;
+    vi.spyOn(store, "inspectOwner").mockImplementation((scope, options) => {
+      if (blocked) return Promise.reject(new Error("recovery database upgrade blocked"));
+      return inspect(scope, options);
+    });
+    __setSubmissionRecoveryStoreForTests(store);
+    const draftKey = "test:retry-failed-recovery-read";
+    const text = "Keep this message until recovery is readable";
+    const expectedWarning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const composer = mountComposer();
+      composer.render({
+        agentId: "agent-a",
+        source: createTextSource(""),
+        persistedDraftKey: draftKey,
+        onSubmit,
+      });
+      await vi.waitFor(async () => {
+        await settleReact();
+        expect(
+          composer.container
+            .querySelector('[data-testid="composer-root"]')
+            ?.getAttribute("data-submission-recovery-state"),
+        ).toBe("error");
+      });
+      replaceInputText(composer.container, text);
+      act(() => useDraftStore.getState().flushDraftText(draftKey));
+      await settleReact();
+      expect(composer.container.querySelector("textarea")?.value).toBe(text);
+      act(() => submitButton(composer.container).click());
+      await settleReact();
+      expect(onPut).not.toHaveBeenCalled();
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(composer.container.textContent).toContain("Could not check previous submissions");
+      expect(submitButton(composer.container).getAttribute("aria-disabled")).not.toBe("true");
+      expect(composer.container.querySelector("textarea")?.value).toBe(text);
+
+      blocked = false;
+      act(() => submitButton(composer.container).click());
+      await vi.waitFor(async () => {
+        await settleReact();
+        expect(onSubmit).toHaveBeenCalledTimes(1);
+      });
+      expect(onPut).toHaveBeenCalledTimes(1);
+    } finally {
+      expectedWarning.mockRestore();
+    }
+  });
+
+  it("keeps pending checkpoint inspection out of the attachment tray while preserving typed text", async () => {
+    const draftKey = "test:pending-checkpoint-inspection";
+    const checkpointId = "pending-checkpoint";
+    const onPut = vi.fn();
+    const onClaim = vi.fn();
+    const onSubmit = vi.fn(async () => undefined);
+    useDraftStore.getState().saveDraftInput({
+      draftKey,
+      draft: { text: "previous draft", attachments: [] },
+    });
+    const snapshot = useDraftStore.getState().getDraftSubmissionSnapshot(draftKey);
+    if (!snapshot) throw new Error("Expected active draft snapshot");
+    const record = createSubmissionRecoveryRecord({
+      id: checkpointId,
+      clientMessageId: checkpointId,
+      draftOccurrenceKey: snapshot.draftOccurrenceKey,
+      submission: {
+        kind: "workspace_create",
+        serverId: "server",
+        agentId: "agent-a",
+        workspaceId: "workspace",
+        draftId: "agent-a",
+        cwd: "/repo",
+        text: "previous draft",
+        attachments: [],
+      },
+      originalDraft: {
+        ownerKey: "server:agent-a",
+        text: "previous draft",
+        attachments: [],
+        selection: { start: 0, end: 0 },
+      },
+    });
+    const bound = useDraftStore.getState().bindDraftSubmissionCheckpoint({
+      draftKey,
+      expectedVersion: snapshot.version,
+      submissionCheckpointId: checkpointId,
+    });
+    if (!bound) throw new Error("Expected checkpoint binding");
+    const store = createRecoveryStore({
+      putGate: Promise.resolve(),
+      onPut,
+      onClaim,
+      initialRecords: [record],
+    });
+    const inspect = store.inspectOwner.bind(store);
+    const gate = createDeferred<void>();
+    vi.spyOn(store, "inspectOwner").mockImplementation(async (scope, options) => {
+      await gate.promise;
+      return inspect(scope, options);
+    });
+    __setSubmissionRecoveryStoreForTests(store);
+    const composer = mountComposer();
+    const inspectionState = () =>
+      composer.container
+        .querySelector('[data-testid="composer-root"]')
+        ?.getAttribute("data-submission-recovery-state");
+    try {
+      composer.render({
+        agentId: "agent-a",
+        source: createTextSource(""),
+        persistedDraftKey: draftKey,
+        onSubmit,
+      });
+      await settleReact();
+      expect(inspectionState()).toBe("loading");
+      expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBe(checkpointId);
+      expect(composer.container.querySelector("textarea")?.value).toBe("previous draft");
+      expect(composer.container.textContent).not.toContain("Checking the previous submission");
+      replaceInputText(composer.container, "test");
+      act(() => useDraftStore.getState().flushDraftText(draftKey));
+      await act(async () => gate.resolve());
+      await waitForReact(() => inspectionState() === "ready");
+      expect(composer.container.querySelector("textarea")?.value).toBe("test");
+      expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe("test");
+      expect(await store.get(checkpointId)).toEqual(record);
+      expect(
+        composer.container.querySelectorAll('[data-testid="composer-submission-needs-review"]'),
+      ).toHaveLength(1);
+      expect(onPut).not.toHaveBeenCalled();
+      expect(onClaim).not.toHaveBeenCalled();
+      expect(onSubmit).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => gate.resolve());
+    }
+  });
+
+  it("explains a blocked browser database upgrade and sends once after the old connection closes", async () => {
+    const databaseName = "test-composer-blocked-upgrade";
+    const legacy = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(databaseName, 2);
+      request.addEventListener("upgradeneeded", () => {
+        request.result.createObjectStore("submissions", { keyPath: "id" });
+      });
+      request.addEventListener("success", () => resolve(request.result));
+      request.addEventListener("error", () => reject(request.error));
+    });
+    // Keep the real v2 handle open, as an older Paseo document does on versionchange.
+    const store = createIndexedDbSubmissionRecoveryStore({ databaseName });
+    const reserve = vi.spyOn(store, "putIfAbsent");
+    __setSubmissionRecoveryStoreForTests(store);
+    const draftKey = "test:browser-blocked-upgrade";
+    const text = "Send after refreshing the older window";
+    const onSubmit = vi.fn(async () => undefined);
+    const composer = mountComposer();
+    const expectedWarning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      composer.render({
+        agentId: "agent-a",
+        source: createTextSource(""),
+        persistedDraftKey: draftKey,
+        onSubmit,
+      });
+      await vi.waitFor(async () => {
+        await settleReact();
+        expect(
+          composer.container
+            .querySelector('[data-testid="composer-root"]')
+            ?.getAttribute("data-submission-recovery-state"),
+        ).toBe("error");
+      });
+      replaceInputText(composer.container, text);
+      act(() => useDraftStore.getState().flushDraftText(draftKey));
+      await settleReact();
+      expect(composer.container.querySelector("textarea")?.value).toBe(text);
+      act(() => submitButton(composer.container).click());
+      await settleReact();
+      expect(composer.container.textContent).toContain("Refresh your other Paseo windows");
+      act(() => submitButton(composer.container).click());
+      await settleReact();
+      expect(composer.container.querySelector("textarea")?.value).toBe(text);
+      expect(submitButton(composer.container).getAttribute("aria-disabled")).not.toBe("true");
+      expect(reserve).not.toHaveBeenCalled();
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      legacy.close();
+      // This read queues behind the pending native upgrade, without requesting another version.
+      const version = await new Promise<number>((resolve, reject) => {
+        const request = indexedDB.open(databaseName);
+        request.addEventListener("success", () => {
+          resolve(request.result.version);
+          request.result.close();
+        });
+        request.addEventListener("error", () => reject(request.error));
+      });
+      expect(version).toBe(4);
+      act(() => submitButton(composer.container).click());
+      await vi.waitFor(async () => {
+        await settleReact();
+        expect(onSubmit).toHaveBeenCalledTimes(1);
+      });
+      expect(reserve).toHaveBeenCalledTimes(1);
+      await vi.waitFor(async () => {
+        await settleReact();
+        expect(useDraftStore.getState().drafts[draftKey]?.lifecycle).toBe("sent");
+      });
+    } finally {
+      disposeComposer(composer);
+      legacy.close();
+      expectedWarning.mockRestore();
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.deleteDatabase(databaseName);
+        request.addEventListener("success", () => resolve());
+        request.addEventListener("error", () => reject(request.error));
+      });
+    }
   });
 
   it("keeps a bound draft blocked when recovery inspection fails", async () => {

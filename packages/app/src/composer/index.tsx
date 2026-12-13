@@ -197,6 +197,7 @@ import { flushDraftPersistStorageOrThrow, useDraftStore } from "@/stores/draft-s
 import {
   getSubmissionRecoveryStore,
   getSubmissionRecoveryInspectionState,
+  SubmissionRecoveryDatabaseBlockedError,
   type SubmissionRecoveryRecord,
 } from "@/stores/workspace-draft-submission-recovery";
 import {
@@ -1066,7 +1067,7 @@ interface RenderAttachmentTrayArgs {
   failedFiles: FailedFileAttachment[];
   reviewableSubmissions: SubmissionRecoveryRecord[];
   historicalSubmissionCount: number;
-  unresolvedSubmissionCheckpoint: "checking" | "unavailable" | null;
+  hasUnresolvedSubmissionCheckpoint: boolean;
   isComposerLocked: boolean;
   handleOpenAttachment: (attachment: ComposerAttachment) => void;
   handleRemoveAttachment: (index: number) => void;
@@ -1148,32 +1149,6 @@ function ReviewableSubmissionAttachment({
   );
 }
 
-function UnresolvedSubmissionCheckpointAttachment({
-  state,
-  onInspectAgain,
-  onStartFresh,
-}: {
-  state: "checking" | "unavailable";
-  onInspectAgain: () => void;
-  onStartFresh: () => void;
-}) {
-  if (state === "checking") {
-    return (
-      <AttachmentLabel
-        icon={filePillIcon}
-        title="Checking the previous submission"
-        subtitle="Reading its saved status"
-      />
-    );
-  }
-  return (
-    <UnresolvedSubmissionCheckpointNotice
-      onInspectAgain={onInspectAgain}
-      onStartFresh={onStartFresh}
-    />
-  );
-}
-
 function UnresolvedSubmissionCheckpointNotice({
   onInspectAgain,
   onStartFresh,
@@ -1200,7 +1175,7 @@ function UnresolvedSubmissionCheckpointNotice({
 function renderSubmissionRecoveryAttachments(input: {
   reviewableSubmissions: readonly SubmissionRecoveryRecord[];
   historicalSubmissionCount: number;
-  unresolvedSubmissionCheckpoint: "checking" | "unavailable" | null;
+  hasUnresolvedSubmissionCheckpoint: boolean;
   handleInspectSubmission: (record: SubmissionRecoveryRecord) => void;
   handleOpenSubmissionHistory: () => void;
   handleStartFresh: () => void;
@@ -1209,7 +1184,7 @@ function renderSubmissionRecoveryAttachments(input: {
   const {
     reviewableSubmissions,
     historicalSubmissionCount,
-    unresolvedSubmissionCheckpoint,
+    hasUnresolvedSubmissionCheckpoint,
     handleInspectSubmission,
   } = input;
   return [
@@ -1234,11 +1209,10 @@ function renderSubmissionRecoveryAttachments(input: {
           </Button>,
         ]
       : []),
-    ...(unresolvedSubmissionCheckpoint
+    ...(hasUnresolvedSubmissionCheckpoint
       ? [
-          <UnresolvedSubmissionCheckpointAttachment
+          <UnresolvedSubmissionCheckpointNotice
             key="submission-checkpoint-unresolved"
-            state={unresolvedSubmissionCheckpoint}
             onStartFresh={input.handleStartFresh}
             onInspectAgain={input.handleInspectAgain}
           />,
@@ -1255,7 +1229,7 @@ function renderAttachmentTray(args: RenderAttachmentTrayArgs): ReactElement | nu
     failedFiles,
     reviewableSubmissions,
     historicalSubmissionCount,
-    unresolvedSubmissionCheckpoint,
+    hasUnresolvedSubmissionCheckpoint,
     isComposerLocked,
     handleOpenAttachment,
     handleRemoveAttachment,
@@ -1273,7 +1247,7 @@ function renderAttachmentTray(args: RenderAttachmentTrayArgs): ReactElement | nu
     failedFiles.length === 0 &&
     reviewableSubmissions.length === 0 &&
     historicalSubmissionCount === 0 &&
-    !unresolvedSubmissionCheckpoint
+    !hasUnresolvedSubmissionCheckpoint
   ) {
     return null;
   }
@@ -1311,7 +1285,7 @@ function renderAttachmentTray(args: RenderAttachmentTrayArgs): ReactElement | nu
       {renderSubmissionRecoveryAttachments({
         reviewableSubmissions,
         historicalSubmissionCount,
-        unresolvedSubmissionCheckpoint,
+        hasUnresolvedSubmissionCheckpoint,
         handleInspectSubmission,
         handleOpenSubmissionHistory,
         handleStartFresh,
@@ -2460,18 +2434,15 @@ function ComposerContentImpl({
       }),
     [composerOwner, submissionRecoveryRecords, submissionSnapshot],
   );
-  const unresolvedSubmissionCheckpoint = useMemo<"checking" | "unavailable" | null>(() => {
-    if (!submissionSnapshot?.submissionCheckpointId) return null;
-    if (isExecutingSubmissionCheckpoint) return null;
-    if (recoveryInspectionState === "loading") return "checking";
-    if (
+  const hasUnresolvedSubmissionCheckpoint = useMemo(() => {
+    if (!submissionSnapshot?.submissionCheckpointId) return false;
+    if (isExecutingSubmissionCheckpoint) return false;
+    if (recoveryInspectionState === "loading") return false;
+    return (
       recoveryInspectionState === "error" ||
       !boundSubmissionRecovery ||
       boundSubmissionRecovery.state === "retired"
-    ) {
-      return "unavailable";
-    }
-    return null;
+    );
   }, [
     boundSubmissionRecovery,
     isExecutingSubmissionCheckpoint,
@@ -3103,11 +3074,13 @@ function ComposerContentImpl({
             !hasCurrentWorkspaceAttachmentSnapshot()
           )
             return null;
-          if (!inspection) {
+          if ("error" in inspection) {
             restoreFullscreenForRecoveryBlock();
-            setSendError(
-              "Could not check previous submissions. Your draft is still in the composer. Try again.",
-            );
+            const message =
+              inspection.error instanceof SubmissionRecoveryDatabaseBlockedError
+                ? "Another Paseo window is preventing saved submissions from being checked. Refresh your other Paseo windows, then try again. Your draft is still here."
+                : "Could not check previous submissions. Your draft is still in the composer. Try again.";
+            setSendError(message);
             return null;
           }
           return { inspectionState: "ready" as const, records: inspection.records };
@@ -5031,7 +5004,7 @@ function ComposerContentImpl({
         failedFiles: failedFilesForCurrentOwner,
         reviewableSubmissions,
         historicalSubmissionCount: historicalSubmissions.length,
-        unresolvedSubmissionCheckpoint,
+        hasUnresolvedSubmissionCheckpoint,
         isComposerLocked,
         handleOpenAttachment,
         handleRemoveAttachment,
@@ -5067,7 +5040,7 @@ function ComposerContentImpl({
       failedFilesForCurrentOwner,
       reviewableSubmissions,
       historicalSubmissions,
-      unresolvedSubmissionCheckpoint,
+      hasUnresolvedSubmissionCheckpoint,
       t,
     ],
   );
@@ -5079,7 +5052,7 @@ function ComposerContentImpl({
     const recoveryAttachments = renderSubmissionRecoveryAttachments({
       reviewableSubmissions,
       historicalSubmissionCount: historicalSubmissions.length,
-      unresolvedSubmissionCheckpoint,
+      hasUnresolvedSubmissionCheckpoint,
       handleInspectSubmission,
       handleOpenSubmissionHistory,
       handleInspectAgain: refreshReviewableSubmissions,
@@ -5098,7 +5071,7 @@ function ComposerContentImpl({
     historicalSubmissions.length,
     refreshReviewableSubmissions,
     reviewableSubmissions,
-    unresolvedSubmissionCheckpoint,
+    hasUnresolvedSubmissionCheckpoint,
   ]);
 
   const autocompleteConfiguration = useMemo(

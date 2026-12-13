@@ -55,12 +55,14 @@ export function useSubmissionRecovery({
     (snapshot: DraftSubmissionSnapshot | null) => {
       if (!snapshot) return null;
       if (
-        state !== "loading" &&
+        state === "ready" &&
         (boundCheckpointId ?? null) === (snapshot.submissionCheckpointId ?? null) &&
         boundDraftOccurrenceKey === snapshot.draftOccurrenceKey
       )
         return null;
-      return read(snapshot.submissionCheckpointId, snapshot.draftOccurrenceKey).catch(() => null);
+      return read(snapshot.submissionCheckpointId, snapshot.draftOccurrenceKey).catch(
+        (error: unknown) => ({ error }),
+      );
     },
     [boundCheckpointId, boundDraftOccurrenceKey, read, state],
   );

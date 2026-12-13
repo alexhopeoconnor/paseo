@@ -22,6 +22,13 @@ const QUARANTINE_OWNER_INDEX = "by_owner_scope";
 const NATIVE_STORAGE_KEY = "@paseo:composer-submission-recovery:v1";
 const RETAINED_PAGE_SIZE = 200;
 
+export class SubmissionRecoveryDatabaseBlockedError extends Error {
+  constructor() {
+    super("Submission recovery database upgrade is blocked by another open connection.");
+    this.name = "SubmissionRecoveryDatabaseBlockedError";
+  }
+}
+
 export type SubmissionRecoveryState =
   | "queued"
   | "dispatching"
@@ -800,42 +807,6 @@ function upgradeRecoveryDatabase(transaction: IDBTransaction, oldVersion: number
   }
 }
 
-function openDatabase(databaseName: string, onVersionChange: () => void): Promise<IDBDatabase> {
-  if (!globalThis.indexedDB) {
-    return Promise.reject(new Error("IndexedDB is unavailable in this runtime."));
-  }
-  return new Promise((resolve, reject) => {
-    const request = globalThis.indexedDB.open(databaseName, DATABASE_VERSION);
-    let blocked = false;
-    request.addEventListener("upgradeneeded", (event) => {
-      const transaction = request.transaction;
-      if (!transaction) return;
-      upgradeRecoveryDatabase(transaction, event.oldVersion);
-    });
-    request.addEventListener("success", () => {
-      if (blocked) {
-        // The blocked error already settled the promise. Never leak a late
-        // success into a handle no caller can close.
-        request.result.close();
-        return;
-      }
-      const database = request.result;
-      database.addEventListener("versionchange", () => {
-        database.close();
-        onVersionChange();
-      });
-      resolve(database);
-    });
-    request.addEventListener("error", () =>
-      reject(request.error ?? new Error("Failed to open submission recovery IndexedDB.")),
-    );
-    request.addEventListener("blocked", () => {
-      blocked = true;
-      reject(new Error("Submission recovery IndexedDB open was blocked."));
-    });
-  });
-}
-
 function staleDispatchRecord(
   record: SubmissionRecoveryRecord,
   now: number,
@@ -1126,11 +1097,8 @@ async function putRecoveryRecord(
   await requestResult(stores.quarantine.delete(record.id));
 }
 
-async function scanUnreadableRecords(
-  stores: RecoveryTransactionStores,
-): Promise<QuarantinedRecoveryRecord[]> {
+async function scanUnreadableRecords(stores: RecoveryTransactionStores): Promise<void> {
   const values = await requestResult<unknown[]>(stores.submissions.getAll());
-  const unreadable: QuarantinedRecoveryRecord[] = [];
   for (const value of values) {
     const id =
       typeof (value as { id?: unknown } | null)?.id === "string"
@@ -1146,10 +1114,8 @@ async function scanUnreadableRecords(
       ...classified.unreadable,
       ...(scope ? { ownerScope: createSubmissionRecoveryOwnerScope(scope) } : {}),
     };
-    unreadable.push(entry);
     await requestResult(stores.quarantine.put(entry));
   }
-  return unreadable;
 }
 
 async function readRetainedPageIds(
@@ -1187,29 +1153,50 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
 }): SubmissionRecoveryStore {
   const databaseName = input?.databaseName ?? DATABASE_NAME;
   let opening: Promise<IDBDatabase> | null = null;
-  let unreadableChecked = false;
+  const inventories = new WeakMap<IDBDatabase, Promise<void>>();
 
-  const database = async () => {
-    opening ??= openDatabase(databaseName, () => {
-      opening = null;
-      unreadableChecked = false;
+  async function database(): Promise<IDBDatabase> {
+    if (opening) return opening;
+    if (!globalThis.indexedDB) throw new Error("IndexedDB is unavailable in this runtime.");
+    const request = globalThis.indexedDB.open(databaseName, DATABASE_VERSION);
+    opening = new Promise((resolve, reject) => {
+      request.addEventListener("upgradeneeded", (event) => {
+        if (request.transaction) upgradeRecoveryDatabase(request.transaction, event.oldVersion);
+      });
+      request.addEventListener("blocked", () => {
+        // IndexedDB keeps this request pending. Share its rejection until the native open settles.
+        reject(new SubmissionRecoveryDatabaseBlockedError());
+      });
+      request.addEventListener("error", () => {
+        opening = null;
+        reject(request.error ?? new Error("Failed to open submission recovery IndexedDB."));
+      });
+      request.addEventListener("success", () => {
+        const db = request.result;
+        db.addEventListener("versionchange", () => {
+          db.close();
+          opening = null;
+        });
+        opening = Promise.resolve(db);
+        resolve(db);
+      });
     });
-    try {
-      return await opening;
-    } catch (error) {
-      opening = null;
-      throw error;
-    }
-  };
+    return opening;
+  }
 
-  const ensureUnreadableInventory = async (): Promise<void> => {
-    if (unreadableChecked) return;
+  async function databaseWithUnreadableInventory(): Promise<IDBDatabase> {
     const db = await database();
-    await runTransaction(db, "readwrite", async (stores) => {
-      await scanUnreadableRecords(stores);
-    });
-    unreadableChecked = true;
-  };
+    let inventory = inventories.get(db);
+    if (!inventory) {
+      inventory = runTransaction(db, "readwrite", scanUnreadableRecords).catch((error) => {
+        inventories.delete(db);
+        throw error;
+      });
+      inventories.set(db, inventory);
+    }
+    await inventory;
+    return db;
+  }
 
   return {
     async putIfAbsent(record) {
@@ -1244,8 +1231,7 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
     },
 
     async inspectOwner(scope, options) {
-      await ensureUnreadableInventory();
-      const db = await database();
+      const db = await databaseWithUnreadableInventory();
       return await runTransaction(db, "readonly", async (stores) => {
         const records = new Map<string, SubmissionRecoveryRecord>();
         const stateIndex = stores.submissions.index(SERVER_AGENT_STATE_INDEX);
@@ -1318,8 +1304,7 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
     },
 
     async listUnreadable() {
-      await ensureUnreadableInventory();
-      const db = await database();
+      const db = await databaseWithUnreadableInventory();
       return await runTransaction(db, "readonly", async (stores) => {
         const rows = await requestResult<QuarantinedRecoveryRecord[]>(stores.quarantine.getAll());
         return rows.map(({ id, schemaVersion, reason }) => ({ id, schemaVersion, reason }));
