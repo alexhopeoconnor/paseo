@@ -21,7 +21,12 @@ beforeEach(() => {
 });
 
 const SERVER_ID = "srv-archive-hook";
-const WORKSPACE_ID = "ws-archive-1";
+// An accepted archive retains its workspace until the undo window expires.
+// Give each confirmation scenario a separate workspace, even within one host.
+let workspaceId: string;
+beforeEach(({ task }) => {
+  workspaceId = `ws-archive-${task.id}`;
+});
 
 function makeHost(): HostProfile {
   const now = "2026-12-10T00:00:00.000Z";
@@ -44,7 +49,7 @@ function makeWorkspace(input: {
   return {
     createdAt: null,
     lastUserMessageAt: null,
-    id: WORKSPACE_ID,
+    id: workspaceId,
     projectId: "prj-1",
     projectDisplayName: "paseo",
     projectRootPath: "/repo/paseo",
@@ -90,7 +95,7 @@ function makeAgent(input: { id: string; status?: Agent["status"]; turn?: TurnLiv
     persistence: null,
     title: null,
     cwd: "/repo/paseo/ws-1",
-    workspaceId: WORKSPACE_ID,
+    workspaceId,
     model: null,
     parentAgentId: null,
     labels: {},
@@ -115,7 +120,7 @@ afterEach(() => {
     act(() => entry.root.unmount());
     entry.container.remove();
   }
-  clearWorkspaceArchivePending({ serverId: SERVER_ID, workspaceId: WORKSPACE_ID });
+  clearWorkspaceArchivePending({ serverId: SERVER_ID, workspaceId });
   act(() => {
     const runtime = getHostRuntimeStore() as unknown as {
       setHostsAndSync: (hosts: HostProfile[]) => void;
@@ -134,7 +139,7 @@ async function mountArchiveHook(input: {
 }) {
   const archiveWorkspace = vi.fn(async () => ({
     requestId: "req-1",
-    workspaceId: WORKSPACE_ID,
+    workspaceId,
     archivedAt: "2026-12-10T00:00:00.000Z",
     error: null,
   }));
@@ -201,7 +206,7 @@ async function mountArchiveHook(input: {
   function Harness() {
     const controller = useWorkspaceArchive({
       serverId: SERVER_ID,
-      workspaceId: WORKSPACE_ID,
+      workspaceId,
       workspaceKind: input.workspaceKind,
       workspaceDirectory: workspace.workspaceDirectory,
       name: workspace.name,

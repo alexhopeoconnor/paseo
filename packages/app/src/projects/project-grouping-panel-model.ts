@@ -44,6 +44,7 @@ export interface GroupingPanelCachedProject {
 }
 
 export interface GroupingPanelMember {
+  workspaceCount?: number | "loading" | "unavailable";
   key: string;
   serverId: string;
   projectId: string;
@@ -63,6 +64,7 @@ export interface GroupingPanelIssue {
 }
 
 export interface GroupingPanelCandidate {
+  suggested?: boolean;
   key: string;
   serverId: string;
   projectId: string;
@@ -280,6 +282,8 @@ function buildCandidates(
   inspectionByServer: ReadonlyMap<string, { status: ProjectGroupInspectionStatus }>,
 ): GroupingPanelCandidate[] {
   const candidates: GroupingPanelCandidate[] = [];
+  const normalize = (name: string) => name.toLowerCase().replace(/[\s_-]/g, "");
+  const selectedName = normalize(input.selectedHost.projectName);
   for (const [serverId, read] of input.lists) {
     if (read.status !== "ready" || !read.supported) continue;
     if (serverId === input.selectedHost.serverId) continue;
@@ -290,7 +294,12 @@ function buildCandidates(
     }
     for (const project of read.projects) {
       if (input.groupId && project.logicalGroupId === input.groupId) continue;
+      const suggested =
+        (input.selectedHost.projectRootPath !== "" &&
+          project.projectRootPath === input.selectedHost.projectRootPath) ||
+        (selectedName !== "" && normalize(projectNameOf(project)) === selectedName);
       candidates.push({
+        ...(suggested ? { suggested: true } : {}),
         key: identityKey(serverId, project.projectId),
         serverId,
         projectId: project.projectId,
@@ -308,6 +317,7 @@ function buildCandidates(
   }
   return candidates.sort(
     (left, right) =>
+      Number(!!right.suggested) - Number(!!left.suggested) ||
       left.hostName.localeCompare(right.hostName) ||
       left.projectName.localeCompare(right.projectName) ||
       left.projectRootPath.localeCompare(right.projectRootPath),

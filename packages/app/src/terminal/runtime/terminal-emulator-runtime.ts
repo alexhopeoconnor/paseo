@@ -33,7 +33,7 @@ import {
 import { isFindShortcut, type FindShortcutPlatform } from "@/pane-find/find-shortcut";
 import { isMacUserAgent } from "@/utils/mac-user-agent";
 import { resolveTerminalFontFamily, resolveTerminalFontSize } from "./terminal-font";
-import { imageExtension, readTerminalFile, type TerminalFile } from "../file-paste";
+import { readTerminalFile, type TerminalFile } from "../file-paste";
 
 export type TerminalOutputData = Uint8Array;
 
@@ -210,21 +210,6 @@ const browserClipboard: TerminalClipboard = {
   writeText: (text) => getBrowserClipboard()?.writeText(text) ?? rejectUnavailableClipboard(),
 };
 
-async function readClipboardImage(clipboard: TerminalClipboard): Promise<TerminalFile | null> {
-  for (const item of await clipboard.read()) {
-    const mimeType = item.types.find((type) => type.startsWith("image/"));
-    if (mimeType) {
-      const blob = await item.getType(mimeType);
-      return {
-        fileName: `clipboard.${imageExtension(mimeType)}`,
-        mimeType,
-        bytes: new Uint8Array(await blob.arrayBuffer()),
-      };
-    }
-  }
-  return null;
-}
-
 /** The file of a paste that carries no text. xterm would paste it as empty text. */
 function findFileOnlyPaste(transfer: DataTransfer | null): File | null {
   if (!transfer || transfer.getData("text/plain").length > 0) {
@@ -397,14 +382,12 @@ export class TerminalEmulatorRuntime {
 
       if (this.handleFindShortcut(event)) return false;
 
-      if (
-        !this.options.isMac &&
-        event.ctrlKey &&
-        !event.shiftKey &&
-        !event.altKey &&
-        !event.metaKey
-      ) {
-        return !this.handleCtrlClipboardShortcut(terminal, event);
+      // Let the browser deliver exactly one native paste event, including on
+      // origins where the async Clipboard API exists but readText is denied.
+      // This also takes precedence over pending on-screen terminal modifiers.
+      if (!this.options.isMac && event.ctrlKey && !event.altKey && !event.metaKey) {
+        if (event.key.toLowerCase() === "v") return false;
+        if (!event.shiftKey) return !this.handleCtrlClipboardShortcut(terminal, event);
       }
 
       if (this.maybeSendMacEditingShortcut(terminal, event)) {
@@ -453,7 +436,7 @@ export class TerminalEmulatorRuntime {
     });
   }
 
-  /** Returns true when a non-Mac Ctrl+C / Ctrl+V clipboard shortcut was handled. */
+  /** Returns true when non-Mac Ctrl+C with a selection was handled. */
   private handleCtrlClipboardShortcut(
     terminal: Pick<Terminal, "hasSelection" | "getSelection" | "paste">,
     event: KeyboardEvent,
@@ -467,15 +450,6 @@ export class TerminalEmulatorRuntime {
     if (key === "c" && terminal.hasSelection()) {
       if (clipboardAvailable) {
         void this.clipboard.writeText(terminal.getSelection());
-      }
-      return true;
-    }
-
-    // Ctrl+V: paste clipboard text, or the clipboard image when there is no text
-    if (key === "v") {
-      if (clipboardAvailable) {
-        event.preventDefault();
-        this.pasteClipboard(terminal);
       }
       return true;
     }
@@ -968,20 +942,6 @@ export class TerminalEmulatorRuntime {
 
   private isDispatchingUserInput(): boolean {
     return (this.userInputEvent?.eventPhase ?? Event.NONE) !== Event.NONE;
-  }
-
-  private pasteClipboard(terminal: Pick<Terminal, "paste">): void {
-    const text = this.clipboard.readText().catch(() => "");
-    const onFilePaste = this.callbacks.onFilePaste;
-    // Report the gesture now so it keeps its place among earlier file pastes.
-    const file = text.then((value) => {
-      if (value) {
-        terminal.paste(value);
-        return null;
-      }
-      return onFilePaste ? readClipboardImage(this.clipboard).catch(() => null) : null;
-    });
-    onFilePaste?.(file);
   }
 
   replay(event: import("@getpaseo/client").TerminalReplayEvent): void {

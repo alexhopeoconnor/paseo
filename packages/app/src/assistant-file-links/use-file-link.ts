@@ -10,6 +10,7 @@ import { normalizeInlinePathTarget, type InlinePathTarget } from "./parse";
 import { resolveInlinePathDestination } from "./path-open";
 import {
   useAssistantFileLinkResolverContext,
+  type AssistantFileLinkDaemonClient,
   type AssistantFileLinkResolverContextValue,
 } from "./provider";
 import {
@@ -65,10 +66,11 @@ type AssistantFileLinkQueryKey = readonly [
   "assistantFileLink",
   string | null,
   string | null,
+  string | null,
   AssistantFileLinkLookupKey | null,
 ];
 
-const DISABLED_QUERY_KEY = ["assistantFileLink", null, null, null] as const;
+const DISABLED_QUERY_KEY = ["assistantFileLink", null, null, null, null] as const;
 
 export function useFileLink(source: AssistantFileLinkSource): UseFileLinkResult {
   const { t } = useTranslation();
@@ -79,6 +81,7 @@ export function useFileLink(source: AssistantFileLinkSource): UseFileLinkResult 
   const workspaceRoot = activeConfig.workspaceRoot;
   const relativePathBase = activeConfig.relativePathBase;
   const serverId = activeConfig.serverId;
+  const workspaceId = activeConfig.workspaceId;
   const resolution = useMemo(
     () =>
       classifyForResolution(stableSource, {
@@ -92,11 +95,12 @@ export function useFileLink(source: AssistantFileLinkSource): UseFileLinkResult 
       resolution.kind === "needsLookup"
         ? assistantFileLinkQueryKey({
             serverId,
+            workspaceId,
             workspaceRoot,
             resolution,
           })
         : DISABLED_QUERY_KEY,
-    [resolution, serverId, workspaceRoot],
+    [resolution, serverId, workspaceId, workspaceRoot],
   );
 
   const query = useQuery({
@@ -110,7 +114,7 @@ export function useFileLink(source: AssistantFileLinkSource): UseFileLinkResult 
         token: resolution.token,
         target: resolution.target,
         workspaceRoot,
-        getDirectorySuggestions: context.getDirectorySuggestions,
+        getDirectorySuggestions: suggestionsFromClient(activeConfig.client),
       });
     },
     enabled: false,
@@ -144,7 +148,7 @@ export function useFileLink(source: AssistantFileLinkSource): UseFileLinkResult 
           token: resolution.token,
           target: resolution.target,
           workspaceRoot,
-          getDirectorySuggestions: context.getDirectorySuggestions,
+          getDirectorySuggestions: suggestionsFromClient(activeConfig.client),
         }),
       retry: 0,
       staleTime: Infinity,
@@ -212,7 +216,17 @@ function inspectAssistantFileLink(input: {
   queryClient: ReturnType<typeof useQueryClient>;
   formatNoFileFoundMessage: (token: string) => string;
 }): AssistantFileLinkInspection | null {
-  const { serverId, workspaceRoot, relativePathBase, client } = input.context.configRef.current;
+  const { serverId, workspaceId, workspaceRoot, relativePathBase, client } =
+    input.context.configRef.current;
+  const isCurrentWorkspace = () => {
+    const current = input.context.configRef.current;
+    return (
+      current.serverId === serverId &&
+      current.workspaceId === workspaceId &&
+      current.workspaceRoot === workspaceRoot &&
+      current.client === client
+    );
+  };
   const resolution = classifyForResolution(input.source, { workspaceRoot, relativePathBase });
   if (resolution.kind === "resolved" && resolution.value.kind !== "file") {
     return resolution.value.kind === "external" ? { kind: "url", url: resolution.value.url } : null;
@@ -226,16 +240,19 @@ function inspectAssistantFileLink(input: {
 
   const lookup = async (): Promise<AssistantFileLinkPath | null> => {
     try {
+      if (!isCurrentWorkspace()) return null;
       const found =
         resolution.kind === "needsLookup"
           ? await fetchLookup({
               resolution,
               serverId,
+              workspaceId,
               workspaceRoot,
-              context: input.context,
+              client,
               queryClient: input.queryClient,
             })
           : target;
+      if (!isCurrentWorkspace()) return null;
       const destination = await resolveInlinePathDestination({
         target: found,
         workspaceRoot: workspaceRoot ?? "",
@@ -243,11 +260,11 @@ function inspectAssistantFileLink(input: {
         client: client?.listDirectory
           ? {
               listDirectory: client.listDirectory.bind(client),
-              getDirectorySuggestions: input.context.getDirectorySuggestions,
+              getDirectorySuggestions: suggestionsFromClient(client),
             }
           : null,
       });
-      if (!destination) return null;
+      if (!destination || !isCurrentWorkspace()) return null;
       return destination.kind === "file"
         ? { path: destination.location.path, kind: "file" }
         : { path: destination.path, kind: "directory" };
@@ -271,7 +288,9 @@ function inspectAssistantFileLink(input: {
           resolution.kind === "needsLookup" ? resolution.token : target.raw,
         ),
         capturedServerId: serverId,
+        capturedWorkspaceId: workspaceId,
         capturedWorkspaceRoot: workspaceRoot,
+        capturedClient: client,
         context: input.context,
       });
     },
@@ -281,20 +300,21 @@ function inspectAssistantFileLink(input: {
 function fetchLookup(input: {
   resolution: Extract<AssistantFileLinkResolution, { kind: "needsLookup" }>;
   serverId?: string;
+  workspaceId?: string;
   workspaceRoot?: string;
-  context: AssistantFileLinkResolverContextValue;
+  client?: AssistantFileLinkDaemonClient | null;
   queryClient: ReturnType<typeof useQueryClient>;
 }): Promise<InlinePathTarget> {
-  const { resolution, serverId, workspaceRoot } = input;
+  const { resolution, serverId, workspaceId, workspaceRoot } = input;
   return input.queryClient.fetchQuery({
-    queryKey: assistantFileLinkQueryKey({ serverId, workspaceRoot, resolution }),
+    queryKey: assistantFileLinkQueryKey({ serverId, workspaceId, workspaceRoot, resolution }),
     queryFn: () =>
       fetchDaemonResolution({
         ambiguousQuery: resolution.ambiguousQuery,
         token: resolution.token,
         target: resolution.target,
         workspaceRoot,
-        getDirectorySuggestions: input.context.getDirectorySuggestions,
+        getDirectorySuggestions: suggestionsFromClient(input.client),
       }),
     retry: 0,
     staleTime: Infinity,
@@ -320,7 +340,9 @@ function openAssistantFileLink(input: {
       resolution: capturedResolution,
       disposition: input.disposition,
       capturedServerId: capturedConfig.serverId,
+      capturedWorkspaceId: capturedConfig.workspaceId,
       capturedWorkspaceRoot: capturedConfig.workspaceRoot,
+      capturedClient: capturedConfig.client,
       context: input.context,
       openFailedMessage: input.openFailedMessage,
     });
@@ -332,15 +354,18 @@ function openAssistantFileLink(input: {
       const target = await fetchLookup({
         resolution: capturedResolution,
         serverId: capturedConfig.serverId,
+        workspaceId: capturedConfig.workspaceId,
         workspaceRoot: capturedConfig.workspaceRoot,
-        context: input.context,
+        client: capturedConfig.client,
         queryClient: input.queryClient,
       });
       await dispatchFileTarget({
         target,
         disposition: input.disposition,
         capturedServerId: capturedConfig.serverId,
+        capturedWorkspaceId: capturedConfig.workspaceId,
         capturedWorkspaceRoot: capturedConfig.workspaceRoot,
+        capturedClient: capturedConfig.client,
         context: input.context,
       });
     } catch (error) {
@@ -348,13 +373,21 @@ function openAssistantFileLink(input: {
         error,
         noFileFoundMessage: input.formatNoFileFoundMessage(capturedResolution.token),
         capturedServerId: capturedConfig.serverId,
+        capturedWorkspaceId: capturedConfig.workspaceId,
         capturedWorkspaceRoot: capturedConfig.workspaceRoot,
+        capturedClient: capturedConfig.client,
         context: input.context,
       });
     }
   };
 
   void run();
+}
+
+function suggestionsFromClient(client: AssistantFileLinkDaemonClient | null | undefined) {
+  return client
+    ? client.getDirectorySuggestions.bind(client)
+    : async () => ({ entries: [], error: null });
 }
 
 function canOpenAssistantFileLink(
@@ -383,12 +416,14 @@ function useStableSource(source: AssistantFileLinkSource): AssistantFileLinkSour
 
 function assistantFileLinkQueryKey(input: {
   serverId?: string;
+  workspaceId?: string;
   workspaceRoot?: string;
   resolution: Extract<AssistantFileLinkResolution, { kind: "needsLookup" }>;
 }): AssistantFileLinkQueryKey {
   return [
     "assistantFileLink",
     input.serverId ?? null,
+    input.workspaceId ?? null,
     input.workspaceRoot ?? null,
     {
       query: input.resolution.ambiguousQuery,
@@ -403,7 +438,9 @@ async function dispatchResolvedLink(input: {
   resolution: Extract<AssistantFileLinkResolution, { kind: "resolved" }>;
   disposition: OpenFileDisposition;
   capturedServerId?: string;
+  capturedWorkspaceId?: string;
   capturedWorkspaceRoot?: string;
+  capturedClient?: AssistantFileLinkDaemonClient | null;
   context: AssistantFileLinkResolverContextValue;
   openFailedMessage: string;
 }) {
@@ -413,7 +450,9 @@ async function dispatchResolvedLink(input: {
       target: value.target,
       disposition: input.disposition,
       capturedServerId: input.capturedServerId,
+      capturedWorkspaceId: input.capturedWorkspaceId,
       capturedWorkspaceRoot: input.capturedWorkspaceRoot,
+      capturedClient: input.capturedClient,
       context: input.context,
     });
     return;
@@ -422,7 +461,9 @@ async function dispatchResolvedLink(input: {
     await dispatchExternalUrl({
       url: value.url,
       capturedServerId: input.capturedServerId,
+      capturedWorkspaceId: input.capturedWorkspaceId,
       capturedWorkspaceRoot: input.capturedWorkspaceRoot,
+      capturedClient: input.capturedClient,
       context: input.context,
       openFailedMessage: input.openFailedMessage,
     });
@@ -433,13 +474,17 @@ async function dispatchFileTarget(input: {
   target: InlinePathTarget;
   disposition: OpenFileDisposition;
   capturedServerId?: string;
+  capturedWorkspaceId?: string;
   capturedWorkspaceRoot?: string;
+  capturedClient?: AssistantFileLinkDaemonClient | null;
   context: AssistantFileLinkResolverContextValue;
 }) {
   const current = input.context.configRef.current;
   if (
     current.serverId !== input.capturedServerId ||
-    current.workspaceRoot !== input.capturedWorkspaceRoot
+    current.workspaceId !== input.capturedWorkspaceId ||
+    current.workspaceRoot !== input.capturedWorkspaceRoot ||
+    current.client !== input.capturedClient
   ) {
     return;
   }
@@ -449,14 +494,18 @@ async function dispatchFileTarget(input: {
 async function dispatchExternalUrl(input: {
   url: string;
   capturedServerId?: string;
+  capturedWorkspaceId?: string;
   capturedWorkspaceRoot?: string;
+  capturedClient?: AssistantFileLinkDaemonClient | null;
   context: AssistantFileLinkResolverContextValue;
   openFailedMessage: string;
 }) {
   const current = input.context.configRef.current;
   if (
     current.serverId !== input.capturedServerId ||
-    current.workspaceRoot !== input.capturedWorkspaceRoot
+    current.workspaceId !== input.capturedWorkspaceId ||
+    current.workspaceRoot !== input.capturedWorkspaceRoot ||
+    current.client !== input.capturedClient
   ) {
     return;
   }
@@ -480,13 +529,17 @@ async function dispatchUnresolvedError(input: {
   error: unknown;
   noFileFoundMessage: string;
   capturedServerId?: string;
+  capturedWorkspaceId?: string;
   capturedWorkspaceRoot?: string;
+  capturedClient?: AssistantFileLinkDaemonClient | null;
   context: AssistantFileLinkResolverContextValue;
 }) {
   const current = input.context.configRef.current;
   if (
     current.serverId !== input.capturedServerId ||
-    current.workspaceRoot !== input.capturedWorkspaceRoot
+    current.workspaceId !== input.capturedWorkspaceId ||
+    current.workspaceRoot !== input.capturedWorkspaceRoot ||
+    current.client !== input.capturedClient
   ) {
     return;
   }

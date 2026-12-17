@@ -337,7 +337,7 @@ export type PaseoOpenAIConfig = OpenAiSpeechProviderConfig;
 export type PaseoLocalSpeechConfig = LocalSpeechProviderConfig;
 
 export interface PaseoSpeechSttLanguages {
-  dictation: string;
+  dictation: string | undefined;
   voice: string;
 }
 
@@ -1603,12 +1603,24 @@ async function assemblePaseoDaemon({
     },
   });
 
+  agentManager.setArchivedQueueBoundary({
+    pendingIds: (agentId) => wsServer?.agentMessages.pendingMessageIds(agentId) ?? [],
+    clearArchived: async (agentId) => {
+      if (!wsServer) return { cleared: false, unclearedIds: [] };
+      try {
+        await wsServer.agentMessages.clearRecipient(agentId, "archived");
+        return { cleared: true };
+      } catch (err) {
+        logger.warn({ err, agentId }, "Could not clear archived agent's queue");
+        return {
+          cleared: false,
+          unclearedIds: wsServer.agentMessages.unclearedMessageIds(agentId),
+        };
+      }
+    },
+  });
+
   agentManager.setAgentArchivedCallback(async (agentId) => {
-    // Archive owns the durable queue: remove it before the archive callback returns,
-    // and drop the in-memory queue source for this recipient.
-    await wsServer?.agentMessages
-      .clearRecipient(agentId)
-      .catch((err) => logger.warn({ err, agentId }, "Could not clear archived agent's queue"));
     wsServer?.agentQueue.evict({ agentId });
     wsServer?.evictAgentNotificationState(agentId);
     await changeRequestWatches
@@ -1677,7 +1689,7 @@ async function assemblePaseoDaemon({
       (event) => {
         if (event.type !== "agent_removed") return;
         void agentMessages
-          .clearRecipient(event.agentId)
+          .clearRecipient(event.agentId, "deleted")
           .catch((err) =>
             logger.warn({ err, agentId: event.agentId }, "Could not clear deleted agent's queue"),
           );
@@ -1686,7 +1698,12 @@ async function assemblePaseoDaemon({
       },
       { replayState: false, includeInternal: true },
     );
-    agentMessages.onWithdrawn(({ id }) => finishSubscriptions.withdraw(id));
+    agentMessages.onWithdrawn(({ id, reason }) => {
+      if (reason === "withdrawn") {
+        return finishSubscriptions.withdraw(id);
+      }
+      return finishSubscriptions.recipientClosed(id, reason);
+    });
   }
 
   const idleRuntimeCleanup = createIdleRuntimeCleanup({

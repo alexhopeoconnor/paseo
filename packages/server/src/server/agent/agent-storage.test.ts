@@ -8,7 +8,15 @@ import type { HeapProfiler } from "node:inspector";
 
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { createTestLogger } from "../../test-utils/test-logger.js";
-import { AgentStorage, type StoredAgentRecord } from "./agent-storage.js";
+import {
+  ARCHIVE_STOP_INTENT_RECORD_KEY,
+  AgentStorage,
+  type StoredAgentRecord,
+} from "./agent-storage.js";
+import {
+  ARCHIVE_STOP_PENDING_METADATA_KEY,
+  OPENCODE_V2_SERVICE_IDENTITY_METADATA_KEY,
+} from "./persistence-metadata.js";
 import { buildConfigOverrides, buildSessionConfig } from "../persistence-hooks.js";
 import type { ManagedAgent } from "./agent-manager.js";
 import type {
@@ -251,6 +259,57 @@ describe("AgentStorage", () => {
     await reloaded.remove("a");
     expect(await reloaded.listActive()).toEqual([]);
     expect(await reloaded.lastUserMessageAtByWorkspace(["two"])).toEqual(new Map());
+  });
+
+  test("record changes report the stored and the removed record once the cache holds them", async () => {
+    const base = {
+      provider: "codex",
+      cwd: tmpDir,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      labels: {},
+    };
+    const titleOf = (record: StoredAgentRecord | null) => record?.title ?? null;
+    const seen: { previous: string | null; next: string | null; stored: Promise<string | null> }[] =
+      [];
+    storage.onRecordChange(({ previous, next }) => {
+      const id = (next ?? previous)!.id;
+      seen.push({
+        previous: previous?.title ?? null,
+        next: next?.title ?? null,
+        // What a reader that the listener wakes finds in the store.
+        stored: storage.get(id).then(titleOf),
+      });
+    });
+
+    await storage.upsert({ ...base, id: "a", workspaceId: "one", title: "First" });
+    await storage.upsert({ ...base, id: "a", workspaceId: "one", title: "Second" });
+    await storage.remove("a");
+
+    expect(seen.map(({ previous, next }) => ({ previous, next }))).toEqual([
+      { previous: null, next: "First" },
+      { previous: "First", next: "Second" },
+      { previous: "Second", next: null },
+    ]);
+    expect(await Promise.all(seen.map(({ stored }) => stored))).toEqual(["First", "Second", null]);
+  });
+
+  test("a listener that throws does not fail the write", async () => {
+    storage.onRecordChange(() => {
+      throw new Error("listener broke");
+    });
+    const record = {
+      id: "a",
+      provider: "codex",
+      cwd: tmpDir,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      labels: {},
+    };
+
+    await storage.upsert(record);
+
+    await expect(storage.get("a")).resolves.toMatchObject({ id: "a" });
   });
 
   test("single-agent lookups keep allocations bounded with a large stored history", async () => {
@@ -1393,5 +1452,156 @@ describe("AgentStorage", () => {
     const afterReload = new AgentStorage(storagePath, createTestLogger());
     const after = await afterReload.listAll();
     expect(after.some((r) => r.id === agentId)).toBe(false);
+  });
+
+  test("preserves unknown fields alongside archivedQueueIds and private guards without resurrecting cleared queue IDs", async () => {
+    const agentId = "agent-reconciled-storage-fields";
+    const stopIntent = {
+      version: 1,
+      operation: "archive",
+      requestedAt: "2026-12-17T00:00:00.000Z",
+    };
+    const stopPending = {
+      version: 1,
+      operation: "archive",
+      provider: "claude",
+      sessionId: "sess-current",
+      requestedAt: "2026-12-17T00:00:00.000Z",
+    };
+    const previousSessions: AgentPersistenceHandle[] = [
+      {
+        provider: "claude",
+        sessionId: "sess-prev",
+        metadata: {
+          claudePromptSnapshot: { sessionId: "sess-prev", detached: true },
+          [OPENCODE_V2_SERVICE_IDENTITY_METADATA_KEY]: { baseUrl: "http://127.0.0.1:4100" },
+        },
+      },
+    ];
+    const initialRecord = {
+      id: agentId,
+      provider: "claude",
+      cwd: "/tmp/reconciled-storage",
+      workspaceId: "ws-reconciled",
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+      labels: {},
+      metadata: {},
+      lastStatus: "closed" as const,
+      archivedAt: "2026-12-17T00:01:00.000Z",
+      archivedQueueIds: ["m-1", "m-2"],
+      [ARCHIVE_STOP_INTENT_RECORD_KEY]: stopIntent,
+      persistence: {
+        provider: "claude",
+        sessionId: "sess-current",
+        metadata: {
+          claudePromptSnapshot: { sessionId: "sess-current", detached: true },
+          [ARCHIVE_STOP_PENDING_METADATA_KEY]: stopPending,
+          [OPENCODE_V2_SERVICE_IDENTITY_METADATA_KEY]: { baseUrl: "http://127.0.0.1:4101" },
+        },
+      },
+      previousSessions,
+      futureDaemonField: { version: 99, keep: true },
+    } as StoredAgentRecord & { futureDaemonField: { version: number; keep: boolean } };
+
+    await storage.upsert(initialRecord, {
+      createArchiveStopIntent: true,
+      createArchiveStopPending: true,
+    });
+
+    const reloaded = new AgentStorage(storagePath, createTestLogger());
+    const loaded = (await reloaded.get(agentId)) as
+      | (StoredAgentRecord & { futureDaemonField?: { version: number; keep: boolean } })
+      | null;
+    expect(loaded?.archivedQueueIds).toEqual(["m-1", "m-2"]);
+    expect(loaded?.[ARCHIVE_STOP_INTENT_RECORD_KEY]).toEqual(stopIntent);
+    expect(loaded?.persistence?.metadata?.[ARCHIVE_STOP_PENDING_METADATA_KEY]).toEqual(stopPending);
+    expect(loaded?.persistence?.metadata?.claudePromptSnapshot).toEqual({
+      sessionId: "sess-current",
+      detached: true,
+    });
+    expect(loaded?.previousSessions).toEqual(previousSessions);
+    expect(loaded?.futureDaemonField).toEqual({ version: 99, keep: true });
+
+    // A concurrent stale upsert without archivedQueueIds must not erase pending IDs or unknown fields.
+    const { archivedQueueIds: _omitted, ...staleSnapshot } = loaded!;
+    await reloaded.upsert({
+      ...staleSnapshot,
+      title: "Stale Write",
+      updatedAt: "2026-12-17T00:02:00.000Z",
+    });
+    const afterStaleUpsert = (await reloaded.get(agentId)) as
+      | (StoredAgentRecord & { futureDaemonField?: { version: number; keep: boolean } })
+      | null;
+    expect(afterStaleUpsert?.archivedQueueIds).toEqual(["m-1", "m-2"]);
+    expect(afterStaleUpsert?.previousSessions).toEqual(previousSessions);
+    expect(afterStaleUpsert?.futureDaemonField).toEqual({ version: 99, keep: true });
+
+    // Removing IDs via setArchivedQueueIds removes them cleanly without resurrecting them as opaque fields.
+    await reloaded.setArchivedQueueIds(agentId, ["m-1"], { mode: "remove" });
+    expect((await reloaded.get(agentId))?.archivedQueueIds).toEqual(["m-2"]);
+
+    await reloaded.setArchivedQueueIds(agentId, undefined);
+    const afterClear = (await reloaded.get(agentId)) as
+      | (StoredAgentRecord & { futureDaemonField?: { version: number; keep: boolean } })
+      | null;
+    expect(afterClear?.archivedQueueIds).toBeUndefined();
+    expect(afterClear?.futureDaemonField).toEqual({ version: 99, keep: true });
+
+    // A later upsert must not resurrect cleared archivedQueueIds while continuing to preserve unknown fields.
+    await reloaded.upsert({
+      ...afterClear!,
+      title: "Post Clear Write",
+      updatedAt: "2026-12-17T00:03:00.000Z",
+    });
+    const finalReload = new AgentStorage(storagePath, createTestLogger());
+    const finalRecord = (await finalReload.get(agentId)) as
+      | (StoredAgentRecord & { futureDaemonField?: { version: number; keep: boolean } })
+      | null;
+    expect(finalRecord?.archivedQueueIds).toBeUndefined();
+    expect(finalRecord?.futureDaemonField).toEqual({ version: 99, keep: true });
+    expect(finalRecord?.previousSessions).toEqual(previousSessions);
+  });
+
+  test("remove cleans parent index and notifies onRecordChange listeners with updated cache", async () => {
+    const parentId = "parent-remove-index";
+    const childId = "child-remove-index";
+    const base = {
+      provider: "codex",
+      cwd: tmpDir,
+      workspaceId: "ws-remove-index",
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+      metadata: {},
+      lastStatus: "closed" as const,
+    };
+    await storage.upsert({ ...base, id: parentId, labels: {} });
+    await storage.upsert({
+      ...base,
+      id: childId,
+      labels: { [PARENT_AGENT_ID_LABEL]: parentId },
+    });
+    expect(await storage.hasChildren(parentId)).toBe(true);
+
+    const observed: Array<{
+      previousId: string | null;
+      nextId: string | null;
+      parentStillHasChildren: Promise<boolean>;
+    }> = [];
+    storage.onRecordChange(({ previous, next }) => {
+      observed.push({
+        previousId: previous?.id ?? null,
+        nextId: next?.id ?? null,
+        parentStillHasChildren: storage.hasChildren(parentId),
+      });
+    });
+
+    await storage.remove(childId);
+
+    expect(await storage.hasChildren(parentId)).toBe(false);
+    expect(observed).toHaveLength(1);
+    expect(observed[0]!.previousId).toBe(childId);
+    expect(observed[0]!.nextId).toBeNull();
+    expect(await observed[0]!.parentStillHasChildren).toBe(false);
   });
 });

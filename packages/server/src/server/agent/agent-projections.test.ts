@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { AGENT_LIFECYCLE_STATUSES } from "./agent-manager.js";
+import { PRIVATE_WIRE_PERSISTENCE_METADATA_KEYS } from "./persistence-metadata.js";
 import {
   buildStoredAgentPayload,
   toAgentPayload,
@@ -365,6 +366,7 @@ describe("toAgentPayload", () => {
         metadata: {
           restored: new Date("2025-03-01T00:00:00.000Z"),
           paseoInstructionReceipt: { threadId: "persist-99", digest: "internal-digest" },
+          claudePromptSnapshot: { sessionId: "persist-99", detached: true },
           empty: {},
           mcpServers: {
             hub: {
@@ -444,6 +446,77 @@ describe("toAgentPayload", () => {
     expect(payload.persistence?.metadata).toEqual({
       conversationId: "conversation-stored",
     });
+  });
+
+  it("strips every private wire metadata key from live and stored projections while retaining durable current and previous persistence", () => {
+    const privateMetadata: Record<string, unknown> = {
+      conversationId: "conversation-public",
+      paseoArchiveStopPending: {
+        version: 1,
+        operation: "archive",
+        provider: "claude",
+        sessionId: "persist-current",
+        requestedAt: "2026-12-17T00:00:00.000Z",
+      },
+      paseoDetachedNativeParentAgentId: "parent-agent-1",
+      paseoOpenCodeV2ServiceIdentity: { baseUrl: "http://127.0.0.1:4321", pid: 42 },
+      mcpServers: {
+        hub: { type: "http", headers: { Authorization: "Bearer secret" } },
+      },
+      pluginAppendSystemPrompt: ["plugin prompt"],
+      daemonAppendSystemPrompt: "daemon prompt",
+      paseoInstructionReceipt: { threadId: "persist-current", digest: "digest-1" },
+      claudePromptSnapshot: { sessionId: "persist-current", detached: true },
+    };
+    const previousMetadata: Record<string, unknown> = {
+      branch: "prev-branch",
+      paseoArchiveStopPending: {
+        version: 1,
+        operation: "archive",
+        provider: "claude",
+        sessionId: "persist-prev",
+        requestedAt: "2026-12-16T00:00:00.000Z",
+      },
+      paseoOpenCodeV2ServiceIdentity: { baseUrl: "http://127.0.0.1:4320", pid: 41 },
+      claudePromptSnapshot: { sessionId: "persist-prev", detached: true },
+    };
+
+    const agent = createManagedAgent({
+      provider: "claude",
+      config: { provider: "claude" },
+      persistence: {
+        provider: "claude",
+        sessionId: "persist-current",
+        metadata: privateMetadata,
+      },
+    });
+    const stored = {
+      ...toStoredAgentRecord(agent),
+      previousSessions: [
+        {
+          provider: "claude",
+          sessionId: "persist-prev",
+          metadata: previousMetadata,
+        },
+      ],
+    };
+
+    const livePayload = toAgentPayload(agent);
+    const storedPayload = buildStoredAgentPayload(stored, ["claude"], ownOptionsOnly);
+
+    expect(livePayload.persistence?.metadata).toEqual({
+      conversationId: "conversation-public",
+    });
+    expect(storedPayload.persistence?.metadata).toEqual({
+      conversationId: "conversation-public",
+    });
+    for (const key of PRIVATE_WIRE_PERSISTENCE_METADATA_KEYS) {
+      expect(livePayload.persistence?.metadata).not.toHaveProperty(key);
+      expect(storedPayload.persistence?.metadata).not.toHaveProperty(key);
+      expect(stored.persistence?.metadata).toHaveProperty(key);
+    }
+    expect(storedPayload).not.toHaveProperty("previousSessions");
+    expect(stored.previousSessions?.[0]?.metadata).toEqual(previousMetadata);
   });
 
   it("projects a closed agent's stored controls and options", () => {

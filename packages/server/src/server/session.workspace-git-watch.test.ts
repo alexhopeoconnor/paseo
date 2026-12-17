@@ -207,6 +207,7 @@ function createSessionForWorkspaceGitWatchTests(options?: {
       getAgent: () => null,
     }),
     agentStorage: createStub<SessionOptions["agentStorage"]>({
+      onRecordChange: () => () => {},
       listAll: async () => [],
       listActive: async () => [],
       listByWorkspaces: async () => [],
@@ -219,6 +220,8 @@ function createSessionForWorkspaceGitWatchTests(options?: {
       existsOnDisk: async () => true,
       list: async () => Array.from(projects.values()),
       get: async (projectId: string) => projects.get(projectId) ?? null,
+      getProjectGrouping: async () => null,
+      listProjectGrouping: async () => new Map(),
       upsert: async (record: ReturnType<typeof createPersistedProjectRecord>) => {
         projects.set(record.projectId, record);
       },

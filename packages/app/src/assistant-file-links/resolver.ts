@@ -95,7 +95,9 @@ export async function fetchDaemonResolution({
     throw new UnresolvedFileLinkError(token);
   }
 
-  const match = suggestions.entries.find((entry) => entry.kind === "file");
+  const match = suggestions.entries.find(
+    (entry) => entry.kind === "file" && isWorkspaceRelativeSuggestion(entry.path),
+  );
   if (!match || suggestions.error) {
     throw new UnresolvedFileLinkError(token);
   }
@@ -280,9 +282,24 @@ function isLinkifiedSource(source: AssistantFileLinkSource): boolean {
 }
 
 function joinWorkspacePath(workspaceRoot: string, relativePath: string): string {
-  const root = workspaceRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+  const normalizedRoot = workspaceRoot.replace(/\\/g, "/");
+  const root = normalizedRoot.replace(/\/+$/, "") || (normalizedRoot.startsWith("/") ? "/" : "");
   const child = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (root === "/") return `/${child}`;
   return root ? `${root}/${child}` : child;
+}
+
+/** Suggestions are scoped to the workspace, and must never introduce a new absolute path. */
+function isWorkspaceRelativeSuggestion(path: string): boolean {
+  const normalized = path.replace(/\\/g, "/");
+  return (
+    Boolean(normalized) &&
+    !normalized.startsWith("/") &&
+    !normalized.startsWith("~/") &&
+    !/^[a-z]:/i.test(normalized) &&
+    !normalized.includes("\0") &&
+    !normalized.split("/").includes("..")
+  );
 }
 
 export type { AssistantFileLinkClassification };

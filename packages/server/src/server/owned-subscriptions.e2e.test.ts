@@ -857,7 +857,7 @@ test("public timeline observers distinguish repeated provider history from fresh
   const api = createPaseoApi(client);
   try {
     await client.connect();
-    const agent = await client.createAgent({ provider: "codex", cwd: daemon.staticDir });
+    const agent = await client.createAgent({ provider: "codex", cwd: daemon.workDir });
     const updates: PaseoAgentStream[] = [];
     const subscription = api.agents.ref(agent.id).timeline.subscribe((update) => {
       if ("timestamp" in update && update.event.type === "timeline") updates.push(update);

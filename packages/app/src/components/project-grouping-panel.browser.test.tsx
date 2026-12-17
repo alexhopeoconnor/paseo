@@ -148,6 +148,51 @@ function click(element: HTMLElement | null) {
 }
 
 describe("ProjectGroupingPanel", () => {
+  it("shows empty and loading separately and targets the chosen host without linking", () => {
+    const onNewWorkspace = vi.fn();
+    const state = model();
+    state.members[0]!.workspaceCount = 0;
+    state.members[1]!.workspaceCount = "loading";
+    const { view, onLink, onUnlink } = mount({ model: state, onNewWorkspace });
+    expect(view.getByTestId("project-grouping-member-srv-a:prj-a").textContent).toContain(
+      "0 workspaces",
+    );
+    expect(view.getByTestId("project-grouping-member-srv-b:prj-b").textContent).toContain(
+      "reading host",
+    );
+    expect(view.queryByTestId("project-grouping-workspace-srv-b:prj-b")).toBeNull();
+    click(view.getByTestId("project-grouping-workspace-srv-a:prj-a"));
+    expect(onNewWorkspace).toHaveBeenCalledWith(
+      expect.objectContaining({
+        serverId: "srv-a",
+        projectId: "prj-a",
+        projectRootPath: "/repos/a",
+      }),
+    );
+    expect(onLink).not.toHaveBeenCalled();
+    expect(onUnlink).not.toHaveBeenCalled();
+  });
+
+  it("filters candidates by host and path without hiding selected changes", () => {
+    const { view, onLink } = mount();
+    const input = view.getByTestId("project-grouping-search");
+    const search = (value: string) =>
+      act(() => {
+        fireEvent.input(input, { target: { value } });
+      });
+    search("/repos/c2");
+    expect(view.queryByTestId("project-grouping-candidate-srv-c:prj-c1")).toBeNull();
+    click(view.getByTestId("project-grouping-candidate-srv-c:prj-c2"));
+    search("host d");
+    expect(
+      view.getByTestId("project-grouping-candidate-srv-c:prj-c2").getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(view.getByTestId("project-grouping-candidate-srv-d:prj-d")).toBeTruthy();
+    expect(onLink).not.toHaveBeenCalled();
+    click(view.getByTestId("project-grouping-link"));
+    expect(onLink.mock.calls[0]?.[0]).toEqual([expect.objectContaining({ projectId: "prj-c2" })]);
+  });
+
   it("shows two different-root non-Git members and unlinks only the selected target", () => {
     const { view, onUnlink } = mount();
 

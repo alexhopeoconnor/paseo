@@ -27,6 +27,7 @@ import {
   beginStagedProviderSwitch,
   clearStagedProviderSwitch,
   endStagedProviderSwitch,
+  captureStagedProviderSwitch,
   isStagedProviderSwitchInFlight,
   settleCommittedProviderSwitch,
   settleStagedProviderSwitch,
@@ -682,7 +683,7 @@ function createProviderSwitchCallbacks(input: {
   serverId: string;
   agentId: string;
   client: DaemonClient;
-  stagedProviderSwitch: StagedProviderSwitch | null;
+  stagedProviderSwitch: ReturnType<typeof captureStagedProviderSwitch>;
   setSendError: (message: string) => void;
 }) {
   return {
@@ -753,6 +754,7 @@ interface ComposerSubmitOptions {
   presentation?: MessageSubmissionPresentation;
   alreadyPresented?: boolean;
   activeTurnIntent?: CapturedSubmissionTurnIntent;
+  capturedTarget?: ReturnType<typeof captureComposerTarget>;
 }
 
 async function submitToParentComposer(input: {
@@ -782,12 +784,12 @@ async function dispatchComposerSubmitMessage(input: {
   text: string;
   attachments: ComposerAttachment[];
   supportsForgeSearch: boolean;
-  stagedProviderSwitch: StagedProviderSwitch | null;
+  stagedProviderSwitch: ReturnType<typeof captureStagedProviderSwitch>;
   setSendError: (message: string) => void;
   liveProvider: string | null;
   currentModel: string | null;
   activeTurnIntent: CapturedSubmissionTurnIntent;
-  dispatchOptions: Omit<ComposerSubmitOptions, "activeTurnIntent">;
+  dispatchOptions: Omit<ComposerSubmitOptions, "activeTurnIntent" | "capturedTarget">;
 }): Promise<void> {
   if (input.stagedProviderSwitch) {
     beginStagedProviderSwitch(input.serverId, input.agentId);
@@ -811,7 +813,7 @@ async function dispatchComposerSubmitMessage(input: {
       submission: createMessageSubmissionWriter(input.serverId),
       currentProvider: input.liveProvider,
       currentModel: input.currentModel,
-      stagedProviderSwitch: input.stagedProviderSwitch,
+      stagedProviderSwitch: input.stagedProviderSwitch?.snapshot,
       ...providerSwitchCallbacks,
       activeTurnBehavior: input.activeTurnIntent.activeTurnBehavior,
       ...(input.activeTurnIntent.supportsActiveTurnSteering !== undefined
@@ -1021,6 +1023,23 @@ const EMPTY_AGENT_STATE = {
   sessionMetrics: EMPTY_METRICS,
   model: null,
 };
+
+function captureComposerTarget(serverId: string, agentId: string) {
+  const session = useSessionStore.getState().sessions[serverId];
+  const agent = session?.agents.get(agentId);
+  const staged = session?.serverInfo?.features?.providerSwitching
+    ? captureStagedProviderSwitch(serverId, agentId)
+    : null;
+  return {
+    currentProvider: agent?.provider ?? null,
+    currentModel: agent?.model ?? null,
+    stagedProviderSwitch: staged && staged.snapshot.provider !== agent?.provider ? staged : null,
+  };
+}
+
+function capturedProviderSelection(target: ReturnType<typeof captureComposerTarget>) {
+  return target.stagedProviderSwitch?.snapshot ?? null;
+}
 
 function buildAgentStateSelector(serverId: string, agentId: string) {
   return (state: ReturnType<typeof useSessionStore.getState>) => {
@@ -1786,6 +1805,7 @@ interface ComposerProps {
   submitIcon?: "arrow" | "return";
   /** Externally controlled loading state. When true, disables the submit button. */
   isSubmitLoading?: boolean;
+  /** Disables the submit button without locking the draft, so the text stays editable. */
   /** When true, waits for pasted forge links to resolve before enabling submit. */
   waitForForgeAutoAttachOnSubmit?: boolean;
   submitBehavior?: "clear" | "preserve-and-lock";
@@ -2888,17 +2908,19 @@ function ComposerContentImpl({
       if (!client) {
         throw new Error(t("workspace.terminal.hostDisconnected"));
       }
-      const { activeTurnIntent: capturedTurnIntent, ...dispatchOptions } = options ?? {};
+      const {
+        activeTurnIntent: capturedTurnIntent,
+        capturedTarget,
+        ...dispatchOptions
+      } = options ?? {};
       const activeTurnIntent = resolveSubmitActiveTurnIntent({
         captured: capturedTurnIntent,
         sendBehavior: appSettings.sendBehavior,
         session: useSessionStore.getState().sessions[serverId],
         agentId,
       });
-      const sessionState = useSessionStore.getState().sessions[serverId];
-      const liveProvider = sessionState?.agents.get(agentId)?.provider;
-      const stagedProviderSwitch =
-        stagedSwitch && stagedSwitch.provider !== liveProvider ? stagedSwitch : null;
+      const { currentProvider, currentModel, stagedProviderSwitch } =
+        capturedTarget ?? captureComposerTarget(serverId, agentId);
       await dispatchComposerSubmitMessage({
         client,
         serverId,
@@ -2908,8 +2930,8 @@ function ComposerContentImpl({
         supportsForgeSearch,
         stagedProviderSwitch,
         setSendError,
-        liveProvider: liveProvider ?? null,
-        currentModel: sessionState?.agents.get(agentId)?.model ?? null,
+        liveProvider: currentProvider,
+        currentModel,
         activeTurnIntent,
         dispatchOptions,
       });
@@ -2925,7 +2947,6 @@ function ComposerContentImpl({
       onSubmitMessage,
       serverId,
       setSendError,
-      stagedSwitch,
       supportsForgeSearch,
       t,
     ],
@@ -2968,12 +2989,16 @@ function ComposerContentImpl({
       options?: {
         clientMessageId?: string;
         preparedPayload?: PreparedComposerSendPayload;
+        targetAgentId?: string;
+        capturedTarget?: ReturnType<typeof captureComposerTarget>;
       },
     ) => {
       if (!client) {
         throw new Error(t("workspace.terminal.hostDisconnected"));
       }
-      const targetAgentId = agentIdRef.current;
+      const targetAgentId = options?.targetAgentId ?? agentIdRef.current;
+      const { stagedProviderSwitch: sent } =
+        options?.capturedTarget ?? captureComposerTarget(serverId, targetAgentId);
       await enqueueComposerAgentMessage({
         client,
         agentId: targetAgentId,
@@ -2984,14 +3009,14 @@ function ComposerContentImpl({
         }),
         ...(options?.clientMessageId ? { clientMessageId: options.clientMessageId } : {}),
         ...(options?.preparedPayload ? { preparedPayload: options.preparedPayload } : {}),
-        stagedProviderSwitch: stagedSwitch,
+        stagedProviderSwitch: sent?.snapshot,
         // The host owns the switch now. A choice made since then stays staged.
         onProviderSwitchQueued: () => {
-          if (stagedSwitch) settleStagedProviderSwitch(serverId, targetAgentId, stagedSwitch);
+          if (sent) settleStagedProviderSwitch(serverId, targetAgentId, sent);
         },
       });
     },
-    [client, serverId, stagedSwitch, supportsForgeSearch, t],
+    [client, serverId, supportsForgeSearch, t],
   );
 
   const sendMessageWithContent = useCallback(
@@ -3038,8 +3063,14 @@ function ComposerContentImpl({
         text: outgoingMessage,
         selection: { start: outgoingMessage.length, end: outgoingMessage.length },
       };
+      // Capture once before preparing bytes so the checkpoint, optimistic row,
+      // queue admission and transport all describe the same provider choice.
+      // A mounted parent can handle direct sends while the host still owns
+      // the queue. Capture the target for both paths at the same boundary.
+      const capturedTarget = captureComposerTarget(serverId, agentId);
+      const submissionSwitch = capturedProviderSelection(capturedTarget);
       const stagedSwitchSubmission = resolveStagedProviderSwitchSubmission({
-        hasStagedSwitch: Boolean(stagedSwitch),
+        hasStagedSwitch: Boolean(submissionSwitch),
         isAgentRunning,
         hostIsRunning: agentState.status === "running",
         forceSend,
@@ -3483,16 +3514,18 @@ function ComposerContentImpl({
             text: outgoingMessage,
             payload,
             activeTurnIntent,
-            stagedProviderSwitch: stagedSwitch,
+            stagedProviderSwitch: submissionSwitch,
           });
+        const sourceProvider = capturedTarget.currentProvider ?? agentState.provider;
+        const sourceModel = capturedTarget.currentModel ?? agentState.model;
         const pendingProviderSwitch =
-          stagedSwitch && agentState.provider && stagedSwitch.provider !== agentState.provider
+          submissionSwitch && sourceProvider && submissionSwitch.provider !== sourceProvider
             ? createPendingProviderSwitchItem({
                 clientMessageId,
-                fromProvider: agentState.provider,
-                toProvider: stagedSwitch.provider,
-                fromModel: agentState.model,
-                toModel: stagedSwitch.model,
+                fromProvider: sourceProvider,
+                toProvider: submissionSwitch.provider,
+                fromModel: sourceModel,
+                toModel: submissionSwitch.model,
                 timestamp: new Date(),
               })
             : undefined;
@@ -3625,7 +3658,7 @@ function ComposerContentImpl({
             attachments: outgoingAttachments,
             selection: initialInput.selection,
           },
-          providerSwitch: stagedSwitch,
+          providerSwitch: submissionSwitch,
           identity: recoveryIdentity,
         });
         // IndexedDB reservation chooses the stable identity for a persisted
@@ -3747,6 +3780,8 @@ function ComposerContentImpl({
             try {
               await enqueueMessage(queuedText, queuedAttachments, {
                 clientMessageId,
+                targetAgentId: agentId,
+                capturedTarget,
                 ...(preparedPayload ? { preparedPayload } : {}),
               });
             } catch (error) {
@@ -3790,6 +3825,7 @@ function ComposerContentImpl({
                 preparedPayload,
                 ...(presentation ? { presentation, alreadyPresented: true } : {}),
                 activeTurnIntent,
+                capturedTarget,
               });
               if (recovery) {
                 try {
@@ -3935,7 +3971,6 @@ function ComposerContentImpl({
       supportsForgeSearch,
       supportsUploadedImageAttachments,
       supportsQueue,
-      stagedSwitch,
       textSource,
       workspaceId,
       workspaceAttachments,

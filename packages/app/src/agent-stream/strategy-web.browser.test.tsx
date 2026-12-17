@@ -1045,6 +1045,13 @@ describe("web virtualizer reconcile stability", () => {
     timeline.scrollUp(40);
     await timeline.settle(8);
 
+    // Align the fixture to the measured boundary. Firefox rounds scrollTop
+    // to pixels while virtualized row offsets can be fractional.
+    const initialOffset = timeline.rowTop("cross-window-anchor-100");
+    if (Math.abs(initialOffset) > POSITION_TOLERANCE_PX && Math.abs(initialOffset) <= 1) {
+      timeline.scrollUp(-Math.round(initialOffset));
+      await timeline.settle(8);
+    }
     expect(reportedReadingIds.at(-1)).toBe("cross-window-anchor-100");
     expectPosition(timeline.rowTop("cross-window-anchor-100"), 0);
 

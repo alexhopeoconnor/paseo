@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -7,6 +7,58 @@ import { resolveInlinePathOpen } from "./path-open";
 const roots: string[] = [];
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+it("resolves a real workspace file but reports the same basename absent in a different workspace", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "assistant-workspace-link-"));
+  roots.push(root);
+  const canary = path.join(root, "canary");
+  const other = path.join(root, "other");
+  await mkdir(canary);
+  await mkdir(other);
+  await writeFile(path.join(canary, "cutover-check.txt"), "verified fixture\n");
+  const { fetchDaemonResolution, UnresolvedFileLinkError } = await import("./resolver");
+  const { resolveInlinePathDestination } = await import("./path-open");
+  const searches: string[] = [];
+  // The test-owned filesystem stands in for daemon suggestions; no live host is queried.
+  const client = {
+    listDirectory: (cwd: string, file: string) => readdir(path.resolve(cwd, file)),
+    getDirectorySuggestions: async ({ cwd, query }: { cwd: string; query: string }) => {
+      searches.push(cwd);
+      const entries = await readdir(cwd, { withFileTypes: true });
+      return {
+        entries: entries
+          .filter((entry) => entry.isFile() && entry.name === query)
+          .map((entry) => ({ path: entry.name, kind: "file" as const })),
+        error: null,
+      };
+    },
+  };
+  const target = { raw: "cutover-check.txt", path: path.join(canary, "cutover-check.txt") };
+  const found = await fetchDaemonResolution({
+    ambiguousQuery: "cutover-check.txt",
+    token: target.raw,
+    target,
+    workspaceRoot: canary,
+    getDirectorySuggestions: client.getDirectorySuggestions,
+  });
+  const destination = await resolveInlinePathDestination({
+    target: found,
+    workspaceRoot: canary,
+    client,
+  });
+  expect(destination).toMatchObject({ kind: "file", location: { path: "cutover-check.txt" } });
+  expect(await readFile(found.path, "utf8")).toBe("verified fixture\n");
+  await expect(
+    fetchDaemonResolution({
+      ambiguousQuery: "cutover-check.txt",
+      token: target.raw,
+      target,
+      workspaceRoot: other,
+      getDirectorySuggestions: client.getDirectorySuggestions,
+    }),
+  ).rejects.toBeInstanceOf(UnresolvedFileLinkError);
+  expect(searches).toEqual([canary, other]);
 });
 
 it("distinguishes dotted and extensionless folders from files using the filesystem", async () => {

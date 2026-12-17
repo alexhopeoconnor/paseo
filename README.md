@@ -7,10 +7,11 @@
 ## Workstation fork
 
 This repository maintains the `workstation` branch of [Paseo](https://github.com/getpaseo/paseo)
-against selected upstream releases. The current baseline is upstream **0.21.1**, targeting
+against selected upstream releases. The current baseline is upstream **0.21.5**, targeting
 **Linux amd64**. This repository publishes source; Debian packages, builder archives and
 plugin bundles are built and retained locally, rather than uploaded as GitHub release assets.
-See the [local build and release process](docs/release.md#workstation-fork).
+See the [workstation changes and usage guide](docs/workstation-0.21.5.md) and the
+[local build and release process](docs/release.md#workstation-fork).
 
 Upstream releases are merged into this repository's Git history. The
 [upstream maintenance ledger](docs/upstream-maintenance.md) records which fork
@@ -74,7 +75,7 @@ Retain your pinned builder image or an exported copy if you need to reproduce it
 
 These plugins currently target this workstation fork; stock Paseo compatibility is not
 the supported installation path. They are installed from pinned source revisions and built
-locally, without a shared artifact registry or published binary bundles. The following pins identify the v0.21.1 candidate. Git-source installation requires
+locally, without a shared artifact registry or published binary bundles. The following pins identify the v0.21.5 candidate. Git-source installation requires
 publication of both revisions. For local acceptance, use their signed source clones.
 
 Open **Settings → Plugins** and enable plugins for this host. Git is needed for
@@ -83,14 +84,14 @@ installing Node on your host. Install the reviewed Codium revision:
 
 ```bash
 paseo_cli=/opt/Paseo/resources/bin/paseo
-"$paseo_cli" plugin add github:alexhopeoconnor/paseo-codium --ref 8f6d04274f1f226a8bcb9fbfa8fd6dfbdb4c4a97
+"$paseo_cli" plugin add github:alexhopeoconnor/paseo-codium --ref 73c074e05c50414b46d2b031c3631b8b3a84ad08
 ```
 
 Overview has locked runtime dependencies. Prepare a separate directory for its reviewed
 revision before registering it; a direct Git-source install does not run `npm ci`:
 
 ```bash
-overview_revision=2bad9c2028e5b06286efe915116bd90fc95528a5
+overview_revision=d924ee00a48d41e640ba7cf45270d26d5bfe8fda
 overview_directory="$HOME/.local/share/paseo-plugins/overview-$overview_revision"
 mkdir -p "$(dirname "$overview_directory")"
 git clone --no-checkout https://github.com/alexhopeoconnor/paseo-overview.git "$overview_directory"
@@ -106,12 +107,15 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 Require both plugins to be enabled and running. Keep the registered Overview directory
 in place; prepare a new directory when deliberately selecting a later source revision.
-In the v0.21.1 app, review and approve client plugin execution for the selected host.
+In the v0.21.5 app, review and approve client plugin execution for the selected host.
 Enabling the daemon plugin does not grant the app's execution consent.
-Overview 0.12.7 admits 0.17.6, 0.19.0 and 0.21.1. Codium 0.4.4 admits ^0.19.0 and 0.21.1.
+Overview 0.12.9 and Codium 0.4.6 admit the 0.21.5 and 0.21.2 cores.
+The Codium bridge stays at 0.2.0. Confirm app and daemon admission separately
+from pairing and editing. Restore the previous host before reverting to Overview
+0.12.8 and Codium 0.4.5.
 
 For Codium, follow its [setup guide](https://github.com/alexhopeoconnor/paseo-codium#setup) and
-[companion instructions](https://github.com/alexhopeoconnor/paseo-codium/tree/8f6d04274f1f226a8bcb9fbfa8fd6dfbdb4c4a97/companion).
+[companion instructions](https://github.com/alexhopeoconnor/paseo-codium/tree/73c074e05c50414b46d2b031c3631b8b3a84ad08/companion).
 Build the companion from the same source revision. Both services need the same filesystem paths;
 embedded mode also requires the same Unix user, the companion, and a framing policy that permits your
 Paseo origin. Enter your own HTTPS origin, such as `https://codium.example.com`, in Connection settings.

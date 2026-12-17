@@ -181,12 +181,15 @@ function pinnedWindow(
  * What the sidebar shows of a balance, as its card row reads it but in a few characters. Null when
  * the balance has no amount to show, such as a limit with nothing used or left.
  */
-function shortBalanceText(balance: UsageBalance): string | null {
-  const amount = resolveBalanceAmount(balance);
+function shortBalanceText(
+  balance: UsageBalance,
+  displayAs: UsagePreferences["displayAs"] = "used",
+): string | null {
+  const amount = resolveBalanceAmount(balance, displayAs);
   const format = (value: number) => formatShortAmount(value, balance.unit);
   switch (amount?.kind) {
     case "ofLimit":
-      return amount.used != null ? `${format(amount.used)}/${format(amount.limit)}` : null;
+      return amount.value != null ? `${format(amount.value)}/${format(amount.limit)}` : null;
     case "remaining":
       return format(amount.remaining);
     case "used":
@@ -204,15 +207,16 @@ export function canPinBalance(balance: UsageBalance): boolean {
 function pinnedBalance(
   entry: UsageReportEntry,
   balance: UsageBalance,
+  displayAs: UsagePreferences["displayAs"],
   t: TFunction,
 ): PinnedUsageValue | null {
-  const valueText = shortBalanceText(balance);
+  const valueText = shortBalanceText(balance, displayAs);
   if (valueText === null) return null;
   const name = formatProviderUsageLabel(balance.id, balance.label, t);
   const shortLabel = balance.shortLabel ?? name;
   return {
     key: `${entry.id}/balance/${balance.id}`,
-    label: `${describe(entry, name)} ${resolveBalance(balance, t).amountText}`,
+    label: `${describe(entry, name)} ${resolveBalance(balance, t, undefined, displayAs).amountText}`,
     valueText,
     shortLabel,
     compactLabel: compactShortLabel(shortLabel),
@@ -241,7 +245,7 @@ export function resolvePinnedUsage(
       .map((window) => pinnedWindow(entry, window, preferences, t));
     const balances = (snapshot.report.balances ?? [])
       .filter((balance) => pinned({ sourceId, balanceId: balance.id }))
-      .map((balance) => pinnedBalance(entry, balance, t));
+      .map((balance) => pinnedBalance(entry, balance, preferences.displayAs, t));
     const values = [...windows, ...balances].filter((value) => value !== null);
     if (values.length === 0) return [];
     return [

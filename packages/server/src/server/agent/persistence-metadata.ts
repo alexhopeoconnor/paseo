@@ -15,4 +15,5 @@ export const PRIVATE_WIRE_PERSISTENCE_METADATA_KEYS = [
   "pluginAppendSystemPrompt",
   "daemonAppendSystemPrompt",
   "paseoInstructionReceipt",
+  "claudePromptSnapshot",
 ] as const;

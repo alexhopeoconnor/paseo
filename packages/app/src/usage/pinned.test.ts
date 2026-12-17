@@ -472,6 +472,29 @@ it("localizes pinned labels and meanings while preserving custom window names", 
 });
 
 describe("pinned balances", () => {
+  it("keeps independent reported credit amounts across display changes", () => {
+    const entry = report({
+      sourceId: "zai",
+      sourceLabel: "Z.ai",
+      windows: [],
+      balances: [
+        {
+          id: "weekly",
+          label: "Weekly credits",
+          used: 12,
+          remaining: 9987,
+          limit: 10000,
+          unit: "credits",
+        },
+      ],
+    });
+    const pin = [{ sourceId: "zai", balanceId: "weekly" }];
+    expect(windows([entry], preferences(pin, "remaining"))[0]?.label).toContain(
+      "9,987 / 10,000 left",
+    );
+    expect(windows([entry], preferences(pin, "used"))[0]?.label).toContain("12 / 10,000");
+  });
+
   const claudeWithExtra = report({
     sourceId: "claude",
     sourceLabel: "Claude",

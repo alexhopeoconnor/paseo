@@ -6,7 +6,35 @@ Keep upstream backports separate from fork features. Remove a patch only after i
 replacement passes the listed behavioral checks. The release process is in
 [release.md](release.md#workstation-fork).
 
-## v0.21.1 integration
+## v0.21.5 integration
+
+The two inputs are the signed 0.21.2-workstation.3 source
+`36d1582b84965efd0730f890f92f4e4e42416870` and upstream
+`64cadf189b75995e11d61016ea9b2ec940967a97`. Compare both trees when
+reviewing changes inherited through earlier backports.
+
+| Decision | Contract and regression check                                                                                                                                                                                                                                                                                       |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Keep     | Durable message IDs, immutable prepared bytes, dispatch fences and uncertain outcomes survive reload and restart. Missing images block preparation. Exercise upload failures and direct and queued delivery.                                                                                                        |
+| Combine  | Persist upstream archive cancellation IDs alongside private stop intent. Abort direct preparation and purge confirmed IDs on recovery. Reject reopen during native shutdown. Keep child ownership and remove private metadata including Claude snapshots from projections.                                          |
+| Keep     | Coalesce creation by host, draft and occurrence. A fresh occurrence is independent of the locked submission. The two-part upstream slot from #13077 would join distinct attempts.                                                                                                                                   |
+| Combine  | Capture staged provider, model and options before attachment reads. Completing one submission must preserve subsequent edits.                                                                                                                                                                                       |
+| Combine  | Use upstream tab recovery after the existing panel and archive checks. Record only confirmed bulk results. Keep child visibility local, workspace undo separate and single-terminal close optimistic. Exclude killed terminals and discarded drafts from undo. Exercise split focus and reclose while restore runs. |
+| Replace  | Use upstream streaming and notice rendering where compatible. Check reading anchors, folds, selection and copy across virtualized segments and agent changes.                                                                                                                                                       |
+| Keep     | Exact host/project membership, host-local files, immediate group operations, destination-specific creation and per-host approvals. Test empty and offline hosts, reload, uncertain mutations and suggestion-only matching.                                                                                          |
+| Combine  | Retain plugin capabilities for dirty panels, confirmed opens, project icons and passive rosters. Require exact host admission. Extend bundled Z.ai metering in the existing usage registry.                                                                                                                         |
+| Combine  | Reconcile workflow updates with manual publication, pinned builders, bounded workers and workstation update controls. Regenerate npm and Nix inputs.                                                                                                                                                                |
+| Defer    | Later explorer, workspace, archive-history and usage-launch rewrites. The separate plugin clipboard-button change does not establish terminal paste behavior.                                                                                                                                                       |
+
+Selected changes from the fixed snapshot
+`bc41c951b2baa530b776ff9da080993fb17ceb9a` are #12815 active host routes
+(`ef68be74c`), #13230 observed OpenCode context (`19a228f20`), #13511
+heartbeat counts (`db3ce31ab`), #13314 Codex session ownership
+(`8c30f73fc`) and #13595 history visibility across agent changes
+(`bc41c951b`, adapted to the retained stream strategy). No later branch is a
+build input.
+
+## Historical v0.21.1 integration
 
 The candidate integrates upstream `cfdc734f2bf8a4468138ed1ac9d90510ab872b80`
 with the published workstation ancestor `93aa430e022feeaa959c916822a8195f14b5ac17`.
@@ -35,7 +63,7 @@ The complete v0.21.1 history includes #12599, #12823, #12818, #12819, #12825,
 Review against [upstream #13077](https://github.com/getpaseo/paseo/pull/13077)
 uses its final head `701e44998fa3099212684e07170b5ab4b67f080f` and merge
 `49c2dcfebfe35a17a16ee6546f773b21b5743173`, rather than moving `main`.
-The selected upstream release remains v0.21.1.
+That review used upstream v0.21.1.
 
 - Retain the fork's existing durable pending/dispatch protection. Matched checks
   on workstation.8 and the proposed upstream-style reactive slot both retained

@@ -245,6 +245,38 @@ export const PASEO_TOOL_CATALOG = {
       inputOrder: ["query", "projectId", "cwd", "includeBackground", "limit", "serverId"],
     },
   },
+  list_projects: {
+    label: "List projects",
+    completedLabel: "Listed projects",
+    context: field("serverId"),
+    detail: {
+      inputOrder: ["serverId"],
+    },
+  },
+  inspect_project_group: {
+    label: "Inspect project group",
+    completedLabel: "Inspected project group",
+    context: field("logicalGroupId"),
+    detail: {
+      inputOrder: ["logicalGroupId", "serverIds"],
+    },
+  },
+  link_projects: {
+    label: "Link projects",
+    completedLabel: "Linked projects",
+    context: field("logicalGroupId"),
+    detail: {
+      inputOrder: ["logicalGroupId", "operationId", "members"],
+    },
+  },
+  unlink_projects: {
+    label: "Unlink projects",
+    completedLabel: "Unlinked projects",
+    context: field("logicalGroupId"),
+    detail: {
+      inputOrder: ["logicalGroupId", "operationId", "members"],
+    },
+  },
   inspect_workspace: {
     label: "Inspect workspace",
     completedLabel: "Inspected workspace",

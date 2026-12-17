@@ -358,6 +358,8 @@ test("focused contracts stay inside existing required checks", () => {
   assert.match(server, /npm run test --workspace=@getpaseo\/server/);
   assert.ok(!jobs.has("hub-cli-contract"));
 
+  assert.match(desktop, /PASEO_WEB_PLATFORM=electron npx expo export --platform web/);
+  assert.match(desktop, /E2E_WEB_DIST_DIR: packages\/app\/dist/);
   assert.match(desktop, /test:e2e:renderer/);
   assert.match(desktop, /test:e2e:browser-tabs/);
   assert.match(desktop, /npm run test --workspace=@getpaseo\/desktop/);
@@ -627,6 +629,29 @@ test("Docker image installs the daemon closure traced from the lockfile tree", (
   assert.doesNotMatch(finalStage, /\bnpm\b/, "the final stage never talks to the npm registry");
   assert.match(finalStage, /COPY --from=\S+ \/opt\/paseo \/opt\/paseo/);
   assert.match(finalStage, /\/usr\/local\/bin\/paseo\b/, "paseo is on PATH");
+});
+
+test("Docker checks build every published platform on a native runner without publishing", () => {
+  const source = readFileSync(dockerWorkflowPath, "utf8");
+  const jobs = jobBlocks(source);
+  const build = jobs.get("build").join("\n");
+  const publish = jobs.get("publish").join("\n");
+  const platforms = /^  PLATFORMS: (.+)$/m.exec(source)[1].split(",");
+  const targets = [...build.matchAll(/- platform: (\S+)\s+runner: (\S+)/g)];
+  assert.deepEqual(
+    targets.map(([, platform]) => platform),
+    platforms,
+  );
+  for (const [, platform, runner] of targets) {
+    assert.equal(runner.endsWith("-arm"), platform === "linux/arm64");
+  }
+  assert.match(build, /runs-on: \$\{\{ matrix.runner \}\}/);
+  assert.match(build, /platforms: \$\{\{ matrix.platform \}\}/);
+  assert.match(build, /fail-fast: false/);
+  assert.match(build, /push: false/);
+  assert.doesNotMatch(build, /setup-qemu|packages: write|push: true/);
+  assert.match(publish, /platforms: \$\{\{ env.PLATFORMS \}\}/);
+  assert.match(publish, /push: true/);
 });
 
 test("packaging workflows are manual-only without pull-request runners", () => {
@@ -949,11 +974,7 @@ test("Windows units and integration run independently with complete routed cover
   // Each vitest start costs about half a minute on Windows, so the
   // name-filtered files share one invocation and one combined filter.
   assert.equal(invocations.length, 2);
-  assert.ok(
-    invocations.every((command) =>
-      command.startsWith("vitest run --fileParallelism --maxWorkers=3 "),
-    ),
-  );
+  assert.ok(invocations.every((command) => command.startsWith("vitest run --fileParallelism ")));
   assert.doesNotMatch(invocations[0], / -t /);
   assert.match(invocations[0], /src\/server\/provider-subagent-snapshots\.e2e\.test\.ts/);
   assert.equal(

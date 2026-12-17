@@ -43,6 +43,7 @@ export interface DerivedProjectsResult {
 }
 
 export interface UseProjectsResult {
+  runtimeStates: readonly ProjectHostRuntimeState[];
   projects: ProjectSummary[];
   hostErrors: ProjectHostError[];
   isLoading: boolean;
@@ -189,6 +190,7 @@ export function useProjects(options: UseProjectsOptions = {}): UseProjectsResult
 
   return {
     ...derived,
+    runtimeStates,
     refetch,
   };
 }

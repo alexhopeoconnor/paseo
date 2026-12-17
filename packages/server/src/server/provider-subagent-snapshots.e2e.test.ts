@@ -31,7 +31,7 @@ test("passive native snapshots distinguish residency without loading or replayin
   const api = createPaseoApi(client);
   try {
     await client.connect();
-    const parent = await client.createAgent({ provider: "codex", cwd: daemon.staticDir });
+    const parent = await client.createAgent({ provider: "codex", cwd: daemon.workDir });
     const manager = daemon.daemon.agentManager;
     const create = vi.spyOn(manager, "createAgent");
     const resume = vi.spyOn(manager, "resumeAgentFromPersistence");
@@ -92,7 +92,7 @@ test("passive native snapshots distinguish residency without loading or replayin
     await manager.archiveSnapshot(parent.id, new Date().toISOString());
     await expect(handle.providerSubagents.snapshot()).rejects.toThrow("Agent is archived");
     const internal = await manager.createAgent(
-      { provider: "codex", cwd: daemon.staticDir, internal: true },
+      { provider: "codex", cwd: daemon.workDir, internal: true },
       undefined,
       { workspaceId: undefined },
     );
@@ -112,7 +112,7 @@ test("passive snapshot rechecks residency after asynchronous metadata lookup", a
   const client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
   try {
     await client.connect();
-    const parent = await client.createAgent({ provider: "codex", cwd: daemon.staticDir });
+    const parent = await client.createAgent({ provider: "codex", cwd: daemon.workDir });
     const storage = daemon.daemon.agentStorage;
     const originalGet = storage.get.bind(storage);
     let arrived = false;

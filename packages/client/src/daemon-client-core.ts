@@ -4445,6 +4445,8 @@ export class DaemonClientCore {
       query?: string;
       workspaceId?: string;
       includeBackground?: boolean;
+      /** Rows archived before this one. Only a host with `features.archiveHeads` honours it. */
+      before?: { archivedAt: string; workspaceId: string };
       signal?: AbortSignal;
     },
     requestId?: string,
@@ -7087,6 +7089,8 @@ export class DaemonClientCore {
   async getProvidersSnapshot(options?: {
     cwd?: string;
     ifNoneMatch?: string;
+    /** Hashes of snapshot bodies the caller holds; the daemon omits a body it names. */
+    knownHashes?: string[];
     requestId?: string;
   }): Promise<GetProvidersSnapshotPayload> {
     const payload = await this.requestProvidersSnapshot(options);
@@ -7096,6 +7100,7 @@ export class DaemonClientCore {
   private requestProvidersSnapshot(options?: {
     cwd?: string;
     ifNoneMatch?: string;
+    knownHashes?: string[];
     requestId?: string;
   }): Promise<GetProvidersSnapshotPayload> {
     return this.sendCorrelatedSessionRequest({
@@ -7104,6 +7109,7 @@ export class DaemonClientCore {
         type: "get_providers_snapshot_request",
         cwd: options?.cwd,
         ifNoneMatch: options?.ifNoneMatch,
+        knownHashes: options?.knownHashes,
       },
       responseType: "get_providers_snapshot_response",
     });

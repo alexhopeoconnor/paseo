@@ -124,15 +124,21 @@ function typeText(mounted: MountedTerminal, text: string): void {
     );
 }
 
-/** A native paste of plain text into xterm's textarea. */
+// Firefox can ignore clipboardData supplied to an untrusted ClipboardEvent.
+// Bind the test transfer explicitly without touching the system clipboard.
+function pasteEvent(clipboardData: DataTransfer): ClipboardEvent {
+  const event = new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true });
+  if (event.clipboardData !== clipboardData) {
+    Object.defineProperty(event, "clipboardData", { value: clipboardData });
+  }
+  return event;
+}
+
+/** A synthetic paste of plain text into xterm's textarea. */
 function pasteText(mounted: MountedTerminal, text: string): void {
   const clipboardData = new DataTransfer();
   clipboardData.setData("text/plain", text);
-  mounted.host
-    .querySelector(".xterm-helper-textarea")
-    ?.dispatchEvent(
-      new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
-    );
+  mounted.host.querySelector(".xterm-helper-textarea")?.dispatchEvent(pasteEvent(clipboardData));
 }
 
 function createTerminalHost(input: CreateTerminalHostInput): MountedTerminal {
@@ -516,26 +522,43 @@ describe("terminal emulator runtime in a real browser", () => {
     },
   );
 
-  it("pastes clipboard text on Ctrl+V without reading the clipboard image", async () => {
+  it.each([false, true])(
+    "leaves Ctrl+V to one native text paste even if async reads reject (shift=%s)",
+    async (shiftKey) => {
+      const mounted = createTerminalHost({ width: 720, height: 360, isMac: false });
+      await waitFor({ predicate: () => mounted.sizes.length > 0 });
+      const readText = vi
+        .spyOn(mounted.clipboard, "readText")
+        .mockRejectedValue(new Error("NotAllowedError"));
+      mounted.runtime.setPendingModifiers({
+        pendingModifiers: { ctrl: false, shift: true, alt: false },
+      });
+
+      // Synthetic key events do not generate a trusted browser paste. Deliver the
+      // corresponding DOM event separately and assert there is no second path.
+      expect(dispatchTerminalKey({ host: mounted.host, key: "v", ctrlKey: true, shiftKey })).toBe(
+        true,
+      );
+      pasteText(mounted, "clipboard text");
+
+      await waitFor({ predicate: () => mounted.inputs.length === 1 });
+      await nextFrame();
+      expect(mounted.inputs).toEqual(["clipboard text"]);
+      expect(readText).not.toHaveBeenCalled();
+      expect(mounted.filePastes).toEqual([]);
+      expect(mounted.clipboard.imageReads).toBe(0);
+    },
+  );
+
+  it("hands a native file-only paste to onFilePaste without sending terminal text", async () => {
     const mounted = createTerminalHost({ width: 720, height: 360, isMac: false });
     await waitFor({ predicate: () => mounted.sizes.length > 0 });
-    mounted.clipboard.text = "clipboard text";
-    mounted.clipboard.image = { mimeType: "image/png", bytes: [1, 2, 3] };
-
-    dispatchTerminalKey({ host: mounted.host, key: "v", ctrlKey: true });
-
-    expect(mounted.filePastes).toHaveLength(1);
-    await expect(mounted.filePastes[0]).resolves.toBeNull();
-    expect(mounted.inputs).toEqual(["clipboard text"]);
-    expect(mounted.clipboard.imageReads).toBe(0);
-  });
-
-  it("hands the clipboard image to onFilePaste on Ctrl+V when there is no text", async () => {
-    const mounted = createTerminalHost({ width: 720, height: 360, isMac: false });
-    await waitFor({ predicate: () => mounted.sizes.length > 0 });
-    mounted.clipboard.image = { mimeType: "image/jpeg", bytes: [1, 2, 3] };
-
-    dispatchTerminalKey({ host: mounted.host, key: "v", ctrlKey: true });
+    expect(dispatchTerminalKey({ host: mounted.host, key: "v", ctrlKey: true })).toBe(true);
+    const transfer = new DataTransfer();
+    transfer.items.add(
+      new File([new Uint8Array([1, 2, 3])], "clipboard.jpg", { type: "image/jpeg" }),
+    );
+    mounted.host.querySelector(".xterm-helper-textarea")!.dispatchEvent(pasteEvent(transfer));
 
     expect(mounted.filePastes).toHaveLength(1);
     await expect(mounted.filePastes[0]).resolves.toEqual({
@@ -551,11 +574,7 @@ describe("terminal emulator runtime in a real browser", () => {
     await waitFor({ predicate: () => mounted.sizes.length > 0 });
     const transfer = new DataTransfer();
     transfer.items.add(new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" }));
-    const event = new ClipboardEvent("paste", {
-      clipboardData: transfer,
-      bubbles: true,
-      cancelable: true,
-    });
+    const event = pasteEvent(transfer);
 
     mounted.host.querySelector(".xterm-helper-textarea")!.dispatchEvent(event);
 
@@ -577,11 +596,7 @@ describe("terminal emulator runtime in a real browser", () => {
     transfer.setData("text/plain", "echo hi");
     transfer.items.add(new File([new Uint8Array([1])], "shot.png", { type: "image/png" }));
 
-    mounted.host
-      .querySelector(".xterm-helper-textarea")!
-      .dispatchEvent(
-        new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }),
-      );
+    mounted.host.querySelector(".xterm-helper-textarea")!.dispatchEvent(pasteEvent(transfer));
 
     await waitFor({ predicate: () => mounted.inputs.length > 0 });
     expect(mounted.inputs).toEqual(["echo hi"]);
@@ -910,22 +925,34 @@ describe("incremental replay lifecycle", () => {
     expect(mounted.inputs[0]?.startsWith("\x1b]4;1;rgb:")).toBe(true);
   });
 
-  it("keeps what the user types, but not pastes, while a replay is still parsing", async () => {
-    const mounted = createTerminalHost({ width: 720, height: 360 });
-    await waitFor({ predicate: () => mounted.sizes.length > 0 });
-    mounted.runtime.replay({ type: "begin" });
-    mounted.runtime.replay({ type: "data", data: terminalOutput("\x1b]4;1;?\x07restored") });
-    mounted.runtime.replay({ type: "end" });
+  it.each([false, true])(
+    "suppresses Ctrl+V/Shift+V paste during replay but accepts a later paste (shift=%s)",
+    async (shiftKey) => {
+      const mounted = createTerminalHost({ width: 720, height: 360, isMac: false });
+      await waitFor({ predicate: () => mounted.sizes.length > 0 });
+      mounted.runtime.replay({ type: "begin" });
+      mounted.runtime.replay({ type: "data", data: terminalOutput("\x1b]4;1;?\x07restored") });
+      mounted.runtime.replay({ type: "end" });
 
-    typeText(mounted, "a");
-    pasteText(mounted, "echo one\necho two\n");
-    typeText(mounted, "f");
-    await new Promise<void>((resolve) =>
-      mounted.runtime.write({ data: terminalOutput("live"), onCommitted: resolve }),
-    );
+      typeText(mounted, "a");
+      expect(dispatchTerminalKey({ host: mounted.host, key: "v", ctrlKey: true, shiftKey })).toBe(
+        true,
+      );
+      pasteText(mounted, "echo one\necho two\n");
+      typeText(mounted, "f");
+      await new Promise<void>((resolve) =>
+        mounted.runtime.write({ data: terminalOutput("live"), onCommitted: resolve }),
+      );
 
-    expect(mounted.inputs).toEqual(["a", "f"]);
-  });
+      expect(mounted.inputs).toEqual(["a", "f"]);
+      expect(dispatchTerminalKey({ host: mounted.host, key: "v", ctrlKey: true, shiftKey })).toBe(
+        true,
+      );
+      pasteText(mounted, "after replay");
+      await waitFor({ predicate: () => mounted.inputs.length === 3 });
+      expect(mounted.inputs).toEqual(["a", "f", "after replay"]);
+    },
+  );
 
   it("measures emoji clusters with the daemon's grapheme widths and copies them intact", async () => {
     const mounted = createTerminalHost({ width: 720, height: 360 });

@@ -30,7 +30,14 @@ vi.mock("@react-native-async-storage/async-storage", () => ({
 }));
 
 vi.mock("@/hooks/use-projects", () => ({
-  useProjects: () => ({ projects: appProjects.value, refetch: () => undefined }),
+  useProjects: () => ({
+    runtimeStates: Array.from(hostState.statuses, ([serverId, status]) => ({
+      serverId,
+      isOnline: status === "online",
+    })),
+    projects: appProjects.value,
+    refetch: () => undefined,
+  }),
 }));
 
 vi.mock("@/runtime/host-features", () => ({

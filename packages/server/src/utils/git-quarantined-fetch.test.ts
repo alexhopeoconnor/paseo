@@ -813,9 +813,16 @@ describe("runQuarantinedGitFetch: repository layouts", () => {
     expect((await remoteTrackingRefs(fx))["refs/remotes/origin/main"]).toBe(tip);
     const packs = await readdir(join(fx.objects(), "pack"));
     expect(packs.some((name) => name.endsWith(".promisor"))).toBe(true);
-    await expect(
-      fx.git(fx.clone, ["cat-file", "-e", blob], { GIT_NO_LAZY_FETCH: "1" }),
-    ).rejects.toThrow();
+    // Enumerate the local objects without asking Git to resolve (and possibly
+    // lazily fetch) the missing blob. This also works before GIT_NO_LAZY_FETCH.
+    const local = await fx.git(fx.clone, [
+      "cat-file",
+      "--batch-all-objects",
+      "--batch-check=%(objectname)",
+    ]);
+    const ids = local.split(/\s+/);
+    expect(ids).toContain(tip);
+    expect(ids).not.toContain(blob);
     expect(await fx.git(fx.clone, ["show", "origin/main:lazy.txt"])).toBe(secret.trim());
     await expectNoQuarantineResidue(fx.objects());
   });

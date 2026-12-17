@@ -121,6 +121,49 @@ describe("useFileLink", () => {
     cleanup();
   });
 
+  it.each([true, false])(
+    "resolves cutover-check.txt only when the selected workspace reports the file (exists=%s)",
+    async (exists) => {
+      const getDirectorySuggestions = vi.fn(async () =>
+        resolvedSuggestions(exists ? [{ path: "cutover-check.txt", kind: "file" }] : []),
+      );
+      const openedFiles: OpenedFile[] = [];
+      const toast = createToast();
+      const { result } = renderHook(
+        () =>
+          useFileLink({
+            href: "http://cutover-check.txt",
+            text: "cutover-check.txt",
+            markup: "linkify",
+          }),
+        { wrapper: createWrapper({ client: { getDirectorySuggestions }, openedFiles, toast }) },
+      );
+      act(() => result.current.onPress());
+      await waitFor(() => {
+        if (exists) {
+          expect(openedFiles).toHaveLength(1);
+        } else {
+          expect(toast.show).toHaveBeenCalledWith("No file found for cutover-check.txt", {
+            variant: "error",
+            testID: "assistant-file-link-not-found-toast",
+          });
+        }
+      });
+      expect(getDirectorySuggestions).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cwd: "/Users/test/project",
+          query: "cutover-check.txt",
+          matchMode: "suffix",
+        }),
+      );
+      expect(openedFiles).toHaveLength(exists ? 1 : 0);
+      if (exists) {
+        expect(openedFiles[0]?.target.path).toBe("/Users/test/project/cutover-check.txt");
+        expect(toast.show).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it("returns the same object across no-op parent rerenders", () => {
     const getDirectorySuggestions = vi.fn(async () => resolvedSuggestions([]));
     const queryClient = createQueryClient();
@@ -346,6 +389,57 @@ describe("useFileLink", () => {
     expect(getDirectorySuggestions).toHaveBeenCalledTimes(1);
     expect(openedFiles).toEqual([]);
   });
+
+  it.each([
+    { kind: "found", entries: [{ path: "docs/dumm.md", kind: "file" as const }] },
+    { kind: "missing", entries: [] },
+  ])(
+    "does not deliver a delayed $kind lookup to another workspace at the same root",
+    async ({ entries }) => {
+      const deferred = createDeferred<DirectorySuggestionResult>();
+      const getDirectorySuggestions = vi.fn(() => deferred.promise);
+      const openedFiles: OpenedFile[] = [];
+      const toast = createToast();
+      const queryClient = createQueryClient();
+      const SwitchWorkspace = React.createContext<(id: string) => void>(() => {});
+      function Wrapper({ children }: { children: ReactNode }) {
+        const [workspaceId, setWorkspaceId] = useState("workspace-a");
+        const openInWorkspace = useCallback(
+          (target: InlinePathTarget, disposition: OpenFileDisposition) => {
+            openedFiles.push({ target, disposition });
+          },
+          [],
+        );
+        const client = useMemo(() => ({ getDirectorySuggestions }), []);
+        return (
+          <QueryClientProvider client={queryClient}>
+            <AssistantFileLinkResolverProvider
+              client={client}
+              serverId="server-1"
+              workspaceId={workspaceId}
+              workspaceRoot="/Users/test/project"
+              onOpenWorkspaceFile={openInWorkspace}
+              toast={toast}
+            >
+              <SwitchWorkspace.Provider value={setWorkspaceId}>{children}</SwitchWorkspace.Provider>
+            </AssistantFileLinkResolverProvider>
+          </QueryClientProvider>
+        );
+      }
+      const { result } = renderHook(
+        () => ({
+          link: useFileLink(SOURCE),
+          switchWorkspace: React.useContext(SwitchWorkspace),
+        }),
+        { wrapper: Wrapper },
+      );
+      act(() => result.current.link.onPress());
+      act(() => result.current.switchWorkspace("workspace-b"));
+      await resolveLookupAndDeliver(deferred, resolvedSuggestions(entries));
+      expect(openedFiles).toEqual([]);
+      expect(toast.show).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("inspecting a link before acting on it", () => {

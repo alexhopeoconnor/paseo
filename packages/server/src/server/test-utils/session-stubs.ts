@@ -78,6 +78,7 @@ export function asAgentStorage(stub: {
     lastUserMessageAtByWorkspace: async () => new Map<string, string>(),
     listByProviderSession: async () => [],
     listByWorkspace: async () => [],
+    onRecordChange: () => () => {},
     ...stub,
   });
 }

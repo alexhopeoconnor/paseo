@@ -24,6 +24,7 @@ vi.mock("@/contexts/toast-context", () => ({
   useOptionalToast: () => null,
 }));
 vi.mock("@/hooks/use-archive-agent", () => ({
+  applyArchivedAgentCloseResults: vi.fn(),
   archiveAgent: vi.fn(async () => undefined),
   clearArchiveAgentPending: vi.fn(),
 }));
@@ -169,7 +170,7 @@ import {
 import { resolveComposerSubmissionIdentity } from "@/composer/submission/recovery";
 import { Composer } from "./index";
 import { ComposerEditingSession } from "./editing-session";
-import { useStagedProviderSwitchStore } from "./provider-switch/store";
+import { captureStagedProviderSwitch, useStagedProviderSwitchStore } from "./provider-switch/store";
 import { persistPastedTextAttachment } from "./pasted-text-attachment";
 import { useAgentInputDraft } from "./draft/input-draft";
 import {
@@ -1152,6 +1153,60 @@ describe("Composer submission lifecycle", () => {
         acceptedAt: expect.any(Number),
       });
       expect(onSubmit).not.toHaveBeenCalled();
+    } finally {
+      useStagedProviderSwitchStore.getState().clear("server", "agent-a");
+      useSessionStore.getState().clearSession("server");
+    }
+  });
+
+  it("keeps the queued checkpoint and provider dispatch bound to the original staged choice", async () => {
+    const reservation = createDeferred<void>();
+    const records: SubmissionRecoveryRecord[] = [];
+    __setSubmissionRecoveryStoreForTests(
+      createRecoveryStore({
+        putGate: reservation.promise,
+        onPut: (record) => records.push(record),
+      }),
+    );
+    makeAgentRunning("agent-a");
+    enableAgentMessageQueue();
+    const original = {
+      provider: "claude" as const,
+      model: "claude-sonnet-4-5",
+      thinkingOptionId: null,
+      modeId: null,
+      providerOptions: { reasoning: "high" },
+    };
+    const newer = { ...original, model: "claude-opus-4-5" };
+    useStagedProviderSwitchStore.getState().stage("server", "agent-a", original);
+    const switchAgentProvider = vi.fn(async () => ({}));
+    hostRuntimeTestState.client = { sendAgentMessage: vi.fn(), switchAgentProvider };
+    hostRuntimeTestState.isConnected = true;
+    const source = createTextSource("captured provider choice");
+    const composer = mountComposer();
+    try {
+      composer.render({ agentId: "agent-a", source, onSubmit: vi.fn() });
+      await settleReact();
+      const textarea = composer.container.querySelector("textarea");
+      if (!(textarea instanceof HTMLTextAreaElement))
+        throw new Error("composer textarea not found");
+      await queueWithKeyboard(textarea);
+      await waitForReact(() => records.length === 1);
+      expect(records[0]?.submission.providerSwitch).toEqual(original);
+      act(() => {
+        useStagedProviderSwitchStore.getState().stage("server", "agent-a", newer);
+      });
+      await act(async () => reservation.resolve());
+      await waitForReact(() => switchAgentProvider.mock.calls.length === 1);
+      expect(switchAgentProvider).toHaveBeenCalledWith(
+        "agent-a",
+        expect.objectContaining({
+          provider: original.provider,
+          model: original.model,
+          messageId: records[0]?.clientMessageId,
+        }),
+      );
+      expect(captureStagedProviderSwitch("server", "agent-a")?.snapshot).toEqual(newer);
     } finally {
       useStagedProviderSwitchStore.getState().clear("server", "agent-a");
       useSessionStore.getState().clearSession("server");
@@ -4045,9 +4100,7 @@ describe("Composer submission lifecycle", () => {
       text: "queued draft",
       attachments: [],
     });
-    expect(useStagedProviderSwitchStore.getState().stagedByKey.get("server:agent-a")).toEqual(
-      providerSwitch,
-    );
+    expect(captureStagedProviderSwitch("server", "agent-a")?.snapshot).toEqual(providerSwitch);
     expect(onClaim).not.toHaveBeenCalled();
     expect(onSubmit).not.toHaveBeenCalled();
 

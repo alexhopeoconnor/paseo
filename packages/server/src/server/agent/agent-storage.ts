@@ -137,6 +137,8 @@ const RAW_STORED_AGENT_SCHEMA = z
     internal: z.boolean().optional(),
     background: z.boolean().optional(),
     archivedAt: z.string().nullable().optional(),
+    /** Queued message IDs cleared by an archive whose durable store removal is not yet confirmed. */
+    archivedQueueIds: z.array(z.string().min(1)).optional(),
     // This private guard records only that an archive/terminate transition began
     // before its provider supplied a resumable identity. It is intentionally
     // opaque here so malformed-present data stays fail-closed in the manager.
@@ -207,6 +209,8 @@ interface KnownStoredAgentRecord {
   internal?: boolean;
   background?: boolean;
   archivedAt?: string | null;
+  /** Queued message IDs cleared by an archive whose durable store removal is not yet confirmed. */
+  archivedQueueIds?: string[];
   [ARCHIVE_STOP_INTENT_RECORD_KEY]?: unknown;
   owner?: AgentOwner;
 }
@@ -273,6 +277,7 @@ const STORED_RECORD_KEYS = new Set([
   "internal",
   "background",
   "archivedAt",
+  "archivedQueueIds",
   ARCHIVE_STOP_INTENT_RECORD_KEY,
   "owner",
 ]);
@@ -544,6 +549,9 @@ function mergeStoredAgentSnapshot(
   if (existing && existing.archivedAt !== undefined) {
     record.archivedAt = existing.archivedAt;
   }
+  if (existing?.archivedQueueIds?.length) {
+    record.archivedQueueIds = [...existing.archivedQueueIds];
+  }
   if (existing?.background) {
     record.background = true;
   }
@@ -558,8 +566,18 @@ function mergeStoredAgentSnapshot(
   return record;
 }
 
+export interface AgentRecordChange {
+  /** Null when the record is new. */
+  previous: StoredAgentRecord | null;
+  /** Null when the record was removed. */
+  next: StoredAgentRecord | null;
+}
+
+export type AgentRecordChangeListener = (change: AgentRecordChange) => void;
+
 export class AgentStorage {
   private cache: Map<string, StoredAgentRecord> = new Map();
+  private readonly recordChangeListeners = new Set<AgentRecordChangeListener>();
   private pathById: Map<string, string> = new Map();
   private pathsById: Map<string, Set<string>> = new Map();
   private pendingWrites: Map<string, Promise<void>> = new Map();
@@ -585,6 +603,29 @@ export class AgentStorage {
 
   async initialize(): Promise<void> {
     await this.load();
+  }
+
+  /**
+   * Called after a record is stored or removed, once the cache holds the change. Runs on every
+   * write, including each snapshot of a streaming agent, so a listener must stay cheap. A
+   * listener that throws is logged and does not fail the write.
+   */
+  onRecordChange(listener: AgentRecordChangeListener): () => void {
+    this.recordChangeListeners.add(listener);
+    return () => {
+      this.recordChangeListeners.delete(listener);
+    };
+  }
+
+  private emitRecordChange(change: AgentRecordChange): void {
+    for (const listener of Array.from(this.recordChangeListeners)) {
+      try {
+        listener(change);
+      } catch (error) {
+        const agentId = change.next?.id ?? change.previous?.id;
+        this.logger.error({ err: error, agentId }, "Agent record change listener failed");
+      }
+    }
   }
 
   async listAll(): Promise<StoredAgentRecord[]> {
@@ -718,15 +759,18 @@ export class AgentStorage {
   }
 
   async listByProviderSession(
-    provider: string,
+    provider: string | readonly string[],
     providerHandleId: string,
     options?: { includePreviousSessions?: boolean },
   ): Promise<StoredAgentRecord[]> {
     await this.load();
     const includePrevious = options?.includePreviousSessions === true;
     const matchesHandle = (handle: StoredPersistenceHandle | null | undefined) =>
-      handle?.provider === provider &&
-      (handle.sessionId === providerHandleId || handle.nativeHandle === providerHandleId);
+      !!handle &&
+      (handle.sessionId === providerHandleId || handle.nativeHandle === providerHandleId) &&
+      (typeof provider === "string"
+        ? handle.provider === provider
+        : provider.includes(handle.provider));
     return Array.from(this.cache.values()).filter(
       (record) =>
         matchesHandle(record.persistence) ||
@@ -769,6 +813,16 @@ export class AgentStorage {
       // carry them, so a normal write must never erase the switch history.
       if (next.previousSessions === undefined && existing?.previousSessions !== undefined) {
         next = { ...next, previousSessions: existing.previousSessions };
+      }
+      // Archived queue cancellation IDs are only cleared via setArchivedQueueIds.
+      // A concurrent upsert from an older read must not erase pending IDs.
+      if (existing?.archivedQueueIds?.length) {
+        next = {
+          ...next,
+          archivedQueueIds: Array.from(
+            new Set([...existing.archivedQueueIds, ...(next.archivedQueueIds ?? [])]),
+          ),
+        };
       }
       if (options?.clearArchiveStopIntent) {
         next = withoutArchiveStopIntent(next);
@@ -867,9 +921,11 @@ export class AgentStorage {
       this.removeIndexedPath(agentId, previousPath);
     }
 
+    const previousRecord = this.cache.get(agentId) ?? null;
     this.cache.set(agentId, record);
     this.indexOwner(record);
     this.pathById.set(agentId, nextPath);
+    this.emitRecordChange({ previous: previousRecord, next: record });
   }
 
   beginDelete(agentId: string): void {
@@ -911,10 +967,12 @@ export class AgentStorage {
       this.refreshPromptTime(workspaceId);
     }
     this.removeParentIndex(agentId);
+    const removed = this.cache.get(agentId) ?? null;
     this.cache.delete(agentId);
     this.removeOwnerIndex(agentId);
     this.pathById.delete(agentId);
     this.pathsById.delete(agentId);
+    if (removed) this.emitRecordChange({ previous: removed, next: null });
   }
 
   async applySnapshot(
@@ -941,6 +999,36 @@ export class AgentStorage {
         options,
       }),
     );
+  }
+
+  async setArchivedQueueIds(
+    agentId: string,
+    ids: readonly string[] | undefined,
+    options?: { mode?: "replace" | "merge" | "remove" },
+  ): Promise<void> {
+    await this.load();
+    const mode = options?.mode ?? "replace";
+    await this.queueRecordMutation(agentId, (existing) => {
+      if (!existing) return null;
+      const prev = existing.archivedQueueIds ?? [];
+      let next: string[];
+      if (mode === "merge") {
+        next = Array.from(new Set([...prev, ...(ids ?? [])]));
+      } else if (mode === "remove") {
+        const toRemove = new Set(ids ?? []);
+        next = prev.filter((id) => !toRemove.has(id));
+      } else {
+        next = Array.from(new Set(ids ?? []));
+      }
+      if (prev.length === next.length && prev.every((id, index) => id === next[index])) {
+        return null;
+      }
+      if (!next.length) {
+        const { archivedQueueIds: _removed, ...rest } = existing;
+        return rest;
+      }
+      return { ...existing, archivedQueueIds: next };
+    });
   }
 
   async setTitle(agentId: string, title: string): Promise<void> {

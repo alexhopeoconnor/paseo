@@ -177,19 +177,17 @@ export async function encodeAttachmentsForSend(
             mimeType: attachment.mimeType,
           };
         } catch (error) {
-          console.error("[attachments] Failed to encode attachment for send", {
-            id: attachment.id,
-            error,
-          });
-          return null;
+          throw new Error(
+            `Unable to read image attachment: ${attachment.fileName || attachment.id}`,
+            {
+              cause: error,
+            },
+          );
         }
       }),
     );
 
-    const valid = encoded.filter(
-      (entry): entry is { data: string; mimeType: string } => entry !== null,
-    );
-    return valid.length > 0 ? valid : undefined;
+    return encoded;
   });
 }
 
@@ -260,7 +258,17 @@ export async function uploadImageAttachments(input: {
     const uploaded: UploadedFileAttachment[] = [];
     for (const attachment of input.images ?? []) {
       const fileName = resolveUploadedImageFileName(attachment);
-      const bytes = await readAttachmentBytes(attachment);
+      let bytes: Uint8Array;
+      try {
+        bytes = await readAttachmentBytes(attachment);
+      } catch (error) {
+        throw new Error(
+          `Unable to read image attachment: ${attachment.fileName || attachment.id}`,
+          {
+            cause: error,
+          },
+        );
+      }
       if (bytes.byteLength > FILE_UPLOAD_MAX_BYTES) {
         throw new Error(i18n.t("composer.errors.fileTooLarge", { size: "50MB", fileName }));
       }
@@ -278,7 +286,7 @@ export async function uploadImageAttachments(input: {
       });
     }
 
-    return uploaded;
+    return uploaded.length > 0 ? uploaded : undefined;
   });
 }
 
@@ -312,6 +320,9 @@ export async function prepareImageAttachmentsForSend(input: {
   }
 
   if (input.inlineImages && input.inlineImages.length > 0) {
+    if (input.inlineImages.length !== input.images.length) {
+      throw new Error("Prepared image attachments are incomplete");
+    }
     return { images: input.inlineImages };
   }
   const images = await encodeAttachmentsForSend(input.images);

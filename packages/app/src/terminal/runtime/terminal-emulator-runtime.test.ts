@@ -723,7 +723,7 @@ describe("terminal-emulator-runtime clipboard shortcuts", () => {
     expect(preventDefault).not.toHaveBeenCalled();
   });
 
-  it("copies and pastes through the Clipboard API when it is available", async () => {
+  it("copies through the Clipboard API but leaves both paste gestures to the browser", () => {
     const clipboard = createClipboard(true);
     const { handler, paste } = attachKeyHandler({ clipboard, selection: "selected text" });
 
@@ -734,8 +734,13 @@ describe("terminal-emulator-runtime clipboard shortcuts", () => {
 
     const pasteKey = ctrlKey("v");
     expect(handler(pasteKey.event)).toBe(false);
-    expect(pasteKey.preventDefault).toHaveBeenCalledTimes(1);
-    expect(clipboard.readText).toHaveBeenCalledTimes(1);
-    await vi.waitFor(() => expect(paste).toHaveBeenCalledWith("clipboard text"));
+    expect(pasteKey.preventDefault).not.toHaveBeenCalled();
+    expect(clipboard.readText).not.toHaveBeenCalled();
+    expect(paste).not.toHaveBeenCalled();
+    const shifted = ctrlKey("v");
+    Object.defineProperty(shifted.event, "shiftKey", { value: true });
+    expect(handler(shifted.event)).toBe(false);
+    expect(shifted.preventDefault).not.toHaveBeenCalled();
+    expect(clipboard.readText).not.toHaveBeenCalled();
   });
 });

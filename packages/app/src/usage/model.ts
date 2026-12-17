@@ -43,24 +43,30 @@ export function usagePinRowLabel(input: {
 export interface ResolvedBalance {
   /** What the balance card row shows: "$14.00 / $50.00", "420 left", "$3.20". */
   amountText: string;
-  /** The share of the limit used, when the balance has a limit. */
-  usedPct: number | null;
+  /** The share displayed, in the same direction as the amount. */
+  meterPct: number | null;
 }
 
 /**
- * Which amounts a balance reads as: used of its limit, else what is left, else what was used. The
+ * Prefer the reported value for the chosen direction. Providers may round each field independently. The
  * card row and the sidebar each format these, so they always agree on what a balance shows.
  */
 export type BalanceAmount =
-  | { kind: "ofLimit"; used: number | null; limit: number }
+  | { kind: "ofLimit"; value: number | null; limit: number; displayAs: UsageDisplayAs }
   | { kind: "remaining"; remaining: number }
   | { kind: "used"; used: number };
 
-export function resolveBalanceAmount(balance: UsageBalance): BalanceAmount | null {
+export function resolveBalanceAmount(
+  balance: UsageBalance,
+  displayAs: UsageDisplayAs = "used",
+): BalanceAmount | null {
   const { used, remaining, limit } = balance;
   if (limit != null && limit > 0) {
-    const usedAmount = used ?? (remaining != null ? limit - remaining : null);
-    return { kind: "ofLimit", used: usedAmount, limit };
+    const value =
+      displayAs === "remaining"
+        ? (remaining ?? (used != null ? limit - used : null))
+        : (used ?? (remaining != null ? limit - remaining : null));
+    return { kind: "ofLimit", value, limit, displayAs };
   }
   if (remaining != null) return { kind: "remaining", remaining };
   if (used != null) return { kind: "used", used };
@@ -72,26 +78,31 @@ export function resolveBalance(
   balance: UsageBalance,
   t: TFunction = i18n.t,
   locale?: string,
+  displayAs: UsageDisplayAs = "used",
 ): ResolvedBalance {
-  const amount = resolveBalanceAmount(balance);
+  const amount = resolveBalanceAmount(balance, displayAs);
   const format = (value: number) => formatAmount(value, balance.unit, locale);
   switch (amount?.kind) {
     case "ofLimit": {
-      const usedText = amount.used != null ? format(amount.used) : "—";
+      const value = amount.value != null ? format(amount.value) : "—";
+      const fraction = `${value} / ${format(amount.limit)}`;
       return {
-        amountText: `${usedText} / ${format(amount.limit)}`,
-        usedPct: amount.used != null ? (amount.used / amount.limit) * 100 : null,
+        amountText:
+          amount.displayAs === "remaining"
+            ? t("providerUsage.values.remaining", { amount: fraction })
+            : fraction,
+        meterPct: amount.value != null ? (amount.value / amount.limit) * 100 : null,
       };
     }
     case "remaining":
       return {
         amountText: t("providerUsage.values.remaining", { amount: format(amount.remaining) }),
-        usedPct: null,
+        meterPct: null,
       };
     case "used":
-      return { amountText: format(amount.used), usedPct: null };
+      return { amountText: format(amount.used), meterPct: null };
     case undefined:
-      return { amountText: "—", usedPct: null };
+      return { amountText: "—", meterPct: null };
   }
 }
 

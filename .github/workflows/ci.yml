@@ -72,6 +72,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -222,10 +223,10 @@ jobs:
           cache: "npm"
 
       - name: Install dependencies
-        run: node scripts/npm-retry.mjs ci
+        run: node scripts/npm-retry.mjs ci --include-workspace-root --workspace=@getpaseo/plugin
 
       - name: Build plugin SDK
-        run: npm run build:relay && npm run build:client && npm run build:plugin
+        run: npm run build:client && npm run build:plugin
 
       - name: Run plugin SDK tests
         run: npm run test --workspace=@getpaseo/plugin
@@ -355,9 +356,13 @@ jobs:
         if: ${{ needs.changes.outputs.full != 'false' || needs.changes.outputs.server != 'false' }}
         run: git fetch --no-tags origin main:refs/remotes/origin/main
 
+      # Keep the root tools and the daemon stack. The mobile app alone pulls in
+      # Skia's Android and Apple binaries on every OS, including Windows.
       - &server_install
         name: Install dependencies
-        run: node scripts/npm-retry.mjs ci
+        run: >-
+          node scripts/npm-retry.mjs ci --include-workspace-root
+          --workspace=@getpaseo/server --workspace=@getpaseo/cli --workspace=@getpaseo/builtin-plugins
 
       - &server_agent_clis
         name: Install agent CLIs for provider tests
@@ -444,8 +449,7 @@ jobs:
           node-version: "22"
           cache: "npm"
 
-      - name: Install dependencies
-        run: node scripts/npm-retry.mjs ci
+      - *server_install
 
       - name: Build server dependencies
         run: npm run build:server-deps
@@ -515,6 +519,12 @@ jobs:
             metro-cache-desktop-${{ runner.os }}-${{ hashFiles('package-lock.json', 'packages/app/metro.config.cjs', 'packages/app/babel.config.js', 'packages/app/app.config.js') }}-
             metro-cache-desktop-${{ runner.os }}-
 
+      - name: Export Electron web app
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          npm run build --workspace=@getpaseo/expo-two-way-audio
+          cd packages/app && PASEO_WEB_PLATFORM=electron npx expo export --platform web
+
       - name: Verify Windows daemon process control
         if: ${{ runner.os == 'Windows' }}
         run: npx vitest run packages/cli/src/commands/daemon/lifecycle.e2e.test.ts --bail=1 --maxWorkers=1 -t "Windows unbound|managed two-home"
@@ -541,11 +551,15 @@ jobs:
       - name: Run desktop renderer E2E
         if: ${{ runner.os == 'Linux' }}
         run: npm run test:e2e:renderer --workspace=@getpaseo/desktop
+        env:
+          E2E_WORKERS: "3"
+          E2E_WEB_DIST_DIR: packages/app/dist
 
       - name: Run desktop browser E2E
         if: ${{ runner.os == 'Linux' }}
         run: npm run test:e2e:browser-tabs --workspace=@getpaseo/desktop
         env:
+          E2E_WEB_DIST_DIR: packages/app/dist
           PASEO_DESKTOP_BROWSER_E2E_ARTIFACT_DIR: ${{ runner.temp }}/desktop-browser-e2e
 
       - name: Upload desktop browser diagnostics
@@ -706,14 +720,17 @@ jobs:
       - name: Extract E2E build outputs
         run: tar -xzf "${RUNNER_TEMP}/e2e-build-outputs/e2e-build-outputs.tar.gz"
 
-      - name: Restore Metro transform cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Only the development entrypoints (startup and error recovery) start Metro.
+      # Their worker fixtures currently land on the last shard. A move costs a cold build.
+      - name: Cache development Metro transforms
+        if: env.PLAYWRIGHT_SHARD == '8/8'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/metro-cache
-          key: metro-cache-web-${{ runner.os }}-${{ hashFiles('package-lock.json', 'packages/app/metro.config.cjs', 'packages/app/babel.config.js', 'packages/app/app.config.js') }}-${{ github.sha }}
+          key: metro-cache-dev-${{ runner.os }}-${{ hashFiles('package-lock.json', 'packages/app/metro.config.cjs', 'packages/app/babel.config.js', 'packages/app/app.config.js') }}-${{ github.sha }}
           restore-keys: |
-            metro-cache-web-${{ runner.os }}-${{ hashFiles('package-lock.json', 'packages/app/metro.config.cjs', 'packages/app/babel.config.js', 'packages/app/app.config.js') }}-
-            metro-cache-web-${{ runner.os }}-
+            metro-cache-dev-${{ runner.os }}-${{ hashFiles('package-lock.json', 'packages/app/metro.config.cjs', 'packages/app/babel.config.js', 'packages/app/app.config.js') }}-
+            metro-cache-dev-${{ runner.os }}-
 
       - name: Install Playwright browsers
         timeout-minutes: 10
@@ -727,8 +744,8 @@ jobs:
         env:
           E2E_WORKERS: "1"
           E2E_WEB_DIST_DIR: packages/app/dist
-          # File groups are weighted from static-export shard timings and verified directly against `playwright test --list --shard=1..8`.
-          PWTEST_SHARD_WEIGHTS: "126:126:142:128:124:126:124:104"
+          # File groups are weighted from 3-worker static-export shard wall-clock timings on CI.
+          PWTEST_SHARD_WEIGHTS: "180:190:158:219:153:180:173:149"
 
       - name: Upload test artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -829,8 +846,7 @@ jobs:
           node-version: "22"
           cache: "npm"
 
-      - name: Install dependencies
-        run: node scripts/npm-retry.mjs ci
+      - *server_install
 
       - name: Install agent CLIs for provider tests
         run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code@2.1.326 @openai/codex@0.105.0 opencode-ai@1.19.5

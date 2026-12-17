@@ -119,6 +119,12 @@ function targetsForeignUsageEndpoint(
       hasNonEmpty(effectiveEnv.OPENAI_BASE_URL)
     );
   }
+  if (baseProvider === "opencode") {
+    return (
+      hasNonEmpty(effectiveEnv.PASEO_OPENCODE_SERVER_URL) ||
+      isWrapperLaunch({ launch, expectedBinary: "opencode" })
+    );
+  }
   if (baseProvider === "cursor") {
     return Boolean(effectiveEnv.CURSOR_API_KEY || effectiveEnv.CURSOR_AUTH_TOKEN);
   }

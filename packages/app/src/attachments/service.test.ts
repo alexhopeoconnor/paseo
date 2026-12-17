@@ -420,4 +420,43 @@ describe("attachment service", () => {
 
     expect(result).toEqual({ images: inlineImages });
   });
+
+  it("blocks unreadable images instead of submitting only the readable subset", async () => {
+    const store = createRecordingStore();
+    __setAttachmentStoreForTests({
+      ...store,
+      async encodeBase64({ attachment }) {
+        if (attachment.id === "missing") throw new Error("file missing");
+        return "readable";
+      },
+      async readBytes({ attachment }) {
+        if (attachment.id === "missing") throw new Error("file missing");
+        return new Uint8Array([1]);
+      },
+    });
+    const images = [
+      createAttachment({ id: "readable" }),
+      createAttachment({ id: "missing", fileName: "missing.png" }),
+    ];
+    await expect(encodeAttachmentsForSend(images)).rejects.toThrow("missing.png");
+    await expect(
+      uploadImageAttachments({
+        client: {
+          uploadFile: async () => ({
+            requestId: "upload",
+            error: null,
+            file: {
+              type: "uploaded_file" as const,
+              id: "uploaded",
+              fileName: "readable.png",
+              mimeType: "image/png",
+              size: 1,
+              path: "/uploads/readable.png",
+            },
+          }),
+        },
+        images,
+      }),
+    ).rejects.toThrow("missing.png");
+  });
 });

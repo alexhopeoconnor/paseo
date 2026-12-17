@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
+import { FormTextInput } from "@/components/ui/form-field";
+import Square from "lucide-react-native/icons/square";
+import SquareCheck from "lucide-react-native/icons/square-check-big";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
@@ -33,6 +36,7 @@ export interface ProjectGroupingPanelProps {
   onLink: (candidates: readonly GroupingPanelCandidate[]) => void;
   onUnlink: (members: readonly GroupingPanelMember[]) => void;
   onRetry: () => void;
+  onNewWorkspace?: (member: GroupingPanelMember) => void;
 }
 
 function memberKey(serverId: string, projectId: string): string {
@@ -63,13 +67,20 @@ function candidateReasonLabel(
   }
 }
 
+function SelectionMark({ selected }: { selected: boolean }) {
+  const Icon = selected ? SquareCheck : Square;
+  return <Icon size={18} style={styles.check} />;
+}
+
 function MemberRow({
   member,
+  onNewWorkspace,
   selected,
   busy,
   onToggle,
 }: {
   member: GroupingPanelMember;
+  onNewWorkspace?: (member: GroupingPanelMember) => void;
   selected: boolean;
   busy: boolean;
   onToggle: (member: GroupingPanelMember) => void;
@@ -87,22 +98,48 @@ function MemberRow({
       ) : undefined,
     [selected, t],
   );
+  const handleNew = useCallback(() => onNewWorkspace?.(member), [onNewWorkspace, member]);
+  const count = member.workspaceCount;
+  const countLabel =
+    typeof count === "number"
+      ? t("sidebar.project.confirmations.workspaceCount", { count })
+      : t(
+          count === "loading"
+            ? "settings.project.grouping.status.loading"
+            : "settings.project.grouping.status.unavailable",
+        );
   return (
-    <PressHighlight
-      accessibilityRole="checkbox"
-      accessibilityState={accessibilityState}
-      disabled={busy}
-      onPress={handlePress}
-      style={styles.pressRow}
-      highlightStyle={styles.pressHighlight}
-      testID={`project-grouping-member-${member.key}`}
-    >
-      <SettingsRow
-        label={member.projectName}
-        labelAccessory={selectedAccessory}
-        hint={projectMeta(member)}
-      />
-    </PressHighlight>
+    <View style={styles.member}>
+      <PressHighlight
+        role="checkbox"
+        aria-checked={selected}
+        accessibilityState={accessibilityState}
+        disabled={busy}
+        onPress={handlePress}
+        style={styles.memberPressRow}
+        highlightStyle={styles.pressHighlight}
+        testID={`project-grouping-member-${member.key}`}
+      >
+        <SelectionMark selected={selected} />
+        <View style={styles.rowBody}>
+          <SettingsRow
+            label={member.hostName + " · " + member.projectName}
+            labelAccessory={selectedAccessory}
+            hint={countLabel + " · " + member.projectRootPath}
+          />
+        </View>
+      </PressHighlight>
+      {onNewWorkspace && typeof count === "number" && member.projectRootPath ? (
+        <Button
+          variant="outline"
+          disabled={busy}
+          onPress={handleNew}
+          testID={`project-grouping-workspace-${member.key}`}
+        >
+          {t("settings.project.grouping.newOn", { host: member.hostName })}
+        </Button>
+      ) : null}
+    </View>
   );
 }
 
@@ -136,7 +173,8 @@ function CandidateRow({
   );
   return (
     <PressHighlight
-      accessibilityRole="checkbox"
+      role="checkbox"
+      aria-checked={selected}
       accessibilityState={accessibilityState}
       disabled={disabled}
       onPress={handlePress}
@@ -144,7 +182,18 @@ function CandidateRow({
       highlightStyle={styles.pressHighlight}
       testID={`project-grouping-candidate-${candidate.key}`}
     >
-      <SettingsRow label={candidate.projectName} labelAccessory={selectedAccessory} hint={hint} />
+      <SelectionMark selected={selected} />
+      <View style={styles.rowBody}>
+        <SettingsRow
+          label={candidate.projectName}
+          labelAccessory={selectedAccessory}
+          hint={
+            candidate.suggested && !reasonLabel
+              ? t("settings.project.grouping.suggested") + " · " + hint
+              : hint
+          }
+        />
+      </View>
     </PressHighlight>
   );
 }
@@ -197,7 +246,7 @@ function GroupingHeaderRow({
           disabled={busy || selectedMemberCount === 0}
           testID="project-grouping-unlink"
         >
-          {unlinkLabel}
+          {unlinkLabel} ({selectedMemberCount})
         </Button>
       ) : null}
     </SettingsRow>
@@ -238,7 +287,7 @@ function CandidateHeader({
         disabled={busy || selectedCandidateCount === 0}
         testID="project-grouping-link"
       >
-        {linkLabel}
+        {linkLabel} ({selectedCandidateCount})
       </Button>
     </SettingsRow>
   );
@@ -292,8 +341,10 @@ export function ProjectGroupingPanel({
   onLink,
   onUnlink,
   onRetry,
+  onNewWorkspace,
 }: ProjectGroupingPanelProps) {
   const { t } = useTranslation();
+  const [search, setSearch] = useState("");
   const [selectedCandidates, setSelectedCandidates] = useState<ReadonlySet<string>>(new Set());
   const [selectedMembers, setSelectedMembers] = useState<ReadonlySet<string>>(new Set());
 
@@ -369,15 +420,25 @@ export function ProjectGroupingPanel({
     );
   }
 
+  const term = search.trim().toLowerCase();
+  // Keep selected rows visible even if the search changes before confirmation.
+  const visible = model.candidates.filter(
+    (row) =>
+      selectedCandidates.has(row.key) ||
+      projectMeta(row).toLowerCase().includes(term) ||
+      row.projectName.toLowerCase().includes(term),
+  );
+  const locked = busy || pending !== null || loading;
   const resultRows = pending ? pending.results : (result?.results ?? []);
   return (
     <SettingsSection title={t("settings.project.grouping.title")} testID="project-grouping-section">
       <SettingsCard>
+        <SettingsRow hint={t("settings.project.grouping.immediate")} />
         <GroupingHeaderRow
           currentGroupId={currentGroupId}
           memberCount={model.members.length}
           canUnlink={canUnlink}
-          busy={busy}
+          busy={locked}
           selectedMemberCount={selectedMemberRows.length}
           onUnlink={handleUnlink}
         />
@@ -393,8 +454,9 @@ export function ProjectGroupingPanel({
           <MemberRow
             key={member.key}
             member={member}
+            onNewWorkspace={onNewWorkspace}
             selected={selectedMembers.has(member.key)}
-            busy={busy}
+            busy={locked}
             onToggle={toggleMember}
           />
         ))}
@@ -406,14 +468,29 @@ export function ProjectGroupingPanel({
         <CandidateHeader
           candidateCount={model.candidates.length}
           selectedCandidateCount={selectedCandidateRows.length}
-          busy={busy}
+          busy={locked}
           loading={loading}
           currentGroupId={currentGroupId}
           onLink={handleLink}
         />
 
+        {!loading && model.candidates.length > 0 ? (
+          <View style={styles.search}>
+            <FormTextInput
+              accessibilityLabel={t("settings.project.grouping.search")}
+              placeholder={t("settings.project.grouping.search")}
+              initialValue={search}
+              autoCapitalize="none"
+              onChangeText={setSearch}
+              testID="project-grouping-search"
+            />
+          </View>
+        ) : null}
+        {!loading && model.candidates.length > 0 && visible.length === 0 ? (
+          <SettingsRow hint={t("settings.project.grouping.noMatches")} />
+        ) : null}
         {!loading
-          ? model.candidates.map((candidate) => (
+          ? visible.map((candidate) => (
               <CandidateRow
                 key={candidate.key}
                 candidate={candidate}
@@ -422,7 +499,7 @@ export function ProjectGroupingPanel({
                   selectedCandidateHosts.has(candidate.serverId) &&
                   !selectedCandidates.has(candidate.key)
                 }
-                busy={busy}
+                busy={locked}
                 onToggle={toggleCandidate}
               />
             ))
@@ -441,8 +518,23 @@ export function ProjectGroupingPanel({
 }
 
 const styles = StyleSheet.create((theme) => ({
-  pressRow: {
-    width: "100%",
+  member: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    paddingRight: theme.spacing[3],
+    paddingVertical: theme.spacing[1],
+  },
+  rowBody: { flex: 1, minWidth: 0 },
+  check: { color: theme.colors.accent, marginLeft: theme.spacing[3] },
+  search: { margin: theme.spacing[3] },
+  pressRow: { flexDirection: "row", alignItems: "center" },
+  memberPressRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 280,
   },
   pressHighlight: {
     backgroundColor: theme.colors.surface1,

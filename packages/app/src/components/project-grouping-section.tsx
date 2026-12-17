@@ -1,3 +1,5 @@
+import { router, type Href } from "expo-router";
+import { buildNewWorkspaceRoute } from "@/utils/host-routes";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ProjectGroupingError,
@@ -148,7 +150,7 @@ export function ProjectGroupingSection({
   project: ProjectSummary;
   selectedHost: ProjectHostEntry;
 }) {
-  const { projects, refetch } = useProjects();
+  const { projects, refetch, runtimeStates } = useProjects();
   const featureAvailability = useHostFeatureAvailability(
     selectedHost.serverId,
     "logicalProjectGroups",
@@ -283,6 +285,32 @@ export function ProjectGroupingSection({
       selectedHostTarget,
     ],
   );
+
+  const panelModel = useMemo(() => {
+    const hosts = projects.flatMap((entry) => entry.hosts);
+    const members = model.members.map((member): GroupingPanelMember => {
+      const runtime = runtimeStates.find((state) => state.serverId === member.serverId);
+      if (!runtime?.isOnline || runtime.error) return { ...member, workspaceCount: "unavailable" };
+      if (runtime.isLoading || runtime.isFetching) return { ...member, workspaceCount: "loading" };
+      const host = hosts.find(
+        (entry) => entry.serverId === member.serverId && entry.projectId === member.projectId,
+      );
+      return { ...member, workspaceCount: host?.workspaceCount ?? "unavailable" };
+    });
+    return { ...model, members };
+  }, [model, projects, runtimeStates]);
+
+  const openWorkspaceForm = useCallback((member: GroupingPanelMember) => {
+    if (typeof member.workspaceCount !== "number" || !member.projectRootPath) return;
+    router.navigate(
+      buildNewWorkspaceRoute({
+        serverId: member.serverId,
+        projectId: member.projectId,
+        sourceDirectory: member.projectRootPath,
+        displayName: member.projectName,
+      }) as Href,
+    );
+  }, []);
 
   const [result, setResult] = useState<AppProjectGroupingResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -452,7 +480,8 @@ export function ProjectGroupingSection({
       loading={readsLoading}
       currentGroupId={selectedHostIsMember(model.members, selectedHost) ? activeGroupId : null}
       canUnlink={Boolean(currentGroupId)}
-      model={model}
+      model={panelModel}
+      onNewWorkspace={openWorkspaceForm}
       pending={pending}
       result={result}
       busy={busy}

@@ -10,7 +10,7 @@ import {
 } from "./managed-source/registry.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, realpath, rename, rm } from "node:fs/promises";
+import { mkdir, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import compareVersions from "semver/functions/compare.js";
@@ -25,6 +25,7 @@ import {
   type PluginUpdateTarget,
 } from "@getpaseo/protocol/messages";
 import { runGitCommand } from "../../utils/run-git-command.js";
+import { renameWithWindowsRetry } from "../atomic-file.js";
 import { ensurePrivateDirectory, writePrivateFileAtomicSync } from "../private-files.js";
 import { readPluginManifest, type PluginManifest } from "./manifest.js";
 import {
@@ -37,6 +38,9 @@ import {
 
 const GIT_TIMEOUT_MS = 120_000;
 const GIT_ENV = { GIT_TERMINAL_PROMPT: "0" } as const;
+// Older Git ignores GIT_NO_LAZY_FETCH. Ref resolution and ancestry must stay local
+// on those installations too. The separate clone and checkout steps can fetch.
+const LOCAL_REVISION_ENV = { ...GIT_ENV, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } as const;
 // COMPAT(plugin-source-record): v0.8.0; accept and strip pre-correction selector/revision/root copies until daemon floor supports artifact-derived metadata.
 const ManagedPluginRecordSchema = z.union([
   z.object({
@@ -217,7 +221,7 @@ export class ManagedPluginSources {
     await assertRealContainment(this.root, pluginRoot);
     const versionRoot = path.join(pluginRoot, randomUUID());
     const relativeDirectory = path.relative(candidate.versionRoot, candidate.directory);
-    await rename(candidate.versionRoot, versionRoot);
+    await renameWithWindowsRetry(candidate.versionRoot, versionRoot);
     return { ...candidate, directory: path.join(versionRoot, relativeDirectory), versionRoot };
   }
 
@@ -249,8 +253,15 @@ export class ManagedPluginSources {
       );
       assertRegistryArtifactIdentity(current.identity, resolved.artifact);
       target = resolved.target;
-      const revision = target.kind === "npm" ? target.version : target.commit;
-      outcome = revision === current.currentRevision ? "current" : "update";
+      outcome =
+        target.kind === "npm"
+          ? npmUpdateOutcome(target.version, current.currentRevision, selection)
+          : await gitUpdateOutcome(
+              location.sourceRoot,
+              target.commit,
+              current.currentRevision,
+              selection,
+            );
     } else if (current.identity.kind === "npm") {
       target = {
         kind: "npm",
@@ -272,7 +283,12 @@ export class ManagedPluginSources {
           selection?.kind === "git" ? selection.ref : undefined,
         ),
       };
-      outcome = target.commit === current.currentRevision ? "current" : "update";
+      outcome = await gitUpdateOutcome(
+        location.sourceRoot,
+        target.commit,
+        current.currentRevision,
+        selection,
+      );
     }
     const links = reviewLinks(current, target);
     return {
@@ -654,7 +670,7 @@ async function revParse(cwd: string, ref: string): Promise<string> {
   // does not lazily fetch unadvertised commits or bypass credentialed remote rewriting.
   const { stdout } = await runGitCommand(["rev-parse", "--verify", ref], {
     cwd,
-    envOverlay: { ...GIT_ENV, GIT_NO_LAZY_FETCH: "1" },
+    envOverlay: LOCAL_REVISION_ENV,
   });
   return stdout.trim();
 }
@@ -683,4 +699,23 @@ function npmUpdateOutcome(
   if (comparison === 0) return "current";
   if (comparison < 0 && !selection) return "installed-newer";
   return "update";
+}
+
+async function gitUpdateOutcome(
+  checkoutRoot: string,
+  targetCommit: string,
+  currentCommit: string,
+  selection: PluginUpdateSelection | undefined,
+): Promise<PluginUpdatePreview["outcome"]> {
+  if (targetCommit === currentCommit) return "current";
+  if (selection) return "update";
+  const result = await runGitCommand(
+    ["merge-base", "--is-ancestor", "--", targetCommit, currentCommit],
+    {
+      cwd: checkoutRoot,
+      envOverlay: LOCAL_REVISION_ENV,
+      acceptExitCodes: [0, 1, 128],
+    },
+  );
+  return result.exitCode === 0 ? "installed-newer" : "update";
 }

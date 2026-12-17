@@ -6,6 +6,7 @@ export default function contribute(server: PluginServerContext) {
   server.registerUsageSource({
     id: "zai",
     label: "Z.ai",
+    providers: ["opencode", "zai"],
     icon: "icon.svg",
     input: inputSchema,
     discover: (scope) => (scope.kind === "global" ? discover() : discoverSession(scope)),

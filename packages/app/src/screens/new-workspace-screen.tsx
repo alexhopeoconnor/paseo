@@ -616,6 +616,7 @@ function buildComposerInitialValues(input: {
 }
 
 const pendingWorkspaceSubmissions = new Map<string, Promise<SubmitOutcome>>();
+
 function runCreateChatAgent(input: CreateChatAgentInput): Promise<SubmitOutcome> {
   const key = workspaceSubmissionCoalescingKey({
     serverId: input.serverId,

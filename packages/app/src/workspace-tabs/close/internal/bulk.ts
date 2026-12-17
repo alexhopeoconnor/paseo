@@ -45,6 +45,8 @@ interface CloseBulkWorkspaceTabsInput {
   closeTab: (tabId: string, action: () => Promise<void>) => Promise<void>;
   closeWorkspaceTabWithCleanup: (input: CloseWorkspaceTabWithCleanupInput) => void;
   closeLayoutOnlyAgent: (agentId: string) => Promise<void>;
+  canCloseDestructive?: () => boolean;
+  onConfirmedAgents?: (agents: ReadonlyArray<{ agentId: string; archivedAt: string }>) => void;
   logLabel: string;
   warn?: (message: string, payload: object) => void;
 }
@@ -153,6 +155,8 @@ export async function closeBulkWorkspaceTabs(
     closeTab,
     closeWorkspaceTabWithCleanup,
     closeLayoutOnlyAgent,
+    canCloseDestructive,
+    onConfirmedAgents,
     logLabel,
     warn,
   } = input;
@@ -180,7 +184,9 @@ export async function closeBulkWorkspaceTabs(
   const confirmedTerminalIds = new Set<string>();
 
   if (hasDestructiveTabs) {
-    if (!client) {
+    if (canCloseDestructive && !canCloseDestructive()) {
+      error = new Error("Wait for the agent to finish reopening before closing it.");
+    } else if (!client) {
       error = new Error(i18n.t("common.errors.daemonClientUnavailable"));
       warn?.(`[workspaceTabClose] Failed to bulk close tabs ${logLabel}`, { error });
     } else {
@@ -190,6 +196,8 @@ export async function closeBulkWorkspaceTabs(
           terminalIds: groups.terminalTabs.map((tab) => tab.terminalId),
         });
         const confirmed = confirmedCloseItemIds(result);
+        const requestedAgentIds = new Set(groups.archiveAgentTabs.map((tab) => tab.agentId));
+        onConfirmedAgents?.(result.agents.filter((agent) => requestedAgentIds.has(agent.agentId)));
         for (const agentId of confirmed.agents) confirmedAgentIds.add(agentId);
         for (const terminalId of confirmed.terminals) confirmedTerminalIds.add(terminalId);
       } catch (caught) {

@@ -393,6 +393,21 @@ interface ApplyArchivedAgentCloseResultsInput {
   invalidateQueries?: boolean;
 }
 
+function invalidateArchiveQueries(queryClient: QueryClient, serverId: string): void {
+  void queryClient.invalidateQueries({
+    queryKey: ["sidebarAgentsList", serverId],
+  });
+  void queryClient.invalidateQueries({
+    queryKey: ["allAgents", serverId],
+  });
+  void queryClient.invalidateQueries({
+    queryKey: agentHistoryQueryKey(serverId),
+  });
+  void queryClient.invalidateQueries({
+    queryKey: allAgentHistoryQueryRootKey(),
+  });
+}
+
 export function applyArchivedAgentCloseResults(input: ApplyArchivedAgentCloseResultsInput): void {
   if (input.results.length === 0) {
     return;
@@ -411,18 +426,7 @@ export function applyArchivedAgentCloseResults(input: ApplyArchivedAgentCloseRes
   }
 
   if (input.invalidateQueries ?? true) {
-    void input.queryClient.invalidateQueries({
-      queryKey: ["sidebarAgentsList", input.serverId],
-    });
-    void input.queryClient.invalidateQueries({
-      queryKey: ["allAgents", input.serverId],
-    });
-    void input.queryClient.invalidateQueries({
-      queryKey: agentHistoryQueryKey(input.serverId),
-    });
-    void input.queryClient.invalidateQueries({
-      queryKey: allAgentHistoryQueryRootKey(),
-    });
+    invalidateArchiveQueries(input.queryClient, input.serverId);
   }
 }
 
@@ -534,18 +538,7 @@ export async function archiveAgent(
         serverId: input.serverId,
         agentId: input.agentId,
       });
-      void queryClient.invalidateQueries({
-        queryKey: ["sidebarAgentsList", input.serverId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ["allAgents", input.serverId],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: agentHistoryQueryKey(input.serverId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: allAgentHistoryQueryRootKey(),
-      });
+      invalidateArchiveQueries(queryClient, input.serverId);
     },
   };
   await queryClient.getMutationCache().build(queryClient, options).execute(archiveInput);

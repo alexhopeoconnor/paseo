@@ -377,6 +377,38 @@ describe("classifyForResolution", () => {
 });
 
 describe("fetchDaemonResolution", () => {
+  it.each(["../outside.txt", "/outside.txt", "C:\\outside.txt", "folder/../../outside.txt"])(
+    "rejects a suggestion outside the workspace: %s",
+    async (outsidePath) => {
+      await expect(
+        fetchDaemonResolution({
+          ambiguousQuery: "cutover-check.txt",
+          token: "cutover-check.txt",
+          target: { raw: "cutover-check.txt", path: "/repo/cutover-check.txt" },
+          workspaceRoot: "/repo",
+          getDirectorySuggestions: async () => ({
+            entries: [{ path: outsidePath, kind: "file" }],
+            error: null,
+          }),
+        }),
+      ).rejects.toBeInstanceOf(UnresolvedFileLinkError);
+    },
+  );
+
+  it("preserves an absolute workspace root when resolving a basename at filesystem root", async () => {
+    const resolved = await fetchDaemonResolution({
+      ambiguousQuery: "cutover-check.txt",
+      token: "cutover-check.txt",
+      target: { raw: "cutover-check.txt", path: "/cutover-check.txt" },
+      workspaceRoot: "/",
+      getDirectorySuggestions: async () => ({
+        entries: [{ path: "cutover-check.txt", kind: "file" }],
+        error: null,
+      }),
+    });
+    expect(resolved.path).toBe("/cutover-check.txt");
+  });
+
   it("resolves daemon suggestions into workspace file targets", async () => {
     const { getDirectorySuggestions, searches } = suggestionsFromMap({
       "file.ts": [{ path: "packages/app/src/file.ts", kind: "file" }],

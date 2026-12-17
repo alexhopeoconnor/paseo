@@ -10,6 +10,14 @@ import { UsageMeter } from "./meter";
 const window: UsageWindow = { id: "session", label: "Session", usedPct: 70 };
 const exhaustedWindow: UsageWindow = { ...window, usedPct: 100 };
 const balance: UsageBalance = { id: "credits", label: "Credits", unit: "usd", remaining: 12 };
+const weekly: UsageBalance = {
+  id: "week_credits",
+  label: "Weekly credits",
+  unit: "credits",
+  used: 12,
+  remaining: 9987,
+  limit: 10000,
+};
 const ignorePin = () => {};
 
 let root: Root;
@@ -60,6 +68,29 @@ it("translates mounted usage rows when the language changes", async () => {
   });
   expect(container.textContent).toContain("セッション70% 使用済み");
   expect(container.textContent).toContain("クレジット");
+});
+
+it("keeps the provider's independently rounded remaining credits visible in both modes", () => {
+  const render = (displayAs: "used" | "remaining") =>
+    act(() =>
+      root.render(
+        <UsageBalanceBar
+          balance={weekly}
+          displayAs={displayAs}
+          pinnable={false}
+          pinned={false}
+          onTogglePin={ignorePin}
+          pinLabel=""
+          pinTestID=""
+        />,
+      ),
+    );
+  render("used");
+  expect(container.textContent).toContain("12 / 10,000");
+  expect(container.textContent).toContain("9,987 left");
+  render("remaining");
+  expect(container.textContent).toContain("9,987 / 10,000 left");
+  expect(container.textContent).not.toContain("9,988");
 });
 
 it("colors healthy quota bars green and keeps the warning and danger colors", () => {

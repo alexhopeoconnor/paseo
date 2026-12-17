@@ -337,6 +337,7 @@ function CardBalanceBar({
   const toggle = useCallback(() => togglePin(pin), [pin, togglePin]);
   return (
     <UsageBalanceBar
+      displayAs={display.displayAs}
       balance={balance}
       retained={retained}
       pinnable={pinnable && canPinBalance(balance)}
