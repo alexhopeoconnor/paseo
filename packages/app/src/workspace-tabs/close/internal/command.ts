@@ -280,8 +280,9 @@ export function createWorkspaceTabClose(ports: WorkspaceTabClosePorts) {
       count,
       onUndo: () => {
         if (activeToast === entry) activeToast = null;
-        dismiss();
+        // Dismiss can synchronously drop the full batch, leaving only the capped stack.
         void restoreClosedBatch(workspaceKey, batchId);
+        dismiss();
       },
       onDismiss: () => {
         if (activeToast === entry) activeToast = null;

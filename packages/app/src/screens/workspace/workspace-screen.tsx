@@ -1751,8 +1751,10 @@ function WorkspaceScreenContent({
           createTerminalMutation.isPending || pendingTerminalCreateInput !== null,
         hasActivePendingDraftCreate: hasActivePendingDraftCreateInWorkspace,
       }),
+      closingTabIds,
     );
   }, [
+    closingTabIds,
     hasHydratedAgents,
     isArchiveUndoRunning,
     hasHydratedWorkspaceLayoutStore,

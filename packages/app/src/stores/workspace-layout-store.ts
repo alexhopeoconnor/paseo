@@ -232,7 +232,11 @@ interface WorkspaceLayoutStore {
   ) => string | null;
   setTabState: (workspaceKey: string, tabId: string, state: JsonValue | undefined) => void;
   convertDraftToAgent: (workspaceKey: string, tabId: string, agentId: string) => string | null;
-  reconcileTabs: (workspaceKey: string, snapshot: WorkspaceTabSnapshot) => void;
+  reconcileTabs: (
+    workspaceKey: string,
+    snapshot: WorkspaceTabSnapshot,
+    closingTabIds?: ReadonlySet<string>,
+  ) => void;
   reorderTabs: (workspaceKey: string, tabIds: string[]) => void;
   getWorkspaceTabs: (workspaceKey: string) => WorkspaceTab[];
   splitPane: (
@@ -1101,11 +1105,14 @@ function finalizeWorkspaceTabMutation(
   };
 }
 
-function selectCurrentArchiveAgentDraftReplacementTabIds(
+function collectProtectedTabIds(
   state: ArchiveReplacementState,
   workspaceKey: string,
+  closingTabIds?: ReadonlySet<string>,
 ): ReadonlySet<string> {
-  const protectedTabIds = new Set<string>();
+  // An archive or terminal event can arrive before its close RPC resolves.
+  // Leave those entries to the close command until it has settled and captured undo.
+  const protectedTabIds = new Set(closingTabIds);
   for (const reservation of Object.values(
     state.archiveAgentDraftReplacementReservationsByWorkspace[workspaceKey] ?? {},
   )) {
@@ -2154,7 +2161,7 @@ export function createWorkspaceLayoutStore(
 
           return result.tabId;
         },
-        reconcileTabs: (workspaceKey, snapshot) => {
+        reconcileTabs: (workspaceKey, snapshot, closingTabIds) => {
           const normalizedWorkspaceKey = trimNonEmpty(workspaceKey);
           if (!normalizedWorkspaceKey) {
             return;
@@ -2171,14 +2178,15 @@ export function createWorkspaceLayoutStore(
               explorerSidebarPaneId,
               rawLayout.focusedPaneId,
             );
-            const protectedAgentTabIds = selectCurrentArchiveAgentDraftReplacementTabIds(
+            const protectedTabIds = collectProtectedTabIds(
               state,
               normalizedWorkspaceKey,
+              closingTabIds,
             );
             const sheets = getSheets(state, normalizedWorkspaceKey);
             const fittingSheets = sheets.filter(
               (sheet) =>
-                protectedAgentTabIds.has(sheet.tab.tabId) ||
+                protectedTabIds.has(sheet.tab.tabId) ||
                 !sheetAgentNoLongerFits(normalizedWorkspaceKey, sheet, snapshot),
             );
             const nextState = reconcileWorkspaceTabs(
@@ -2187,7 +2195,7 @@ export function createWorkspaceLayoutStore(
                 reservedTabIds: new Set(fittingSheets.map((sheet) => sheet.tab.tabId)),
                 pinnedAgentIds: state.pinnedAgentIdsByWorkspace[normalizedWorkspaceKey] ?? null,
                 hiddenAgentIds: state.hiddenAgentIdsByWorkspace[normalizedWorkspaceKey] ?? null,
-                protectedAgentTabIds,
+                protectedTabIds,
                 explorerSidebarPaneId,
               },
               snapshot,

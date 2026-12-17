@@ -24,6 +24,7 @@ import {
 } from "@/provider-selection/provider-selection";
 import { findThinkingOptionReplacement } from "@/provider-selection/resolve-agent-form";
 import {
+  flushDraftPersistStorage,
   useDraftStore,
   type DraftInput,
   type DraftSubmissionRestoreSnapshot,
@@ -278,6 +279,10 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
       // same act as typing cannot overwrite the staged text with a stale
       // pre-flush snapshot.
       saveDraft((draft) => ({ ...draft, attachments: nextAttachments }));
+      // Start the serialized write now. A reload after the first visible pill
+      // can outrun the normal text checkpoint, and pagehide cannot wait for a
+      // Web Lock. Preserve the store's hydration, generation and retry guards.
+      void flushDraftPersistStorage();
     },
     [draftKey, saveDraft],
   );

@@ -124,6 +124,7 @@ function setup() {
       toasts.push(record);
       return () => {
         record.dismissed = true;
+        onDismiss();
       };
     },
     queryClient,

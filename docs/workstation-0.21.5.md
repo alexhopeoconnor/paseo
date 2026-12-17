@@ -1,6 +1,6 @@
 # Workstation 0.21.5
 
-This guide covers the Linux amd64 candidate `0.21.5-workstation.1`. See the
+This guide covers the Linux amd64 candidate `0.21.5-workstation.2`. See the
 [maintenance ledger](upstream-maintenance.md) for the exact upstream baseline and selected fixes.
 
 ## Projects on several hosts
@@ -60,10 +60,16 @@ explicitly before sending. An uncertain delivery needs inspection before retryin
 Changing the selected provider while an earlier submission finishes should preserve
 the newer choice.
 
+Adding or removing an attachment starts a checkpoint immediately, including pending
+text. Closing the browser while storage is blocked or a write is still in flight can
+still interrupt that write. Keep the page open if it reports a storage error.
+
 Recently closed tabs can be reopened where recovery is possible. Dirty editors keep
 their close safeguards. Closing a child tab affects its local visibility. Bulk archive
 results are applied per confirmed item. A killed terminal or discarded draft cannot be
-recovered by reopening tabs. Workspace archive undo is separate.
+recovered by reopening tabs. Workspace archive undo is separate. During a close,
+the tab stays reserved through confirmation so an earlier daemon notification
+cannot remove it before the recovery entry is recorded.
 
 For packaged use pair Overview 0.12.9 with this core. On a workstation with the
 editor integration use Codium 0.4.6 and bridge 0.2.0. Before rollback, preserve and

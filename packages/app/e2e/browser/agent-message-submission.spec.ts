@@ -13,6 +13,7 @@ import {
 import { gateNextAgentMessage } from "../support/helpers/agent-message-gate";
 import {
   attachImageFromMenu,
+  dropFileOnComposer,
   expectComposerDraft,
   expectComposerEditable,
   expectAttachmentPill,
@@ -1479,6 +1480,34 @@ test.describe("Agent message submission", () => {
     await finishTimelineRowStabilityCheck();
   });
 
+  test("retains unsent text and an image on immediate reload after a drop", async ({ page }) => {
+    const agent = await seedMockAgentWorkspace({
+      repoPrefix: "draft-drop-",
+      title: "Draft drop",
+      git: false,
+    });
+    try {
+      await openAgentRoute(page, agent);
+      const composer = composerLocator(page);
+      const text = "Keep this unsent draft with its image.";
+      await composer.fill(text);
+      await dropFileOnComposer(page, {
+        name: "fixture.png",
+        mimeType: "image/png",
+        buffer: Buffer.from(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQnhj1HwAD9wIOpYjLwwAAAABJRU5ErkJggg==",
+          "base64",
+        ),
+      });
+      await expectAttachmentPill(page, "composer-image-attachment-pill");
+      await page.reload();
+      await expect(composer).toHaveValue(text);
+      await expectAttachmentPill(page, "composer-image-attachment-pill");
+    } finally {
+      await agent.cleanup();
+    }
+  });
+
   test("keeps sent image and pasted-text attachments compact and inspectable", async ({
     page,
     submissionScenario,
@@ -1505,7 +1534,9 @@ test.describe("Agent message submission", () => {
     await userMessage.scrollIntoViewIfNeeded();
     const attachmentRow = userMessage.getByTestId("user-message-attachment-row");
     const image = userMessage.getByRole("button", { name: "Open image attachment" });
-    const text = userMessage.getByRole("button", { name: "Open text attachment: Pasted text" });
+    const text = userMessage.getByRole("button", {
+      name: /^Text attachment: Pasted text, [0-9,]+ characters\. Opens a read-only preview\.$/,
+    });
     const messageText = userMessage.getByText(prompt, { exact: true });
     await assertMixedAttachmentGeometry({
       row: attachmentRow,

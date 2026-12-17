@@ -277,7 +277,7 @@ export interface WorkspaceTabReconcileState {
   pinnedAgentIds?: ReadonlySet<string> | null;
   hiddenAgentIds?: ReadonlySet<string> | null;
   /** Exact in-flight archive replacement instances; never an agent-wide visibility exemption. */
-  protectedAgentTabIds?: ReadonlySet<string> | null;
+  protectedTabIds?: ReadonlySet<string> | null;
   explorerSidebarPaneId: string | null;
 }
 
@@ -2558,14 +2558,14 @@ function reconcileDuplicateEntityTabs(input: {
   layout: WorkspaceLayout;
   entityGroups: ReadonlyMap<string, EntityTabGroup>;
   originalFocusedTabId: string | null;
-  protectedAgentTabIds?: ReadonlySet<string> | null;
+  protectedTabIds?: ReadonlySet<string> | null;
   explorerSidebarPaneId: string | null;
 }): { layout: WorkspaceLayout; reconciledFocusedTabId: string | null } {
   let nextLayout = input.layout;
   let reconciledFocusedTabId = input.originalFocusedTabId;
 
   for (const [canonicalTabId, group] of input.entityGroups) {
-    const protectedTabs = group.tabs.filter((tab) => input.protectedAgentTabIds?.has(tab.tabId));
+    const protectedTabs = group.tabs.filter((tab) => input.protectedTabIds?.has(tab.tabId));
     const keeper =
       protectedTabs[0] ??
       group.tabs.find((tab) => tab.tabId === canonicalTabId) ??
@@ -2578,7 +2578,7 @@ function reconcileDuplicateEntityTabs(input: {
     if (
       focusedTab &&
       focusedTab.tabId !== keeper.tabId &&
-      !input.protectedAgentTabIds?.has(focusedTab.tabId)
+      !input.protectedTabIds?.has(focusedTab.tabId)
     ) {
       reconciledFocusedTabId = keeper.tabId;
     }
@@ -2614,17 +2614,17 @@ function collapseStaleEntityTabs(input: {
   snapshot: WorkspaceTabSnapshot;
   visibleAgentIds: Set<string>;
   knownTerminalIds: Set<string>;
-  protectedAgentTabIds?: ReadonlySet<string> | null;
+  protectedTabIds?: ReadonlySet<string> | null;
   explorerSidebarPaneId: string | null;
 }): WorkspaceLayout {
-  const { snapshot, visibleAgentIds, knownTerminalIds, protectedAgentTabIds } = input;
+  const { snapshot, visibleAgentIds, knownTerminalIds, protectedTabIds } = input;
   let nextLayout = input.layout;
   for (const tab of collectAllTabs(nextLayout.root)) {
     if (
       isAgentTab(tab) &&
       snapshot.agentsHydrated &&
       !visibleAgentIds.has(tab.target.agentId) &&
-      !protectedAgentTabIds?.has(tab.tabId)
+      !protectedTabIds?.has(tab.tabId)
     ) {
       nextLayout =
         closeTabInLayout({
@@ -2636,6 +2636,7 @@ function collapseStaleEntityTabs(input: {
     if (
       isTerminalTab(tab) &&
       snapshot.terminalsHydrated &&
+      !protectedTabIds?.has(tab.tabId) &&
       !knownTerminalIds.has(tab.target.terminalId)
     ) {
       nextLayout =
@@ -2756,7 +2757,7 @@ export function reconcileWorkspaceTabs(
     layout: nextLayout,
     entityGroups: buildEntityTabGroups(initialTabs),
     originalFocusedTabId,
-    protectedAgentTabIds: state.protectedAgentTabIds,
+    protectedTabIds: state.protectedTabIds,
     explorerSidebarPaneId: state.explorerSidebarPaneId,
   });
   nextLayout = duplicateReconciliation.layout;
@@ -2767,7 +2768,7 @@ export function reconcileWorkspaceTabs(
     snapshot,
     visibleAgentIds,
     knownTerminalIds,
-    protectedAgentTabIds: state.protectedAgentTabIds,
+    protectedTabIds: state.protectedTabIds,
     explorerSidebarPaneId: state.explorerSidebarPaneId,
   });
 

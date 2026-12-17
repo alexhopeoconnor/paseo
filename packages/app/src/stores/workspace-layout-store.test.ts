@@ -1852,6 +1852,39 @@ describe("workspace-layout-store actions", () => {
     expect(layout.focusedPaneId).toBe("main");
   });
 
+  it("retains only pending close targets across an early daemon notification until settlement", () => {
+    const workspaceKey = createWorkspaceKey();
+    const store = workspaceLayoutStore.getState();
+    const empty = {
+      agentsHydrated: true,
+      terminalsHydrated: true,
+      activeAgentIds: [],
+      autoOpenAgentIds: [],
+      knownTerminalIds: [],
+      standaloneTerminalIds: [],
+    };
+    store.reconcileTabs(workspaceKey, {
+      ...empty,
+      activeAgentIds: ["pending", "other"],
+      autoOpenAgentIds: ["pending", "other"],
+      standaloneTerminalIds: ["terminal"],
+      knownTerminalIds: ["terminal"],
+    });
+    const open = (id: string) =>
+      findPaneContainingTab(
+        workspaceLayoutStore.getState().layoutByWorkspace[workspaceKey].root,
+        id,
+      );
+    expect(open("agent_other")).toBeTruthy();
+    store.reconcileTabs(workspaceKey, empty, new Set(["agent_pending", "terminal_terminal"]));
+    expect(open("agent_other")).toBeNull();
+    expect(open("agent_pending")).toBeTruthy();
+    expect(open("terminal_terminal")).toBeTruthy();
+    store.reconcileTabs(workspaceKey, empty, new Set());
+    expect(open("agent_pending")).toBeNull();
+    expect(open("terminal_terminal")).toBeNull();
+  });
+
   it("defers terminal reconciliation while a user terminal is being created", () => {
     const workspaceKey = createWorkspaceKey();
     const store = workspaceLayoutStore.getState();
