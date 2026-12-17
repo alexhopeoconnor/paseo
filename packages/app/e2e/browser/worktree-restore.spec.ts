@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -66,6 +67,10 @@ test.describe("Worktree restore", () => {
   });
 
   async function expectPinnedOpenCodeV2Runtime(agentId: string): Promise<void> {
+    // Check the configured command directly. Session snapshots no longer carry
+    // a runtime notice, and must never expose the private service identity.
+    const version = execFileSync(OPENCODE_V2_BINARY, ["--version"], { encoding: "utf8" });
+    expect(stripVTControlCharacters(version).trim()).toMatch(/^(?:opencode v?)?2\.\d+\.\d+$/);
     const runtimeClient = client as unknown as RuntimeInspectingSeedClient;
     await expect
       .poll(
@@ -73,20 +78,13 @@ test.describe("Worktree restore", () => {
           const snapshot = await runtimeClient.fetchAgent({ agentId });
           const agent = snapshot?.agent;
           const persistence = agent?.persistence;
-          const runtimeNotices = persistence?.metadata?.openCodeRuntimeNotices;
           return (
             agent !== undefined &&
             agent.provider === "opencode" &&
             agent.capabilities.supportsSessionPersistence === true &&
             typeof persistence?.nativeHandle === "string" &&
             persistence.nativeHandle.length > 0 &&
-            Array.isArray(runtimeNotices) &&
-            runtimeNotices.some(
-              (notice) =>
-                typeof notice === "object" &&
-                notice !== null &&
-                (notice as { major?: unknown }).major === 2,
-            )
+            persistence.metadata?.paseoOpenCodeV2ServiceIdentity === undefined
           );
         },
         { timeout: 30_000 },
@@ -121,7 +119,7 @@ test.describe("Worktree restore", () => {
       throw new Error("Expected at least one archived-worktree agent");
     }
 
-    // Prove the daemon selected V2 and exposed a persisted native session before
+    // Check the configured V2 binary and a persisted native session before
     // the missing-CWD/nonresident archive-recovery sequence starts. The private
     // V2 service identity is intentionally not available on this wire payload.
     await expectPinnedOpenCodeV2Runtime(agent.id);

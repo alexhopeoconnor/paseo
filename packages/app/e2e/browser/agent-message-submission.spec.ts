@@ -166,6 +166,20 @@ const test = baseTest.extend<{
   },
 });
 
+function holdDraftWriteLock(): Promise<void> {
+  const untilRelease = new Promise<void>((release) => {
+    window.addEventListener("release-draft-lock", () => release(), { once: true });
+  });
+  return new Promise<void>((held, reject) => {
+    void navigator.locks
+      .request("paseo-drafts-owned:raw-write", () => {
+        held();
+        return untilRelease;
+      })
+      .catch(reject);
+  });
+}
+
 async function submitMessageWithImage(
   page: Page,
   prompt: string,
@@ -1491,14 +1505,23 @@ test.describe("Agent message submission", () => {
       const composer = composerLocator(page);
       const text = "Keep this unsent draft with its image.";
       await composer.fill(text);
-      await dropFileOnComposer(page, {
-        name: "fixture.png",
-        mimeType: "image/png",
-        buffer: Buffer.from(
-          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQnhj1HwAD9wIOpYjLwwAAAABJRU5ErkJggg==",
-          "base64",
-        ),
-      });
+      // Simulate a competing tab holding the write lock. A thumbnail
+      // must not imply a saved attachment while its reference is missing.
+      await page.evaluate(holdDraftWriteLock);
+      try {
+        await dropFileOnComposer(page, {
+          name: "fixture.png",
+          mimeType: "image/png",
+          buffer: Buffer.from(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNQnhj1HwAD9wIOpYjLwwAAAABJRU5ErkJggg==",
+            "base64",
+          ),
+        });
+        await expect(page.getByTestId("composer-saving-image")).toBeVisible();
+        await expect(page.getByTestId("composer-image-attachment-pill")).toHaveCount(0);
+      } finally {
+        await page.evaluate(() => window.dispatchEvent(new Event("release-draft-lock")));
+      }
       await expectAttachmentPill(page, "composer-image-attachment-pill");
       await page.reload();
       await expect(composer).toHaveValue(text);

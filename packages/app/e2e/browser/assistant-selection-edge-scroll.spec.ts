@@ -1,5 +1,6 @@
 import type { BrowserContext, Locator } from "@playwright/test";
 import { expect, test, type Page } from "../support/fixtures";
+import { swipeTouchHorizontal } from "../support/helpers/settings";
 import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
 import { firefoxClipboardLaunchOptions, grantClipboardAccess } from "../support/helpers/clipboard";
 import { scrollTimelineUntilOlderHistoryIsReachable } from "../support/helpers/timeline-pagination";
@@ -628,7 +629,13 @@ test.describe("touch-capable compact desktop mouse selection", () => {
       const navigation = page.getByTestId("menu-button").filter({ visible: true });
       await navigation.click();
       await expect(page.getByTestId("sidebar-global-new-workspace")).toBeVisible();
-      await page.getByTestId("sidebar-close").click();
+      if (await page.evaluate(() => matchMedia("(hover: hover) and (pointer: fine)").matches)) {
+        await page.getByTestId("sidebar-close").click();
+      } else {
+        await expect(page.getByTestId("sidebar-close")).toHaveCount(0);
+        await expect(page.getByTestId("agent-list-backdrop")).toBeVisible();
+        await swipeTouchHorizontal(page, { startX: 240, endX: 20 });
+      }
       await expect(page.getByTestId("sidebar-global-new-workspace")).not.toBeVisible();
 
       await scrollChatToTop(page);

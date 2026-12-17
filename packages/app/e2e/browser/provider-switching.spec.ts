@@ -355,6 +355,9 @@ test.describe.serial("Provider switching in chat", () => {
         // Clean display text: handoff summary must never leak into the visible user bubble.
         await expect(switchedMessage).toContainText(postSwitchPrompt);
         await expect(switchedMessage).not.toContainText("<chat-history-summary>");
+        await expect(switchedMessage.getByTestId("user-message-attachment-row")).toContainText(
+          "Previous conversation",
+        );
 
         // Direct provider echoes its prompt, proving bounded pre-switch context was attached.
         const directReply = page

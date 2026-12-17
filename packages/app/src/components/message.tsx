@@ -604,7 +604,11 @@ export const UserMessage = memo(function UserMessage({
                     />
                   );
                   if (attachment.type === "text") {
-                    const preview = textAttachmentPreview(attachment.text);
+                    // Handoff context starts with protocol markup, not a user text snippet.
+                    const preview =
+                      attachment.contextKind === "chat_history"
+                        ? content.subtitle
+                        : textAttachmentPreview(attachment.text);
                     return (
                       <UserMessageTextPill
                         key={key}

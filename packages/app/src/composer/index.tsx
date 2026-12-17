@@ -893,6 +893,7 @@ function rejectComposerSubmissionBeforePresentation(input: {
   session: ReturnType<typeof useSessionStore.getState>["sessions"][string] | undefined;
   agentId: string;
   clientMessageId: string;
+  hasSavingImage: boolean;
   pendingWebPasteOperations: number;
   isOwnerInFlight: boolean;
   restoreFullscreenForRecoveryBlock: () => void;
@@ -915,6 +916,11 @@ function rejectComposerSubmissionBeforePresentation(input: {
   if (recoveryBlockMessage) {
     input.restoreFullscreenForRecoveryBlock();
     input.setError(recoveryBlockMessage);
+    return true;
+  }
+  if (input.hasSavingImage) {
+    input.restoreFullscreenForRecoveryBlock();
+    input.setError("An image is still being saved. Wait for its preview before sending.");
     return true;
   }
   if (input.pendingWebPasteOperations > 0) {
@@ -1107,6 +1113,8 @@ interface FailedFileAttachment extends PendingFileAttachment {
 interface RenderAttachmentTrayArgs {
   serverId: string;
   selectedAttachments: ComposerAttachment[];
+  savingImageIds: ReadonlySet<string>;
+  savingImageLabel: string;
   pendingFiles: PendingFileAttachment[];
   failedFiles: FailedFileAttachment[];
   reviewableSubmissions: SubmissionRecoveryRecord[];
@@ -1297,8 +1305,19 @@ function renderAttachmentTray(args: RenderAttachmentTrayArgs): ReactElement | nu
   }
   return (
     <View style={styles.attachmentTray} testID="composer-attachment-tray">
-      {selectedAttachments.map((attachment, index) =>
-        renderComposerAttachmentPill({
+      {selectedAttachments.map((attachment, index) => {
+        if (attachment.kind === "image" && args.savingImageIds.has(attachment.metadata.id)) {
+          return (
+            <AttachmentFrame key={attachment.metadata.id} testID="composer-saving-image">
+              <AttachmentLabel
+                icon={pendingFilePillIcon}
+                title={args.savingImageLabel}
+                subtitle={attachment.metadata.fileName ?? ""}
+              />
+            </AttachmentFrame>
+          );
+        }
+        return renderComposerAttachmentPill({
           serverId,
           attachment,
           index,
@@ -1306,8 +1325,8 @@ function renderAttachmentTray(args: RenderAttachmentTrayArgs): ReactElement | nu
           onOpen: handleOpenAttachment,
           onRemove: handleRemoveAttachment,
           labels,
-        }),
-      )}
+        });
+      })}
       {pendingFiles.map(({ id, file }) => (
         <AttachmentFrame key={id} testID="composer-pending-file-attachment">
           <AttachmentLabel
@@ -2773,15 +2792,10 @@ function ComposerContentImpl({
   const { pickFiles } = useFilePicker();
   const agentIdRef = useRef(agentId);
 
-  const addImages = useCallback(
-    (images: ImageAttachment[]) => {
-      setSelectedAttachments((prev) => [
-        ...prev,
-        ...images.map((metadata) => ({ kind: "image" as const, metadata })),
-      ]);
-    },
-    [setSelectedAttachments],
-  );
+  // A synchronous store lets the tray observe pending references even when
+  // the external draft store publishes before React flushes batched state.
+  const [savingImages] = useState(() => createStore<Set<string>>(() => new Set()));
+  const savingImageIds = useStore(savingImages);
 
   const captureComposerSubmissionOrigin = useCallback(
     (): ComposerSubmissionOrigin => ({
@@ -2805,12 +2819,21 @@ function ComposerContentImpl({
       if (attachmentsToAppend.length === 0) {
         return { status: "durable" } satisfies AttachmentReferenceCommitResult;
       }
-      origin.onChangeAttachments((current) => [...current, ...attachmentsToAppend]);
+      const images = attachmentsToAppend.flatMap((attachment) =>
+        attachment.kind === "image" ? [attachment.metadata.id] : [],
+      );
+      if (images.length) {
+        savingImages.setState((current) => new Set([...current, ...images]), true);
+      }
+      let appended = false;
       try {
+        origin.onChangeAttachments((current) => [...current, ...attachmentsToAppend]);
+        appended = true;
         await flushDraftPersistStorageOrThrow();
         pendingAttachmentReferenceOwnersRef.current.delete(origin.owner.identity);
         return { status: "durable" } satisfies AttachmentReferenceCommitResult;
       } catch (error) {
+        if (!appended) throw error;
         // The reference was synchronously appended to the captured draft. Do
         // not turn a reference-write failure into a second paste/upload: a
         // later explicit send retries only this flush barrier.
@@ -2819,9 +2842,33 @@ function ComposerContentImpl({
           status: "pending_durability",
           error,
         } satisfies AttachmentReferenceCommitResult;
+      } finally {
+        if (images.length) {
+          savingImages.setState((current) => {
+            const remaining = new Set(current);
+            for (const id of images) remaining.delete(id);
+            return remaining;
+          }, true);
+        }
       }
     },
-    [],
+    [savingImages],
+  );
+
+  const addImages = useCallback(
+    (images: ImageAttachment[]) => {
+      if (sourceLockRef.current || images.length === 0) return;
+      const failure = () =>
+        toastErrorRef.current("Image changes could not be saved. Keep this draft open.");
+      void commitAttachmentsToOrigin(
+        captureComposerSubmissionOrigin(),
+        images.map((metadata) => ({ kind: "image" as const, metadata })),
+      ).then((result) => {
+        if (result.status === "pending_durability") failure();
+        return undefined;
+      }, failure);
+    },
+    [captureComposerSubmissionOrigin, commitAttachmentsToOrigin],
   );
 
   const flushPendingAttachmentReferences = useCallback(
@@ -3153,6 +3200,9 @@ function ComposerContentImpl({
           session: useSessionStore.getState().sessions[serverId],
           agentId,
           clientMessageId: recoveryIdentity.clientMessageId,
+          hasSavingImage: outgoingAttachments.some(
+            (item) => item.kind === "image" && savingImages.getState().has(item.metadata.id),
+          ),
           pendingWebPasteOperations: pendingWebPasteOperationsRef.current,
           isOwnerInFlight: submissionInFlightOwnersRef.current.has(composerOwner.identity),
           restoreFullscreenForRecoveryBlock,
@@ -3974,6 +4024,7 @@ function ComposerContentImpl({
       textSource,
       workspaceId,
       workspaceAttachments,
+      savingImages,
       flushPendingAttachmentReferences,
       refreshReviewableSubmissions,
       submitBehavior,
@@ -5061,6 +5112,8 @@ function ComposerContentImpl({
       renderAttachmentTray({
         serverId,
         selectedAttachments: visibleComposerAttachments,
+        savingImageIds,
+        savingImageLabel: t("renameModal.saving"),
         pendingFiles: pendingFilesForCurrentOwner,
         failedFiles: failedFilesForCurrentOwner,
         reviewableSubmissions,
@@ -5097,6 +5150,7 @@ function ComposerContentImpl({
       isComposerLocked,
       serverId,
       visibleComposerAttachments,
+      savingImageIds,
       pendingFilesForCurrentOwner,
       failedFilesForCurrentOwner,
       reviewableSubmissions,
@@ -5159,6 +5213,9 @@ function ComposerContentImpl({
 
   const isSubmitLoadingVisible =
     isPreparingSubmission ||
+    selectedAttachments.some(
+      (item) => item.kind === "image" && savingImageIds.has(item.metadata.id),
+    ) ||
     isProcessing ||
     isSubmitLoading ||
     hasLatentSubmissionPresentation ||

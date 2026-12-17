@@ -155,6 +155,9 @@ test("submitting a message leaves the composer ready for the next message", asyn
     await expectComposerFocused(page);
 
     await submitMessage(page, "First message");
+    // Focus can survive the keyboard submit while the prior draft is still
+    // checkpointing. Check that the outgoing text cleared before typing.
+    await expectComposerDraft(page, "");
     await expectComposerFocused(page);
 
     await typeIntoFocusedComposer(page, "Investigate: replace this. Thanks");

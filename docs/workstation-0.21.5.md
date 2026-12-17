@@ -1,7 +1,15 @@
 # Workstation 0.21.5
 
-This guide covers the Linux amd64 candidate `0.21.5-workstation.3`. See the
+This guide covers the Linux amd64 candidate `0.21.5-workstation.4`. See the
 [maintenance ledger](upstream-maintenance.md) for the exact upstream baseline and selected fixes.
+
+## Draft images and provider switches
+
+Wait for the image thumbnail before reloading. While the draft reference is
+being saved, the composer shows the pending image with a spinner. If saving
+fails, leave the draft open and address the storage error before reloading.
+An attachment marked Chat history uses the previous conversation as context.
+Open the attachment to inspect it. Its collapsed label omits protocol markup.
 
 ## Projects on several hosts
 
