@@ -207,9 +207,11 @@ export function FilePane({
       </>
     );
   } else {
+    // Target metadata can be committed after the selected viewer renders.
+    // Keep the same component alive while the file and chosen panel are unchanged.
     const panelMountKey = panel.builtin
-      ? `${panel.id}:${targetKey}`
-      : `${panel.id}:${targetKey}:${getComponentMountKey(panel.contribution.Component)}`;
+      ? `${panel.id}:${resourceKey}`
+      : `${panel.id}:${resourceKey}:${getComponentMountKey(panel.contribution.Component)}`;
     return (
       <View style={styles.container} testID="workspace-file-pane">
         <FilePanelPicker choice={choice} />

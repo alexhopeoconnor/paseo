@@ -1,6 +1,6 @@
 # Workstation 0.21.5
 
-This guide covers the Linux amd64 candidate `0.21.5-workstation.2`. See the
+This guide covers the Linux amd64 candidate `0.21.5-workstation.3`. See the
 [maintenance ledger](upstream-maintenance.md) for the exact upstream baseline and selected fixes.
 
 ## Projects on several hosts
@@ -17,6 +17,10 @@ check the destination and profile before creating anything. Other copies of the
 project stay outside the explicit group until selected. If the outcome of a grouping
 operation is uncertain, inspect its existing operation and refresh the affected hosts
 before attempting another change.
+
+The sidebar's Project filter controls which projects are visible in both project
+and status views. Clearing a selected group also clears any previously selected
+individual members. Choosing All projects leaves grouping unchanged.
 
 ## Z.ai Coding Plan
 

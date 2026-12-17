@@ -212,6 +212,7 @@ test("a retained editor closes when freshly clean and protects dirty or unavaila
   try {
     await page.setViewportSize({ width: 1280, height: 900 });
     await gotoWorkspace(page, workspace.workspaceId);
+    await approveClientPluginsInUi(page, [MARKDOWN_PANEL_PLUGIN_ID]);
     await openFileExplorer(page);
     await openMarkdown(page, "notes.md");
     await choosePanel(page, PLUGIN_MARKDOWN_OPTION, { remember: true });
@@ -257,6 +258,7 @@ test("confirmed opens focus one retained editor without mounting a file viewer o
   try {
     await page.setViewportSize({ width: 1280, height: 900 });
     await gotoWorkspace(page, workspace.workspaceId);
+    await approveClientPluginsInUi(page, [MARKDOWN_PANEL_PLUGIN_ID]);
     await openFileExplorer(page);
     await openMarkdown(page, "notes.md");
     await expect(filePanelPicker(page)).toBeVisible();
@@ -323,6 +325,7 @@ test("an async file panel reveals a deep unmeasured Explorer row before reportin
   try {
     await page.setViewportSize({ width: 1280, height: 900 });
     await gotoWorkspace(page, workspace.workspaceId);
+    await approveClientPluginsInUi(page, [MARKDOWN_PANEL_PLUGIN_ID]);
     await openFileExplorer(page);
     await openMarkdown(page, "a-notes.md");
     await choosePanel(page, PLUGIN_MARKDOWN_OPTION, { remember: false });

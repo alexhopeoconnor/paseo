@@ -325,8 +325,10 @@ describe("zai usage source", () => {
 
   it("reports no quota for a successful response with an empty subscription list", async () => {
     process.env["ZAI_API_KEY"] = "fixture-empty-plan";
-    const report = await fetchFirst(async () =>
-      jsonResponse({ success: true, code: 200, data: [] }),
+    const report = await fetchFirst(async (url) =>
+      url === QUOTA_URL
+        ? jsonResponse({ success: true, code: 200, data: { limits: [] } })
+        : jsonResponse({ success: true, code: 200, data: [] }),
     );
     expect(report).toEqual({
       status: "unavailable",
@@ -520,6 +522,21 @@ describe("zai usage source", () => {
       value: "Reset time has passed. The next refresh shows the new allowance",
     });
   });
+
+  it.each([401, 200])(
+    "keeps quota errors when the optional plan response is %i",
+    async (status) => {
+      process.env.ZAI_API_KEY = "fixture-quota";
+      const { fetchApi } = upstream({
+        [QUOTA_URL]: () => new Response(null, { status: 503 }),
+        [PLAN_URL]: () =>
+          status === 200
+            ? jsonResponse({ success: true, code: 200, data: [] })
+            : new Response(null, { status }),
+      });
+      await expect(fetchUsage(ENV_KEY, fetchApi)).rejects.toThrow("Z.ai quota API returned 503");
+    },
+  );
 
   it("fails a refresh if only the plan arrived", async () => {
     process.env.ZAI_API_KEY = "fixture-quota";

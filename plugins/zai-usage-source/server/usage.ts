@@ -195,9 +195,12 @@ async function fetchPlanLimits(
     attempt(() => readQuota(key, fetchApi, requestMs)),
     attempt(() => readPlan(key, fetchApi, requestMs)),
   ]);
-  if (!quota.ok) {
-    if (plan.ok && plan.value.status === "unavailable") return plan.value;
-    throw quota.error;
+  if (!quota.ok) throw quota.error;
+  // An empty subscription list cannot turn a failed refresh into a missing account.
+  if (quota.value === null) {
+    if (plan.ok && plan.value.status === "unavailable" && plan.value.problem.kind === "no_quota")
+      return plan.value;
+    throw new Error("Z.ai quota response has no readable limit");
   }
   if (quota.value.status !== "available") return quota.value;
   return withPlan(quota.value, plan.ok ? plan.value : undefined);
@@ -242,7 +245,7 @@ async function readQuota(
   fetchApi: typeof fetch,
   timeoutMs: number,
   now = Date.now(),
-): Promise<UsageReport> {
+): Promise<UsageReport | null> {
   const response = await fetchApi(QUOTA_URL, request(token, timeoutMs)).catch(() => {
     throw new Error("Z.ai quota request did not complete");
   });
@@ -255,6 +258,7 @@ async function readQuota(
   if (refused.success) return serviceFailure(refused.data.code, "quota");
   const quota = ZaiQuotaResponseSchema.safeParse(body);
   if (!quota.success) throw new Error("Z.ai quota response has no limits list");
+  if (quota.data.data.limits.length === 0) return null;
   return reportLimits(quota.data.data.limits, now);
 }
 

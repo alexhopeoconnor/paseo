@@ -254,6 +254,11 @@ test("PluginTab.setTitle updates and resets tab labels in main pane, Explorer, a
       await page.keyboard.press("Escape");
       await expect(page.getByText("Open .txt files with", { exact: true })).toBeHidden();
 
+      // Escape cancels this choice and leaves the file unopened.
+      await expect(page.getByTestId("workspace-tab-file_notes.txt")).toHaveCount(0);
+      await openFileFromExplorer(page, "notes.txt");
+      await page.getByRole("radio", { name: `Custom TXT — ${PLUGIN_ID}`, exact: true }).click();
+      await page.getByRole("button", { name: "Use", exact: true }).click();
       const fileTab = mainPane(page).getByTestId("workspace-tab-file_notes.txt");
       await expect(fileTab).toContainText("notes.txt");
 

@@ -202,12 +202,23 @@ describe("sidebar view store", () => {
     expect(useSidebarViewStore.getState().projectFilters).toEqual([]);
   });
 
+  it("applies the requested project selection without toggling unrelated projects", () => {
+    const { setProjectFilter } = useSidebarViewStore.getState();
+    useSidebarViewStore.setState({ projectFilters: ["other"] });
+    setProjectFilter("project-a", true);
+    setProjectFilter("project-a", true);
+    expect(useSidebarViewStore.getState().projectFilters).toEqual(["other", "project-a"]);
+    setProjectFilter("project-a", false);
+    setProjectFilter("project-a", false);
+    expect(useSidebarViewStore.getState().projectFilters).toEqual(["other"]);
+  });
+
   it("clears old member keys when a linked project is deselected", () => {
     const store = useSidebarViewStore.getState();
     useSidebarViewStore.setState({ projectFilters: ["member-a", "member-b"] });
-    store.setProjectFilter("group", true, ["member-a", "member-b"]);
+    store.setProjectFilter("group", false, ["member-a", "member-b"]);
     expect(useSidebarViewStore.getState().projectFilters).toEqual([]);
-    store.setProjectFilter("group", false, ["member-a"]);
+    store.setProjectFilter("group", true, ["member-a"]);
     expect(useSidebarViewStore.getState().projectFilters).toEqual(["group"]);
   });
 

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "../support/fixtures";
+import { approveClientPluginsInUi } from "../support/helpers/plugin-execution-approval";
 import { seedWorkspace } from "../support/helpers/seed-client";
 import { gotoWorkspace } from "../support/helpers/launcher";
 import { openFileExplorer } from "../support/helpers/file-explorer";
@@ -8,6 +9,7 @@ import {
   installMarkdownPanelPlugin,
   openMarkdown,
   PLUGIN_MARKDOWN_OPTION,
+  MARKDOWN_PANEL_PLUGIN_ID,
 } from "../support/helpers/markdown-file-panel-plugin";
 
 async function choosePlugin(page: Page) {
@@ -36,6 +38,7 @@ test("retained file panels report visible, background and visible again", async 
   try {
     await page.setViewportSize({ width: 1280, height: 900 });
     await gotoWorkspace(page, workspace.workspaceId);
+    await approveClientPluginsInUi(page, [MARKDOWN_PANEL_PLUGIN_ID]);
     await openFileExplorer(page);
     await openMarkdown(page, "first.md");
     await choosePlugin(page);
@@ -65,6 +68,7 @@ test("a covered compact file sheet reports hidden and becomes visible again", as
   try {
     await page.setViewportSize({ width: 390, height: 844 });
     await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: workspace.agentId });
+    await approveClientPluginsInUi(page, [MARKDOWN_PANEL_PLUGIN_ID]);
     const firstLink = page.getByText("first.md:1", { exact: true });
     const secondLink = page.getByText("second.md:1", { exact: true });
     await expect(firstLink).toBeVisible();

@@ -227,9 +227,11 @@ export const useSidebarViewStore = create<SidebarViewStoreState>()(
       setProjectFilter: (viewKey, selected, memberViewKeys = []) =>
         set((state) => {
           const next = new Set(state.projectFilters);
-          for (const key of [viewKey, ...memberViewKeys]) {
-            if (selected) next.delete(key);
-            else next.add(viewKey);
+          if (selected) {
+            next.add(viewKey);
+          } else {
+            next.delete(viewKey);
+            for (const key of memberViewKeys) next.delete(key);
           }
           return { projectFilters: [...next] };
         }),

@@ -309,7 +309,12 @@ test.describe("tab recovery", () => {
 });
 
 test.describe("compact phone tab recovery", () => {
-  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    // Firefox supports a compact touch viewport but not mobile emulation.
+    isMobile: process.env.E2E_BROWSER !== "firefox",
+  });
 
   test("shows Agent archived · Undo toast without shortcut hint and places Reopen closed tab in the ... sheet", async ({
     page,
