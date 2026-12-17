@@ -124,6 +124,10 @@ const workflowToolingPaths = new Set([
   "scripts/fork-check-selection.mjs",
   "scripts/fork-build.sh",
   "scripts/fork-build.mjs",
+  "scripts/check-runtime-dependencies.py",
+  "scripts/test-runtime-dependencies.py",
+  "scripts/runtime-dependencies.test.mjs",
+  "scripts/runtime-dependencies.json",
 ]);
 const publicationPolicyPaths = new Set([
   ".dockerignore",
@@ -258,6 +262,7 @@ export function selectChecks(options, changed) {
   if (options.custom.length) return { checks: [["custom", options.custom]], skipped: [] };
   if (!full && !changed.length) return { checks, skipped };
   if (full || workflowChanged || policyChanged || affected("ci")) {
+    add("runtime-dependency-contracts", ["python3", "scripts/test-runtime-dependencies.py"]);
     add("workflow-contracts", [
       "node",
       "--test",
@@ -272,6 +277,13 @@ export function selectChecks(options, changed) {
       "scripts/sync-release-notes-from-changelog.test.mjs",
       "scripts/upload-release-assets.test.mjs",
       "scripts/precompress-assets.test.mjs",
+    ]);
+  }
+  if (full || changed.includes("scripts/runtime-dependencies.test.mjs")) {
+    add("runtime-dependency-integration", [
+      "node",
+      "--test",
+      "scripts/runtime-dependencies.test.mjs",
     ]);
   }
   if (full || policyChanged) {
@@ -669,7 +681,9 @@ function select(options) {
     base: options.base || null,
     changedFiles: changed,
     inputs,
-    requiresInstall: selected.some(({ id }) => id !== "workflow-contracts"),
+    requiresInstall: selected.some(
+      ({ id }) => !["workflow-contracts", "runtime-dependency-contracts"].includes(id),
+    ),
     selected,
     skipped,
   };

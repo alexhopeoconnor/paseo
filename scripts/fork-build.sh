@@ -266,6 +266,7 @@ if [[ $mode == check ]]; then
   fi
   if jq -e '.requiresInstall' "$preinstall_selection" >/dev/null; then
     docker run "${container_args[@]}" "$image" bash -euc '
+      python3 scripts/check-runtime-dependencies.py
       dependency_key=$(node scripts/fork-build.mjs dependency-key)
       dependency_marker_key=$(sed -n "1p" .fork-dependencies 2>/dev/null || true)
       dependency_generation=$(sed -n "2p" .fork-dependencies 2>/dev/null || true)
@@ -274,6 +275,7 @@ if [[ $mode == check ]]; then
         npm ci
         printf "%s\n%s\n" "$dependency_key" "$(python3 -c "import uuid; print(uuid.uuid4())")" > .fork-dependencies
       fi
+      python3 scripts/check-runtime-dependencies.py --installed
     ' 2>&1 | tee "$log"
   fi
   # Select again after installation so the final identity includes the successful
@@ -299,6 +301,7 @@ docker run "${container_args[@]}" "$image" bash -euc '
   umask 022
   mode=$1; shift
   if [[ $mode == package ]]; then node scripts/fork-build.mjs stamp; fi
+  if [[ $mode == package ]]; then python3 scripts/check-runtime-dependencies.py; fi
   dependency_key=$(node scripts/fork-build.mjs dependency-key)
   dependency_marker_key=$(sed -n "1p" .fork-dependencies 2>/dev/null || true)
   dependency_generation=$(sed -n "2p" .fork-dependencies 2>/dev/null || true)
@@ -307,7 +310,13 @@ docker run "${container_args[@]}" "$image" bash -euc '
     npm ci
     printf "%s\n%s\n" "$dependency_key" "$(python3 -c "import uuid; print(uuid.uuid4())")" > .fork-dependencies
   fi
+  if [[ $mode == package ]]; then python3 scripts/check-runtime-dependencies.py --installed; fi
   PASEO_DESKTOP_SMOKE=1 PASEO_DESKTOP_SMOKE_ARTIFACT_DIR=/out/smoke npm run build:desktop -- --publish never --linux deb --x64
+  if [[ $mode == package ]]; then
+    for package in packages/desktop/release/*.deb; do
+      python3 scripts/check-runtime-dependencies.py --deb "$package" --inventory-output /out/runtime-dependencies.json
+    done
+  fi
   node scripts/fork-build.mjs candidate
 ' bash "$mode" 2>&1 | tee "$log"
 if [[ $mode != check ]]; then

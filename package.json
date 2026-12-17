@@ -162,6 +162,7 @@
     "ws": "8.23.2"
   },
   "overrides": {
+    "@ai-sdk/provider-utils@^3.0.0": "3.0.28",
     "@codemirror/language": "6.12.4",
     "@codemirror/view": "6.43.6",
     "@electron/get@^3.0.0": {
@@ -173,18 +174,21 @@
     "cross-spawn": "7.1.2",
     "decode-uri-component": "0.5.1",
     "dompurify": "3.4.17",
+    "electron-updater": {
+      "semver": "7.8.6"
+    },
     "expo": "57.0.30",
     "expo-router": "57.0.28",
-    "fast-copy@^4.0.0": "4.3.4",
+    "fast-copy": "4.3.4",
     "fast-uri@^3.0.0": "3.1.9",
     "hono": "4.13.23",
     "i18next": "26.3.4",
-    "ip-address@^10.0.0": "10.7.7",
+    "ip-address": "10.7.7",
     "katex": "0.19.0",
     "lightningcss": "1.30.1",
     "pkijs": "3.4.2",
     "proxy-addr": "2.0.8",
-    "qs@^6.14.0": "6.16.1",
+    "qs": "6.17.2",
     "query-string": "9.5.1",
     "react": "19.2.3",
     "react-dom": "19.2.3",
@@ -192,6 +196,7 @@
     "react-native-gesture-handler": "2.32.0",
     "react-native-reanimated": "4.5.5",
     "react-native-worklets": "0.10.4",
+    "semver@^7.0.0": "7.8.6",
     "tiny-async-pool": {
       "semver@^5": "5.7.2"
     },

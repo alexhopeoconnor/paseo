@@ -34,6 +34,12 @@ heartbeat counts (`db3ce31ab`), #13314 Codex session ownership
 (`bc41c951b`, adapted to the retained stream strategy). No later branch is a
 build input.
 
+The dependency follow-up is documented in
+[workstation-dependencies.md](workstation-dependencies.md). It verifies resolved
+and packaged versions rather than treating an override declaration as proof.
+The workstation.5 source correction is separate from the frozen workstation.4
+package and needs its own package acceptance.
+
 ## Historical v0.21.1 integration
 
 The candidate integrates upstream `cfdc734f2bf8a4468138ed1ac9d90510ab872b80`

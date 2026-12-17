@@ -1476,7 +1476,7 @@ test("publication, ignore and hook policy inputs route without product fan-out",
     ".github/workflows/nix.yml",
     "docs/testing.md",
   ]).checks.map(([id]) => id);
-  assert.deepEqual(mixedDocs, ["workflow-contracts", "format"]);
+  assert.deepEqual(mixedDocs, ["runtime-dependency-contracts", "workflow-contracts", "format"]);
 });
 
 test("one changed browser spec selects that spec and its real preparation", () => {
@@ -2267,6 +2267,10 @@ test("a failed reinstall cannot retain an earlier successful install marker", ()
       writeFileSync(join(directory, ".fork-dependencies"), "input-key\nold-generation\n");
       writeFileSync(join(directory, "fail-install"), "");
       const boundary = `
+        python3() {
+          if [[ $1 == scripts/check-runtime-dependencies.py ]]; then return 0; fi
+          command python3 "$@"
+        }
         node() { printf '%s\\n' input-key; }
         npm() {
           if [[ $1 == ci ]]; then
