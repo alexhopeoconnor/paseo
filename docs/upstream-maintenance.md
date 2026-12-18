@@ -6,6 +6,28 @@ Keep upstream backports separate from fork features. Remove a patch only after i
 replacement passes the listed behavioral checks. The release process is in
 [release.md](release.md#workstation-fork).
 
+## v0.21.5 workstation revision 6
+
+Starting point is signed workstation.5 at
+`4c8865c718f3784bc0cde41d5d0873390e50892f`. The upstream baseline stays
+at v0.21.5. Retire these selective backports only after verifying the following
+contracts against the next integrated tree.
+
+- #13571 (`1fe9d42ee3e4fb4aaa3d72355ae81d39f11cb9d0`) correlates Codex
+  follow-up echoes. Keep the workstation extension that matches the initial
+  text before falling back to its ID, including reversed and early echoes.
+  Check accepted requests against persisted history after reopening storage.
+- #13412 (`30eadd8272d4289b9059ed4d460fbacaf1f18b2d`) releases retained
+  workspace references. Check unmount, overlay ownership and web press handling.
+- #13499 (`ff701634b664cfd4655eefb010399a7202f86d00`) bounds desktop new-tab
+  listeners. Repeated registration must deliver a request once.
+- #13421 (`b8d5c2d76fc9346c5ec6e2fca2b6f9b360115efe`) handles terminal
+  palette queries. Check responses alongside paste and replay behaviour.
+
+The visual-turn rewrite in #13555, queue and tab redesigns and a full v0.21.6
+integration are deferred. They need a separate review against durable submissions,
+guarded close, child ownership and the transcript model.
+
 ## v0.21.5 integration
 
 The two inputs are the signed 0.21.2-workstation.3 source

@@ -20,8 +20,14 @@
       "version": "6.17.2"
     },
     "semver": {
-      "major": 7,
-      "version": "7.8.6"
+      "versionsByMajor": {
+        "5": "5.7.3",
+        "6": "6.3.2",
+        "7": "7.8.6"
+      }
+    },
+    "dompurify": {
+      "version": "3.5.1"
     }
   }
 }

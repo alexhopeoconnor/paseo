@@ -36,6 +36,9 @@ The December 2026 workstation correction records these exact selections in
 | `ip-address`             | `10.7.7`         | Every resolved copy |
 | `qs`                     | `6.17.2`         | Major 6             |
 | `semver`                 | `7.8.6`          | Major 7             |
+| `semver`                 | `6.3.2`          | Major 6             |
+| `semver`                 | `5.7.3`          | Major 5             |
+| `dompurify`              | `3.5.1`          | Every resolved copy |
 
 Several intended overrides in workstation.4 were not reflected in its lock or
 DEB. The correction updates the resolutions, including nested copies and the
@@ -90,7 +93,15 @@ third-party caller. Its major-version replacement is deferred. Neither these
 decisions nor an empty registry result for the six selected versions is a claim
 that the whole application is vulnerability-free.
 
-The workstation.5 label identifies the prepared dependency correction. Until an
-exact DEB is built and accepted, source checks establish neither its package
-contents nor deployment readiness. Live maintenance and publication have their
-own authorization and evidence requirements.
+Workstation.6 keeps the workstation.5 corrections, extends the semver check
+across the three majors, and pins DOMPurify for Mermaid. Root dev dependencies
+make the semver used during Expo export and the sanitizer resolution explicit.
+See [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)
+and [GHSA-hrxw-jjj6-2g2j](https://github.com/advisories/GHSA-hrxw-jjj6-2g2j).
+
+After a sanitizer update, run
+`npm run build:mermaid-runtime --workspace=@getpaseo/app` inside the check container.
+Review the generated `mermaid/runtime/html.gen.ts` and verify the version in
+the exported desktop renderer of the exact DEB. A lockfile update alone leaves
+the committed inline runtime unchanged. Record new audit results separately
+with the artifact evidence, as registry data changes over time.

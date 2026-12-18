@@ -19,8 +19,11 @@ def validate(records, policy, require_all=False):
         if "major" in rule and version.split(".")[0] != str(rule["major"]):
             continue
         seen.add(name)
-        if version != rule["version"]:
-            failures.append(f'{record["path"]}: {name} {version}, expected {rule["version"]}')
+        expected = rule.get("version")
+        if "versionsByMajor" in rule:
+            expected = rule["versionsByMajor"].get(version.split(".")[0], "unsupported major")
+        if version != expected:
+            failures.append(f'{record["path"]}: {name} {version}, expected {expected}')
     if require_all:
         failures.extend(f"Missing dependency: {name}" for name in sorted(set(policy) - seen))
     if failures:

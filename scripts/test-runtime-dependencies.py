@@ -34,6 +34,12 @@ class DependencyGuardTests(unittest.TestCase):
             {"name": "semver", "version": "7.8.6", "path": "node_modules/semver"},
         ]
 
+    def test_nested_supported_majors_are_checked_independently(self):
+        policy = {"semver": {"versionsByMajor": {"5": "5.7.3", "6": "6.3.2", "7": "7.8.6"}}}
+        for version in ["5.7.2", "6.3.1", "7.7.4", "8.0.0"]:
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "nested"):
+                guard.validate([{"path": "nested", "name": "semver", "version": version}], policy)
+
     def test_reviewed_versions_pass(self):
         self.assertEqual(guard.validate(self.records, self.policy, True), 2)
 
