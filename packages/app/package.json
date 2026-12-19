@@ -73,7 +73,7 @@
     "@shopify/react-native-skia": "2.6.2",
     "@tanstack/react-query": "5.90.21",
     "@tanstack/react-virtual": "3.13.21",
-    "@xterm/addon-clipboard": "0.3.0-beta.213",
+    "@xterm/addon-clipboard": "0.3.0-beta.338",
     "@xterm/addon-fit": "0.12.0-beta.213",
     "@xterm/addon-image": "0.10.0-beta.331",
     "@xterm/addon-ligatures": "0.11.0-beta.213",
