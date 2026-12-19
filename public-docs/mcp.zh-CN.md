@@ -102,6 +102,17 @@ MCP 不提供解除 Agent 父子关系的工具。解除关系是用户在应用
 
 Paseo Agent 默认会收到完成、错误和权限通知；设置 `notifyOnFinish: false` 可以关闭它们。外部 MCP 客户端使用 `get_agent_status` 和 `get_agent_activity` 查看结果。
 
+### 项目 {#projects}
+
+| 工具                    | 功能                                                                                                                                                                                                                |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_projects`         | 列出指定主机上的所有活动项目，包括各自的 `projectId`、根目录、类型、逻辑分组标识和修订号。用 `serverId` 指定目标主机，省略时查询调用方所在的守护进程。旧版主机仍会列出已知项目，并返回 `groupingSupported: false`。 |
+| `inspect_project_group` | 查询各指定主机上属于同一逻辑分组的具体项目。必须提供准确的 `serverIds`。按主机返回 `confirmed`、`absent`、`unavailable`、`unsupported` 或 `failed`，不会更改分组。                                                  |
+| `link_projects`         | 将现有项目加入同一逻辑分组。每台主机提供一个成员 `{ serverId, projectId, expectedRevision }`。已属于其他分组的项目无法加入。重试未完成的操作时，请沿用原来的 `operationId`。                                        |
+| `unlink_projects`       | 从逻辑分组中移除指定项目。`logicalGroupId` 必须与项目当前所属分组一致。属于其他分组的项目保持不变。重试未完成的操作时，请沿用原来的 `operationId`。                                                                 |
+
+跨主机的逻辑分组由用户明确指定，与根据 Git 远程仓库自动生成的项目键相互独立。分组工具不会根据路径或名称推断项目。请使用 `list_projects` 或 `inspect_project_group` 返回的准确标识和修订号。如果操作仅部分完成或结果不确定，请查看各成员的结果。重试时沿用同一个 `operationId`，以便每个成员的变更保持相同的操作标识。
+
 ### 工作区 {#workspaces}
 
 | 工具                | 功能                                                                                                                                                                                                                                                                      |

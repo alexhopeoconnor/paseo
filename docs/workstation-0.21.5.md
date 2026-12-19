@@ -1,7 +1,9 @@
 # Workstation 0.21.5
 
-This guide covers the Linux amd64 candidate `0.21.5-workstation.4`. See the
-[maintenance ledger](upstream-maintenance.md) for the exact upstream baseline and selected fixes.
+This guide covers the Linux amd64 release `0.21.5-workstation.6`. The package
+was built from `74b8500b8eeae1128ae992f380ab681ab0c09099` on upstream
+0.21.5. See the [maintenance ledger](upstream-maintenance.md) for the selected
+backports and the [dependency guide](workstation-dependencies.md) for package checks.
 
 ## Draft images and provider switches
 
@@ -65,6 +67,11 @@ refresh. A missing value is unknown. The quota endpoint is an observed service r
 and its schema can change. Review any new limit types before relying on them.
 
 ## Messages, tabs and recovery
+
+Codex follow-ups can arrive while the initial request is still running.
+The provider adapter matches each echo to its submission so an accepted
+follow-up appears once in history, even when two follow-ups have the same
+text. If delivery is uncertain, check the stored conversation before retrying.
 
 A pending draft has its own submission identity. Reopening it and starting a fresh
 occurrence are different actions. If a required image is unreadable, resolve it
