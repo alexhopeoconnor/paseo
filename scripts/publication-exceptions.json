@@ -152,6 +152,18 @@
   },
   {
     "path": "packages/server/src/server/plugins/usage-sources.e2e.test.ts",
+    "sha256": "bf2550f0149bb903372f40eb923ae067c6718832fe2d2179ef7e88ca471ba24c",
+    "rule": "generic-api-key",
+    "reason": "Upstream test revision de1b414c2 writes a synthetic expired OpenCode credential to the temporary fixture home to test store selection."
+  },
+  {
+    "path": "packages/server/src/server/plugins/usage-sources.e2e.test.ts",
+    "sha256": "bcb22863269a3fa485350e5cad79ef6414f1d5a92cbe6af2364362fab6ea8875",
+    "rule": "generic-api-key",
+    "reason": "Upstream test revision b947c229c writes the same synthetic expired OpenCode credential to the temporary fixture home to test store selection."
+  },
+  {
+    "path": "packages/server/src/server/plugins/usage-sources.e2e.test.ts",
     "sha256": "35f7cfecd940c3666a6882c902f0903189e46ac4fd16e2e814f93e49b31df384",
     "rule": "generic-api-key",
     "reason": "Upstream v0.18.2 usage-source test writes a synthetic expired OAuth value to its temporary fixture home to verify credential selection."
