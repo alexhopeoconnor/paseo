@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "packages/desktop/scripts/after-pack.js",
-  "sourceSha256": "a8c7775861b19bf01cd4004fa4d846fd082674ff73c7a6e7c68e1fddb9e8d083",
+  "sourceSha256": "a93837200189b1b1b724dd95daf2581429eb36e29f5a9f7163467c2395a53f3e",
   "architecture": "amd64",
   "asar": "opt/Paseo/resources/app.asar",
   "reason": "The reviewed after-pack hook removes bundled optional Claude executables and non-Linux-x64 node-pty prebuilds after ASAR creation. Their stale header entries contain no shipped content.",
