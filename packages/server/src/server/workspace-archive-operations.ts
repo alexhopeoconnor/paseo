@@ -1,13 +1,18 @@
 import { resolve } from "node:path";
-import { normalizePathForIdentity } from "../utils/path.js";
+
+import type { WorkspaceArchiveWarning } from "@getpaseo/protocol/messages";
+
+import { getRelativePathInsideRoot, normalizePathForIdentity } from "../utils/path.js";
 import {
+  type ArchivedWorkspaceResult,
   type ArchiveResult,
   WorkspaceArchiveCanceledError,
   WorkspaceArchiveTeardownError,
 } from "./workspace-archive-service.js";
 
 export type WorkspaceArchiveOutcome =
-  | { kind: "archived"; archivedAt?: string; result: ArchiveResult }
+  | { kind: "archived"; archivedAt: string; result: ArchivedWorkspaceResult }
+  | { kind: "blocked"; warnings: WorkspaceArchiveWarning[] }
   | { kind: "canceled"; archivedAt: string };
 
 export interface WorkspaceArchiveUndoInput {
@@ -24,6 +29,8 @@ interface PendingArchive {
   done: Promise<WorkspaceArchiveOutcome>;
 }
 
+export type PendingRecoveryWaitResult = "none" | "settled" | "queued";
+
 type LaneEntry =
   | ({ kind: "archiving"; force: boolean } & PendingArchive)
   | {
@@ -32,7 +39,11 @@ type LaneEntry =
       supersededBy: Promise<void> | null;
       done: Promise<void>;
     }
-  | { kind: "undoing"; done: Promise<void> };
+  | {
+      kind: "undoing";
+      pendingArchive: PendingArchive | null;
+      done: Promise<void>;
+    };
 
 /**
  * Daemon-wide coordinator for workspace archive, undo, and restore operations.
@@ -59,7 +70,7 @@ export class WorkspaceArchiveOperations {
   // in memory for an exact Undo or retry. A fresh daemon intentionally has no
   // such volatile recovery state.
   private readonly partialArchiveStamps = new Map<string, string>();
-  private readonly checkoutGates = new Map<string, Promise<void>>();
+  private readonly activeBackingGates = new Set<{ key: string; gate: Promise<void> }>();
 
   // Project removal can overlap a checkout-scoped archive of the same workspace.
   private readonly archiving = new Map<string, { startedAt: string; count: number }>();
@@ -104,10 +115,13 @@ export class WorkspaceArchiveOperations {
         const result = await run(controller.signal, {
           archivedAt: this.partialArchiveStamps.get(workspaceId),
         });
+        if (result.status === "blocked") {
+          return { kind: "blocked", warnings: result.warnings };
+        }
         this.partialArchiveStamps.delete(workspaceId);
         return {
           kind: "archived",
-          ...(result.archivedAt ? { archivedAt: result.archivedAt } : {}),
+          archivedAt: result.archivedAt,
           result,
         };
       } catch (error) {
@@ -147,12 +161,21 @@ export class WorkspaceArchiveOperations {
       pendingArchive = current.pendingArchive;
     }
     pendingArchive?.controller.abort();
-    const done = (async () => {
+    const entry: Extract<LaneEntry, { kind: "undoing" }> = {
+      kind: "undoing",
+      pendingArchive,
+      done: Promise.resolve(),
+    };
+    entry.done = (async () => {
       const outcome = pendingArchive ? await pendingArchive.done.catch(() => undefined) : undefined;
+      entry.pendingArchive = null;
       // A completed archive and a canceled partial archive both carry the same
       // operation stamp. Restoration must never fall back to every archived
       // record merely because the workspace record itself was committed.
-      const archivedAt = outcome?.archivedAt ?? this.partialArchiveStamps.get(workspaceId);
+      const archivedAt =
+        (outcome?.kind === "archived" || outcome?.kind === "canceled"
+          ? outcome.archivedAt
+          : undefined) ?? this.partialArchiveStamps.get(workspaceId);
       await restore({ archivedAt });
       // Do not erase a later operation's stamp. A failed restore deliberately
       // leaves this entry behind so its retry remains equally precise.
@@ -161,10 +184,10 @@ export class WorkspaceArchiveOperations {
       }
     })();
     if (current?.kind === "restoring") {
-      current.supersededBy = done;
+      current.supersededBy = entry.done;
     }
-    this.claim(workspaceId, { kind: "undoing", done });
-    return done;
+    this.claim(workspaceId, entry);
+    return entry.done;
   }
 
   /**
@@ -203,33 +226,73 @@ export class WorkspaceArchiveOperations {
   }
 
   /**
-   * Serialize mutations touching the same backing checkout directory across all daemon callers
-   * (UI archive, CLI worktree archive, background auto-archive, undo, and recovery restore).
+   * Read-only wait for any actively running `undo` or `restore` on this workspace to settle.
+   * - `"none"`: no recovery was in flight.
+   * - `"settled"`: an active recovery finished.
+   * - `"queued"`: a recovery is queued behind an in-flight archive (e.g. running teardown) and
+   *   cannot settle until that archive finishes; callers inspecting safety should inspect the
+   *   current persisted record without blocking on the prior archive.
    */
-  withCheckout<T>(checkoutPath: string, run: () => Promise<T>): Promise<T> {
-    const key = normalizePathForIdentity(resolve(checkoutPath));
-    const previous = this.checkoutGates.get(key);
+  async waitForPendingRecovery(workspaceId: string): Promise<PendingRecoveryWaitResult> {
+    let waited = false;
+    while (true) {
+      const current = this.lanes.get(workspaceId);
+      if (current?.kind !== "undoing" && current?.kind !== "restoring") {
+        return waited ? "settled" : "none";
+      }
+      if (current.pendingArchive !== null) {
+        return "queued";
+      }
+      waited = true;
+      await settled(current.done);
+    }
+  }
+
+  /**
+   * Serialize mutations touching the same or overlapping (ancestor/descendant) backing identity
+   * across all daemon callers (UI archive, CLI worktree archive, background auto-archive, undo,
+   * and recovery restore). Waiting only on already-registered overlapping gates keeps the wait
+   * graph strictly acyclic (deadlock-free).
+   */
+  withBacking<T>(backingKey: string, run: () => Promise<T>): Promise<T> {
+    const key = backingKey;
+    const waitFor: Promise<void>[] = [];
+    for (const active of this.activeBackingGates) {
+      if (backingKeysOverlap(active.key, key)) {
+        waitFor.push(active.gate);
+      }
+    }
     let release!: () => void;
     const current = new Promise<void>((resolveGate) => {
       release = resolveGate;
     });
-    const gate = previous ? previous.then(() => current) : current;
-    this.checkoutGates.set(key, gate);
+    const gate =
+      waitFor.length > 0 ? Promise.all(waitFor.map(settled)).then(() => current) : current;
+    const entry = { key, gate };
+    this.activeBackingGates.add(entry);
     const cleanup = () => {
-      if (this.checkoutGates.get(key) === gate) {
-        this.checkoutGates.delete(key);
-      }
+      this.activeBackingGates.delete(entry);
     };
     void gate.then(cleanup, cleanup);
 
     return (async () => {
-      await settled(previous);
+      if (waitFor.length > 0) {
+        await Promise.all(waitFor.map(settled));
+      }
       try {
         return await run();
       } finally {
         release();
       }
     })();
+  }
+
+  /**
+   * Serialize mutations touching the same backing checkout directory across all daemon callers
+   * (UI archive, CLI worktree archive, background auto-archive, undo, and recovery restore).
+   */
+  withCheckout<T>(checkoutPath: string, run: () => Promise<T>): Promise<T> {
+    return this.withBacking(normalizePathForIdentity(resolve(checkoutPath)), run);
   }
 
   private claim(workspaceId: string, entry: LaneEntry): void {
@@ -239,6 +302,14 @@ export class WorkspaceArchiveOperations {
     };
     void (entry.done as Promise<unknown>).then(release, release);
   }
+}
+
+function backingKeysOverlap(left: string, right: string): boolean {
+  return (
+    left === right ||
+    getRelativePathInsideRoot(left, right) !== null ||
+    getRelativePathInsideRoot(right, left) !== null
+  );
 }
 
 async function settled(promise: Promise<unknown> | undefined): Promise<void> {

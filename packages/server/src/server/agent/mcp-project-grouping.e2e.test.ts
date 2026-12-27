@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
+import { mkdir } from "node:fs/promises";
+import { createTempDir, removeTempDir } from "../../test-utils/temp-dir.js";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -55,8 +55,9 @@ describe("project grouping over real MCP", () => {
   let client: Client;
 
   beforeAll(async () => {
-    tempRoot = await mkdtemp(path.join(os.tmpdir(), "mcp-project-grouping-"));
-    workspaceDir = await mkdtemp(path.join(tempRoot, "workspace-"));
+    tempRoot = await createTempDir("mcp-project-grouping-", { cleanup: "manual" });
+    workspaceDir = path.join(tempRoot, "workspace");
+    await mkdir(workspaceDir);
     daemon = await createTestPaseoDaemon({ mcpEnabled: true });
     client = await connectTopLevelMcp(daemon);
   }, 30_000);
@@ -64,7 +65,7 @@ describe("project grouping over real MCP", () => {
   afterAll(async () => {
     await client?.close();
     await daemon?.close();
-    if (tempRoot) await rm(tempRoot, { recursive: true, force: true });
+    if (tempRoot) await removeTempDir(tempRoot);
   });
 
   test("links, inspects, and unlinks one exact project without a git fixture", async () => {

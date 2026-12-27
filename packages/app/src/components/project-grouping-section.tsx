@@ -56,7 +56,7 @@ function toPanelProject(project: AppProjectGroupingProject) {
     projectDisplayName: project.projectDisplayName,
     projectCustomName: project.projectCustomName,
     projectRootPath: project.projectRootPath,
-    projectKind: project.projectKind,
+    projectKind: project.projectKind ?? "unknown",
     logicalGroupId: project.logicalGroupId,
     logicalGroupRevision: project.logicalGroupRevision,
   };

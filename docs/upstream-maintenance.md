@@ -6,6 +6,55 @@ Keep upstream backports separate from fork features. Remove a patch only after i
 replacement passes the listed behavioral checks. The release process is in
 [release.md](release.md#workstation-fork).
 
+## v0.22.4 workstation reconciliation
+
+The source candidate merges published workstation.6
+`72e2201cef47918c1d1def0aa4775e9b44ca3367` with stable
+`c0accf5796c054f3c5a7efb20db2e85ea9af049e`. It does not track moving
+`main`. The preceding installed source remains
+`74b8500b8eeae1128ae992f380ab681ab0c09099`; source checks do not update
+that installation or complete its outstanding PC browser acceptance.
+
+| Decision                    | Implementation and required verification                                                                                                                                                                                                                              |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Adopt upstream              | Canonical prompt/turn ownership (#13555), common queue Edit, nullable workspace structures and registry v2, native plugin placement, owner IPC and declared usage discovery inputs. Verify projections through reconnect/storage reopen and admission before sending. |
+| Combine                     | Codex echo correlation (#13571) retains exact-text-first matching before the initial-prompt fallback. Preserve one visible row per accepted identity, including reordered identical prompts.                                                                          |
+| Retain                      | Durable occurrence/checkpoint claims, frozen complete payloads, unreadable-image refusal, uncertain-outcome inspection and sticky acceptance. Recovery observes; it never resends an uncertain item.                                                                  |
+| Combine                     | Upstream archive convergence with current dirty-close checks, operation-bound Undo, confirmed per-item bulk settlement, native-stop recovery and per-client child visibility. User navigation after an await retains ownership.                                       |
+| Retain                      | Explicit host/project logical grouping, seven version-1 editor capabilities, project icons and passive provider-child snapshots with generation/revision cursors. A version match is not evidence of a capability.                                                    |
+| Adopt with adaptation       | #14686 Claude startup/run routing, including `main-session-runs` and the fake query harness. Preserve manager durable identities and canceled-turn notification semantics.                                                                                            |
+| Adopt with adaptation       | #14842 remote initialization-to-idle settlement, #14969 timeline subscription freshness and #14646 source-owned backpressure. Each has a bounded regression test rather than an intervening-main merge.                                                               |
+| Adopt with extension        | Projectless worker capability (#14087) and pre-creation refusal for incapable clients (#14863). Validate both requested and hook-rewritten sources before durable claims or directory creation.                                                                       |
+| Preserve migration evidence | Legacy message-specific watches retain original bytes, identities and outcomes. Unlinked one-shots remain `needs_review`; passive evidence can resolve them without resending or converting them into permanent subscriptions.                                        |
+| Retain                      | Real Z.ai quotas and OpenCode store discovery, with narrow suppression of misleading non-owning wrapper/remote discovery. Failed or malformed refreshes cannot become fresh success.                                                                                  |
+| Combine                     | Overview projectless/archive handling and Codium native ordinary placement with confirmed-open/dirty-editor protections. Candidate companion versions are 0.13.2 and 0.4.7; bridge remains 0.2.0/protocol 2 pending artifact interoperability acceptance.             |
+
+The earlier #13412 workspace-reference, #13499 desktop-listener and #13421
+terminal-query backports are supplied by U. Their behavior checks remain; a
+second backport is unnecessary. The historical deferred visual-turn/tab work
+below describes the old .6 release, not the current reconciliation.
+All older versioned sections record decisions for that release. Recheck a historical
+deferral against the selected tag before treating it as an outstanding backport.
+
+Dependency resolution retains the reviewed compatible-major overrides and takes
+upstream Hono 4.13.24. Apply the checked-in dependency patches before type or
+browser checks; an `--ignore-scripts` install alone is not the verification
+baseline. Regenerate protocol validators and Mermaid with that locked toolchain.
+The Nix dependency hash remains an explicit release gate until verified.
+
+Source verification, signed commits, artifact packaging, publication and rollout
+have separate receipts and authority. Preserve historical failed or excluded
+checks; fresh source tests do not certify installed packages, real providers or
+physical GPU behavior.
+
+Post-implementation review adds focused protections at retained common paths:
+recheck rewind admission after final asynchronous preparation; preserve both a
+newer draft and a withdrawn queue Edit; retain the queue owner when a completed
+receipt cannot be written; fence ambiguous startup after handoff; exclude
+uncertain-only work from ready follow-ups; and apply persisted archive-stop
+admission to provider replacement. These require fault-injection and ownership
+regressions. They do not establish the cause of historical installed failures.
+
 ## v0.21.5 workstation revision 6
 
 Starting point is signed workstation.5 at

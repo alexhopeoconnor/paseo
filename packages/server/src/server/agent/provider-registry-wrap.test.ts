@@ -24,6 +24,7 @@ type OptionalAgentSessionMethodName = {
 }[keyof AgentSession];
 
 const OPTIONAL_AGENT_SESSION_METHOD_NAMES = [
+  "requiresFreshTurn",
   "steerActiveTurn",
   "listCommands",
   "setModel",
@@ -71,6 +72,11 @@ class FakeSession implements AgentSession {
   readonly steers: Array<{ prompt: AgentPromptInput; options: SteerActiveTurnOptions }> = [];
   readonly features = [];
   readonly recordedCalls: string[] = [];
+
+  requiresFreshTurn(prompt: AgentPromptInput) {
+    this.recordedCalls.push("requiresFreshTurn");
+    return prompt === "/compact";
+  }
 
   async run() {
     this.recordedCalls.push("run");
@@ -192,6 +198,7 @@ describe("wrapSessionProvider", () => {
     const session = new FakeSession();
     const wrapped = wrapSessionProvider("custom-claude", session);
 
+    expect(wrapped.requiresFreshTurn?.("/compact")).toBe(true);
     await wrapped.steerActiveTurn?.("follow-up", { expectedTurnId: "turn-1" });
     await wrapped.listCommands?.();
     await wrapped.setModel?.("sonnet");
@@ -207,6 +214,7 @@ describe("wrapSessionProvider", () => {
       { prompt: "follow-up", options: { expectedTurnId: "turn-1" } },
     ]);
     expect(session.recordedCalls).toEqual([
+      "requiresFreshTurn",
       "steerActiveTurn",
       "listCommands",
       "setModel",
@@ -249,7 +257,9 @@ describe("wrapSessionProvider", () => {
   test("leaves steering unavailable when the provider has no implementation", () => {
     const session: AgentSession = new FakeSession();
     session.steerActiveTurn = undefined;
+    session.requiresFreshTurn = undefined;
     expect(wrapSessionProvider("custom-claude", session).steerActiveTurn).toBeUndefined();
+    expect(wrapSessionProvider("custom-claude", session).requiresFreshTurn).toBeUndefined();
   });
 });
 

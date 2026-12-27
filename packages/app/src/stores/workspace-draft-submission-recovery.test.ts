@@ -138,6 +138,140 @@ function ownerScope(record: SubmissionRecoveryRecord) {
 }
 
 describe("submission recovery store", () => {
+  describe.each(["indexeddb", "native"] as const)(
+    "retaining unsent checkpoints (%s)",
+    (backend) => {
+      function windows() {
+        const name = `retain-unsent-${sequence++}`;
+        const values = new Map<string, string>();
+        const storage = {
+          getItem: async (key: string) => values.get(key) ?? null,
+          setItem: async (key: string, value: string) => {
+            values.set(key, value);
+          },
+          removeItem: async (key: string) => {
+            values.delete(key);
+          },
+        };
+        return () =>
+          backend === "indexeddb"
+            ? createIndexedDbSubmissionRecoveryStore({ databaseName: name })
+            : createNativeAsyncStorageSubmissionRecoveryStore({ storage, storageKey: name });
+      }
+
+      it("retains a refused pre-write claim across reopen and permits only one later explicit claim", async () => {
+        const reopen = windows();
+        const sender = reopen();
+        const original = createRecord();
+        await sender.putIfAbsent(original);
+        const claim = await sender.claimForDispatch({
+          id: original.id,
+          ownerId: "sender",
+          now: 10,
+          leaseMs: 100,
+        });
+        if (claim.status !== "acquired") throw new Error("Expected claim");
+        const retained = await sender.retainUnsent({
+          id: original.id,
+          expectedRevision: claim.record.revision,
+          expectedClientMessageId: original.clientMessageId,
+          lease: claim.lease,
+          errorMessage: "Blocked before transport",
+          now: 11,
+        });
+        expect(retained).toMatchObject({
+          status: "retained",
+          record: {
+            state: "queued",
+            lease: null,
+            dispatchLease: null,
+            originalDraft: original.originalDraft,
+            submission: original.submission,
+          },
+        });
+        const observer = reopen();
+        expect(await observer.get(original.id)).toEqual(
+          retained.status === "retained" ? retained.record : null,
+        );
+        const claims = await Promise.all([
+          sender.claimForDispatch({ id: original.id, ownerId: "retry-a", now: 12, leaseMs: 100 }),
+          observer.claimForDispatch({ id: original.id, ownerId: "retry-b", now: 12, leaseMs: 100 }),
+        ]);
+        const statuses = [];
+        for (const result of claims) statuses.push(result.status);
+        expect(statuses.sort()).toEqual(["acquired", "busy"]);
+      });
+
+      it("refuses stale revisions, foreign fences and already accepted outcomes", async () => {
+        const reopen = windows();
+        const sender = reopen();
+        const original = createRecord();
+        await sender.putIfAbsent(original);
+        const claim = await sender.claimForDispatch({
+          id: original.id,
+          ownerId: "sender",
+          now: 10,
+          leaseMs: 100,
+        });
+        if (claim.status !== "acquired") throw new Error("Expected claim");
+        const input = {
+          id: original.id,
+          expectedRevision: claim.record.revision,
+          expectedClientMessageId: original.clientMessageId,
+          lease: claim.lease,
+          errorMessage: "Blocked",
+          now: 11,
+        };
+        await expect(
+          sender.retainUnsent({ ...input, expectedRevision: input.expectedRevision - 1 }),
+        ).resolves.toMatchObject({ status: "changed" });
+        await expect(
+          sender.retainUnsent({ ...input, lease: { ...claim.lease, fence: "foreign" } }),
+        ).resolves.toMatchObject({ status: "changed" });
+        await expect(sender.retainUnsent({ ...input, lease: null })).resolves.toMatchObject({
+          status: "changed",
+        });
+        const accepted = await reopen().markSettled({
+          id: original.id,
+          lease: claim.lease,
+          now: 12,
+        });
+        await expect(sender.retainUnsent(input)).resolves.toEqual({
+          status: "changed",
+          record: accepted,
+        });
+        expect(await reopen().get(original.id)).toEqual(accepted);
+      });
+
+      it("retains only an exact unleased review snapshot after confirmed withdrawal", async () => {
+        const reopen = windows();
+        const store = reopen();
+        const pending: SubmissionRecoveryRecord = { ...createRecord(), state: "needs_review" };
+        await store.putIfAbsent(pending);
+        const input = {
+          id: pending.id,
+          expectedRevision: pending.revision,
+          expectedClientMessageId: pending.clientMessageId,
+          lease: null,
+          errorMessage: "Withdrawn",
+          now: 20,
+        };
+        await expect(
+          store.retainUnsent({ ...input, expectedClientMessageId: "other" }),
+        ).resolves.toMatchObject({ status: "changed" });
+        await expect(store.retainUnsent(input)).resolves.toMatchObject({
+          status: "retained",
+          record: {
+            state: "queued",
+            errorMessage: "Withdrawn",
+            originalDraft: pending.originalDraft,
+          },
+        });
+        await expect(reopen().retainUnsent(input)).resolves.toMatchObject({ status: "changed" });
+      });
+    },
+  );
+
   it("atomically reserves one stable identity for the same draft occurrence across tabs", async () => {
     const databaseName = `occurrence-reservation-${sequence++}`;
     const firstWindow = createIndexedDbSubmissionRecoveryStore({ databaseName });

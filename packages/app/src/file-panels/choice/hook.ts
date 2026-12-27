@@ -35,7 +35,7 @@ export function useFilePanelChoice(input: {
   confirmedPanelId?: string | null;
 } {
   const { targetKey, path, fileKind, presentable, lineNavigation } = input;
-  const { serverId, workspaceId, tabId } = usePaneContext();
+  const { workspace, tabId } = usePaneContext();
   const candidates = useFilePanels(input.serverId);
   const catalogReady = useFilePanelCatalogReady(input.serverId);
   const { associations, remember } = useFilePanelAssociations();
@@ -63,8 +63,8 @@ export function useFilePanelChoice(input: {
       choice.confirmPanel(input.panelId);
   }, [choice, lineNavigation, presentable, resolution, targetKey, input.panelId]);
   useEffect(
-    () => registerFilePanelChoice({ serverId, workspaceId, tabId }, choice),
-    [choice, serverId, tabId, workspaceId],
+    () => registerFilePanelChoice({ workspace, tabId }, choice),
+    [choice, tabId, workspace],
   );
 
   const panel =
@@ -94,15 +94,11 @@ const getNoChoiceSnapshot = () => NO_CHOICE_SNAPSHOT;
 export function useTabFilePanelChoice(
   identity: PanelInstanceIdentity | null,
 ): FilePanelChoice | null {
-  const serverId = identity?.serverId ?? null;
-  const workspaceId = identity?.workspaceId ?? null;
+  const workspace = identity?.workspace ?? null;
   const tabId = identity?.tabId ?? null;
   const getSnapshot = useCallback(
-    () =>
-      serverId && workspaceId && tabId
-        ? getFilePanelChoice({ serverId, workspaceId, tabId })
-        : null,
-    [serverId, tabId, workspaceId],
+    () => (workspace && tabId ? getFilePanelChoice({ workspace, tabId }) : null),
+    [tabId, workspace],
   );
   return useSyncExternalStore(subscribeFilePanelChoices, getSnapshot, getSnapshot);
 }

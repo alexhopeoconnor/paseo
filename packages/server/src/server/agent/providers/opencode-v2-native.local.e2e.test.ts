@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import os from "node:os";
+import { createTempDir, removeTempDir } from "../../../test-utils/temp-dir.js";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -339,7 +339,7 @@ test("native v2.2.5 stops exact settled and never-started sessions and preserves
   // This check intentionally fails rather than skips when the checks image
   // does not provide the checksum-pinned native binary.
   expect(nativeV2Version()).toBe(EXPECTED_V2_VERSION);
-  const root = await mkdtemp(path.join(os.tmpdir(), "paseo-opencode-v2-native-"));
+  const root = await createTempDir("paseo-opencode-v2-native-", { cleanup: "manual" });
   const project = path.join(root, "project");
   const paseoHome = path.join(root, "paseo-home");
   const home = path.join(root, "home");
@@ -677,6 +677,6 @@ test("native v2.2.5 stops exact settled and never-started sessions and preserves
     await idle?.close();
     await settled?.close();
     await client.shutdown();
-    await rm(root, { recursive: true, force: true });
+    await removeTempDir(root);
   }
 }, 120_000);

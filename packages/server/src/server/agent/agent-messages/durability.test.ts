@@ -162,7 +162,11 @@ function openDaemon(paseoHome: string, options: DaemonOptions = {}) {
   });
   delivery.onWithdrawn((event) => {
     withdrawn.push(event.id);
-    withdrawnEvents.push(event as { recipientId: string; id: string; reason: string });
+    withdrawnEvents.push({
+      recipientId: event.recipientId,
+      id: event.id,
+      reason: event.reason,
+    });
   });
   return {
     delivery,
@@ -1047,8 +1051,8 @@ test("clearRecipient aborts direct preparations, notifies queued waiters once wi
 
   expect(enqueuedIds).toEqual(["already-queued"]);
   expect(withdrawnEvents).toEqual([
-    { recipientId: "race-target", id: "already-queued", reason: "archived" },
-    { recipientId: "race-target", id: "late-enqueue", reason: "archived" },
+    { recipientId: "race-target", id: "already-queued", reason: "archived", source: peer },
+    { recipientId: "race-target", id: "late-enqueue", reason: "archived", source: peer },
   ]);
   expect(await sqliteStore.listByRecipient("race-target")).toEqual([]);
 });

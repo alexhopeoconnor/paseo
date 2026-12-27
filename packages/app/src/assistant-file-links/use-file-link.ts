@@ -81,7 +81,7 @@ export function useFileLink(source: AssistantFileLinkSource): UseFileLinkResult 
   const workspaceRoot = activeConfig.workspaceRoot;
   const relativePathBase = activeConfig.relativePathBase;
   const serverId = activeConfig.serverId;
-  const workspaceId = activeConfig.workspaceId;
+  const workspaceId = activeConfig.workspace?.workspaceId;
   const resolution = useMemo(
     () =>
       classifyForResolution(stableSource, {
@@ -216,13 +216,14 @@ function inspectAssistantFileLink(input: {
   queryClient: ReturnType<typeof useQueryClient>;
   formatNoFileFoundMessage: (token: string) => string;
 }): AssistantFileLinkInspection | null {
-  const { serverId, workspaceId, workspaceRoot, relativePathBase, client } =
+  const { serverId, workspace, workspaceRoot, relativePathBase, client } =
     input.context.configRef.current;
+  const workspaceId = workspace?.workspaceId;
   const isCurrentWorkspace = () => {
     const current = input.context.configRef.current;
     return (
       current.serverId === serverId &&
-      current.workspaceId === workspaceId &&
+      current.workspace?.workspaceId === workspaceId &&
       current.workspaceRoot === workspaceRoot &&
       current.client === client
     );
@@ -340,7 +341,7 @@ function openAssistantFileLink(input: {
       resolution: capturedResolution,
       disposition: input.disposition,
       capturedServerId: capturedConfig.serverId,
-      capturedWorkspaceId: capturedConfig.workspaceId,
+      capturedWorkspaceId: capturedConfig.workspace?.workspaceId,
       capturedWorkspaceRoot: capturedConfig.workspaceRoot,
       capturedClient: capturedConfig.client,
       context: input.context,
@@ -354,7 +355,7 @@ function openAssistantFileLink(input: {
       const target = await fetchLookup({
         resolution: capturedResolution,
         serverId: capturedConfig.serverId,
-        workspaceId: capturedConfig.workspaceId,
+        workspaceId: capturedConfig.workspace?.workspaceId,
         workspaceRoot: capturedConfig.workspaceRoot,
         client: capturedConfig.client,
         queryClient: input.queryClient,
@@ -363,7 +364,7 @@ function openAssistantFileLink(input: {
         target,
         disposition: input.disposition,
         capturedServerId: capturedConfig.serverId,
-        capturedWorkspaceId: capturedConfig.workspaceId,
+        capturedWorkspaceId: capturedConfig.workspace?.workspaceId,
         capturedWorkspaceRoot: capturedConfig.workspaceRoot,
         capturedClient: capturedConfig.client,
         context: input.context,
@@ -373,7 +374,7 @@ function openAssistantFileLink(input: {
         error,
         noFileFoundMessage: input.formatNoFileFoundMessage(capturedResolution.token),
         capturedServerId: capturedConfig.serverId,
-        capturedWorkspaceId: capturedConfig.workspaceId,
+        capturedWorkspaceId: capturedConfig.workspace?.workspaceId,
         capturedWorkspaceRoot: capturedConfig.workspaceRoot,
         capturedClient: capturedConfig.client,
         context: input.context,
@@ -482,7 +483,7 @@ async function dispatchFileTarget(input: {
   const current = input.context.configRef.current;
   if (
     current.serverId !== input.capturedServerId ||
-    current.workspaceId !== input.capturedWorkspaceId ||
+    current.workspace?.workspaceId !== input.capturedWorkspaceId ||
     current.workspaceRoot !== input.capturedWorkspaceRoot ||
     current.client !== input.capturedClient
   ) {
@@ -503,7 +504,7 @@ async function dispatchExternalUrl(input: {
   const current = input.context.configRef.current;
   if (
     current.serverId !== input.capturedServerId ||
-    current.workspaceId !== input.capturedWorkspaceId ||
+    current.workspace?.workspaceId !== input.capturedWorkspaceId ||
     current.workspaceRoot !== input.capturedWorkspaceRoot ||
     current.client !== input.capturedClient
   ) {
@@ -537,7 +538,7 @@ async function dispatchUnresolvedError(input: {
   const current = input.context.configRef.current;
   if (
     current.serverId !== input.capturedServerId ||
-    current.workspaceId !== input.capturedWorkspaceId ||
+    current.workspace?.workspaceId !== input.capturedWorkspaceId ||
     current.workspaceRoot !== input.capturedWorkspaceRoot ||
     current.client !== input.capturedClient
   ) {

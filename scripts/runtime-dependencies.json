@@ -28,6 +28,9 @@
     },
     "dompurify": {
       "version": "3.5.1"
+    },
+    "hono": {
+      "version": "4.13.24"
     }
   }
 }

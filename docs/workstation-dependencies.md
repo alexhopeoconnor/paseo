@@ -25,7 +25,7 @@ build environment; it does not establish that a vulnerable dependency is safe.
 
 ## Reviewed runtime versions
 
-The December 2026 workstation correction records these exact selections in
+The current workstation policy records these exact selections in
 `scripts/runtime-dependencies.json`:
 
 | Package                  | Selected version | Scope               |
@@ -39,6 +39,7 @@ The December 2026 workstation correction records these exact selections in
 | `semver`                 | `6.3.2`          | Major 6             |
 | `semver`                 | `5.7.3`          | Major 5             |
 | `dompurify`              | `3.5.1`          | Every resolved copy |
+| `hono`                   | `4.13.24`        | Every resolved copy |
 
 Several intended overrides in workstation.4 were not reflected in its lock or
 DEB. The correction updates the resolutions, including nested copies and the
@@ -75,6 +76,23 @@ inspect all version/path changes, perform a clean install and update
 affected contracts and normal callers. Do not use a blanket `npm audit fix
 --force` or hand-edit integrity values. Sign the intended source and assess a
 new immutable package; an existing DEB does not change when source pins change.
+
+## v0.22.4 reconciliation inputs
+
+The candidate retains the reviewed override versions and upstream Hono 4.13.24.
+Its protocol generator remains the exact upstream `v0.21.9-paseo.1` source.
+Resolve from the two pinned lockfiles, preserve package integrity metadata, and
+verify the resulting graph with a clean `npm ci`. Root/app i18next resolves to
+26.3.4. The website retains its own exact React 19.2.6 selection; the native app
+uses 19.2.3. Keep those consumers separate.
+
+Apply `scripts/postinstall-patches.mjs` in the private dependency installation
+before checks. In particular, the LegendList and Unistyles patches supply APIs
+and types consumed by the released app. Record the lock and patch hashes in the
+verification receipt; do not mutate a dependency directory while another check
+uses it. Regenerated Mermaid source must include DOMPurify 3.5.1; packaged bytes
+still require their own check. The Nix release path is blocked while its hash is
+marked unverified. These checks do not refresh the historical audit below.
 
 ## Remaining assessment limits
 

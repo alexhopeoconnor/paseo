@@ -1,8 +1,6 @@
 import { useCallback } from "react";
-import {
-  useActiveWorkspaceSelection,
-  type ActiveWorkspaceSelection,
-} from "@/stores/navigation-active-workspace-store";
+import type { RedirectIfArchivingActiveWorkspaceInput } from "@/utils/workspace-archive-redirect";
+import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
 import { getFocusedWorkspaceSelection } from "@/navigation/workspace-route-navigation";
 import { useSessionStore } from "@/stores/session-store";
 import { useWorkspaceFields } from "@/stores/session-store-hooks";
@@ -18,7 +16,7 @@ import { isWorkspaceListed } from "@/workspace/workspace-archive";
 // use-global-workspace-pin-action.ts), so resolve it through the session store.
 function readActiveDescriptorSelection(
   archived: WorkspaceArchiveStarted,
-): ActiveWorkspaceSelection | null {
+): RedirectIfArchivingActiveWorkspaceInput["activeWorkspaceSelection"] {
   const selection = getFocusedWorkspaceSelection();
   if (!selection) {
     return null;
@@ -49,8 +47,8 @@ export interface ActiveWorkspaceArchive {
 }
 
 /**
- * Archives the workspace the route points at. Keyed on the route selection rather than a rendered
- * row, so it works from the keyboard shortcut and from the compact header menu alike.
+ * Archives the workspace the route points at. Used above the deck (for example, by the global
+ * keyboard shortcut) where there is no enclosing workspace ref.
  */
 export function useActiveWorkspaceArchive(): ActiveWorkspaceArchive {
   const selection = useActiveWorkspaceSelection();

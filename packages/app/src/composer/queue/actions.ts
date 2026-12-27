@@ -1,4 +1,5 @@
 import type { AgentQueueModel } from "@/agent-queue";
+import type { PaseoAgentQueueItem } from "@getpaseo/client";
 import type { UserComposerAttachment } from "@/attachments/types";
 import type { SendBehavior } from "@/composer/input/state";
 import { toStagedProviderSwitch, type StagedProviderSwitch } from "@/composer/provider-switch";
@@ -10,6 +11,23 @@ export interface RestoredQueuedMessage {
   providerSwitch: StagedProviderSwitch | null;
 }
 
+export interface QueuedMessageRestoration {
+  restore: (message: RestoredQueuedMessage) => void | Promise<void>;
+  /** Only a definite refusal/no command may discard the retained Edit snapshot. */
+  cancel: () => void | Promise<void>;
+}
+
+export function queuedMessageToDraft(item: PaseoAgentQueueItem): RestoredQueuedMessage {
+  return {
+    text: item.text,
+    attachments: (item.attachments ?? []).map((attachment) => ({
+      kind: "agent_attachment",
+      attachment,
+    })),
+    providerSwitch: item.providerSwitch ? toStagedProviderSwitch(item.providerSwitch) : null,
+  };
+}
+
 interface WithdrawInput {
   model: Pick<AgentQueueModel, "withdraw">;
   messageId: string;
@@ -19,24 +37,26 @@ interface WithdrawInput {
 
 /** Moves a queued message back into the composer. Only the host can say it is still queued. */
 export async function editQueuedMessage(
-  input: WithdrawInput & { restore: (message: RestoredQueuedMessage) => void },
+  input: WithdrawInput & {
+    restore?: (message: RestoredQueuedMessage) => void | Promise<void>;
+    /** Capture ownership and persist the snapshot before the host can remove it. */
+    prepareRestore?: () => Promise<QueuedMessageRestoration>;
+  },
 ): Promise<void> {
+  const restoration = await input.prepareRestore?.();
+  const restore = restoration?.restore ?? input.restore;
+  if (!restore) throw new Error("Queue Edit has no restoration owner.");
   const result = await input.model.withdraw(input.messageId);
-  if (!result) return;
+  if (!result) {
+    await restoration?.cancel();
+    return;
+  }
   if (!result.withdrawn) {
+    await restoration?.cancel();
     input.alreadySending();
     return;
   }
-  input.restore({
-    text: result.item.text,
-    attachments: (result.item.attachments ?? []).map((attachment) => ({
-      kind: "agent_attachment",
-      attachment,
-    })),
-    providerSwitch: result.item.providerSwitch
-      ? toStagedProviderSwitch(result.item.providerSwitch)
-      : null,
-  });
+  await restore(queuedMessageToDraft(result.item));
 }
 
 export async function cancelQueuedMessage(input: WithdrawInput): Promise<void> {

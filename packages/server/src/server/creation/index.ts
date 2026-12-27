@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import {
   CreationSnapshotSchema,
+  WorkspaceCreateRequestSchema,
+  type WorkspaceCreateRequest,
   type AgentSnapshotPayload,
   type CreationSnapshot,
   type WorkspaceDescriptorPayload,
@@ -25,6 +27,10 @@ interface CreationRequest {
   agentId?: string;
   hasAgent: boolean;
   hasPrompt: boolean;
+  /** Run workspace hooks/validation once before creating a receipt or claiming resources. */
+  prepareWorkspace?: () => Promise<WorkspaceCreateRequest>;
+  /** Revalidate the saved effective source for the current receiving client on replay. */
+  validatePreparedWorkspace?: (request: WorkspaceCreateRequest) => void;
   exists: (kind: "workspace" | "agent", id: string) => Promise<boolean>;
   provision?: (
     workspaceId: string,
@@ -42,10 +48,18 @@ export type CreationInput = CreationRequest &
   );
 const RecordSchema = z.object({
   fingerprint: z.string(),
+  preparedWorkspace: WorkspaceCreateRequestSchema.optional(),
   snapshot: CreationSnapshotSchema,
   inFlight: z.enum(["workspace", "agent", "prompt"]).nullable(),
 });
 type Record = z.infer<typeof RecordSchema>;
+
+async function prepareWorkspaceForCreation(record: Record | null, input: CreationInput) {
+  const prepared =
+    record?.preparedWorkspace ?? (!record ? await input.prepareWorkspace?.() : undefined);
+  if (prepared) input.validatePreparedWorkspace?.(prepared);
+  return prepared;
+}
 
 /** Owns creation across socket lifetimes. Resource owners perform work; this module commits its milestones. */
 export class CreationService {
@@ -65,12 +79,12 @@ export class CreationService {
   async create(input: CreationInput, observer?: Observer): Promise<CreationSnapshot> {
     const identity = identityFor(input.kind, input.key);
     const admitted = this.admission.then(async () => {
-      await mkdir(this.directory, { recursive: true });
       const fingerprint = digest(input.request);
       let record = await this.read(identity);
       if (!record) record = await this.readLegacyAgent(input, fingerprint);
       if (record && record.fingerprint !== fingerprint)
         throw new Error(`${input.kind}_request_key_conflict`);
+      const preparedWorkspace = await prepareWorkspaceForCreation(record, input);
       const running = this.active.get(identity);
       if (running && record) return { completion: running, snapshot: record.snapshot };
       if (record && !running) await this.adoptSavedAgent(identity, record, input);
@@ -88,7 +102,7 @@ export class CreationService {
         return { completion: Promise.resolve(record.snapshot), snapshot: record.snapshot };
       }
       if (!record) {
-        record = initialRecord(input, fingerprint);
+        record = { ...initialRecord(input, fingerprint), preparedWorkspace };
         // Persist identity before claiming resources. A failed admission can only retry these IDs.
         await this.write(identity, record);
       }
@@ -338,9 +352,10 @@ export class CreationService {
   private write(identity: string, record: Record): Promise<void> {
     // Serialize now: the runner mutates the record after queueing this write.
     const contents = JSON.stringify(record, null, 2);
-    return this.accessReceipt(identity, () =>
-      writeFileAtomic(join(this.directory, `${identity}.json`), contents),
-    );
+    return this.accessReceipt(identity, async () => {
+      await mkdir(this.directory, { recursive: true });
+      await writeFileAtomic(join(this.directory, `${identity}.json`), contents);
+    });
   }
   private read(identity: string): Promise<Record | null> {
     return this.accessReceipt(identity, async () => {

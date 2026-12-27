@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { requestPanelClose } from "./close-protection";
 import { setPanelInstanceAttributes } from "./panel-instance-attributes";
 
-const first = { serverId: "host", workspaceId: "close-check", tabId: "one" };
+import { workspaceRef } from "@/workspace/ref";
+const first = { workspace: workspaceRef("host", "close-check"), tabId: "one" };
 const second = { ...first, tabId: "two" };
 afterEach(() => {
   setPanelInstanceAttributes(first, { modified: false });

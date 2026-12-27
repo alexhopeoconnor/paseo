@@ -47,13 +47,16 @@ async function queueHolding(
   const restored: Array<{ text: string; attachments: unknown[] }> = [];
   let alreadySending = 0;
   return {
+    daemon,
     model,
     promoted: () =>
       daemon.commands().map((command) => `${command.messageId}:${command.activeTurnBehavior}`),
     restored,
     alreadySendingCount: () => alreadySending,
     composer: {
-      restore: (value: { text: string; attachments: unknown[] }) => restored.push(value),
+      restore: (value: { text: string; attachments: unknown[] }) => {
+        restored.push(value);
+      },
       alreadySending: () => {
         alreadySending += 1;
       },
@@ -62,6 +65,33 @@ async function queueHolding(
 }
 
 describe("editQueuedMessage", () => {
+  it("waits for the host withdrawal acknowledgement before restoring captured content", async () => {
+    const queue = await queueHolding(queued);
+    queue.daemon.holdCommands();
+    const editing = editQueuedMessage({ model: queue.model, messageId: "a", ...queue.composer });
+    await queue.daemon.settle();
+    expect(queue.restored).toEqual([]);
+    queue.daemon.releaseCommands();
+    await editing;
+    expect(queue.restored).toMatchObject([
+      { text: queued.text, attachments: [{ kind: "agent_attachment", attachment: upload }] },
+    ]);
+    expect(queue.model.getSnapshot().items).toEqual([]);
+  });
+
+  it("does not restore a delayed Edit when dispatch wins the withdrawal race", async () => {
+    const queue = await queueHolding(queued);
+    queue.daemon.holdCommands();
+    const editing = editQueuedMessage({ model: queue.model, messageId: "a", ...queue.composer });
+    await queue.daemon.settle();
+    queue.daemon.refuseWithdrawals("already_dispatching");
+    queue.daemon.releaseCommands();
+    await editing;
+    expect(queue.restored).toEqual([]);
+    expect(queue.alreadySendingCount()).toBe(1);
+    expect(queue.model.getSnapshot().items.map((item) => item.id)).toEqual(["a"]);
+  });
+
   it("puts the withdrawn text and attachments back in the composer", async () => {
     const queue = await queueHolding(queued);
 

@@ -7,11 +7,13 @@
 ## Workstation fork
 
 This repository maintains the `workstation` branch of [Paseo](https://github.com/getpaseo/paseo)
-against selected upstream releases. The current baseline is upstream **0.21.5**, targeting
-**Linux amd64**. This repository publishes source; Debian packages, builder archives and
+against selected upstream releases. This source candidate targets upstream **0.22.4** on
+**Linux amd64**; packaging and installed acceptance remain separate release gates.
+This repository publishes source; Debian packages, builder archives and
 plugin bundles are built and retained locally, rather than uploaded as GitHub release assets.
-See the [workstation changes and usage guide](docs/workstation-0.21.5.md) and the
-[local build and release process](docs/release.md#workstation-fork).
+See the [current reconciliation decisions](docs/upstream-maintenance.md#v0224-workstation-reconciliation)
+and the [local build and release process](docs/release.md#workstation-fork).
+The [0.21.5 usage guide](docs/workstation-0.21.5.md) describes the previous release.
 
 Upstream releases are merged into this repository's Git history. The
 [upstream maintenance ledger](docs/upstream-maintenance.md) records which fork
@@ -73,10 +75,17 @@ Retain your pinned builder image or an exported copy if you need to reproduce it
 
 ### Optional workstation plugins
 
-These plugins currently target this workstation fork; stock Paseo compatibility is not
-the supported installation path. They are installed from pinned source revisions and built
-locally, without a shared artifact registry or published binary bundles. The following pins identify the v0.21.5 candidate. Git-source installation requires
-publication of both revisions. For local acceptance, use their signed source clones.
+These plugins target this workstation fork; stock Paseo compatibility is not
+the supported installation path. The 0.22.4 source candidate selects **Overview 0.13.2**
+and **Codium 0.4.7**, with bridge **0.2.0**, protocol **2**. The previous 0.21.5 plugin
+pins do not admit the new host core. Version admission also does not prove that a stock
+host supplies the editor capabilities.
+
+Build and accept the new plugin payloads with the exact host package before installing
+them. Replace the revision placeholders below with each reviewed, signed source commit;
+no new publication or installed acceptance is implied by this guide. Git-source installation
+requires those commits to be published. Use signed local source clones for local acceptance.
+Packages and plugin bundles are retained locally, without a shared artifact registry.
 
 Open **Settings → Plugins** and enable plugins for this host. Git is needed for
 source installs; Docker prepares Overview dependencies and the Codium companion without
@@ -84,14 +93,15 @@ installing Node on your host. Install the reviewed Codium revision:
 
 ```bash
 paseo_cli=/opt/Paseo/resources/bin/paseo
-"$paseo_cli" plugin add github:alexhopeoconnor/paseo-codium --ref 73c074e05c50414b46d2b031c3631b8b3a84ad08
+codium_revision=FULL_REVIEWED_CODIUM_COMMIT
+"$paseo_cli" plugin add github:alexhopeoconnor/paseo-codium --ref "$codium_revision"
 ```
 
 Overview has locked runtime dependencies. Prepare a separate directory for its reviewed
 revision before registering it; a direct Git-source install does not run `npm ci`:
 
 ```bash
-overview_revision=d924ee00a48d41e640ba7cf45270d26d5bfe8fda
+overview_revision=FULL_REVIEWED_OVERVIEW_COMMIT
 overview_directory="$HOME/.local/share/paseo-plugins/overview-$overview_revision"
 mkdir -p "$(dirname "$overview_directory")"
 git clone --no-checkout https://github.com/alexhopeoconnor/paseo-overview.git "$overview_directory"
@@ -107,16 +117,17 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 Require both plugins to be enabled and running. Keep the registered Overview directory
 in place; prepare a new directory when deliberately selecting a later source revision.
-In the v0.21.5 app, review and approve client plugin execution for the selected host.
+In the app, review and approve client plugin execution for the selected host.
 Enabling the daemon plugin does not grant the app's execution consent.
-Overview 0.12.9 and Codium 0.4.6 admit the 0.21.5 and 0.21.2 cores.
-The Codium bridge stays at 0.2.0. Confirm app and daemon admission separately
-from pairing and editing. Restore the previous host before reverting to Overview
-0.12.8 and Codium 0.4.5.
+Confirm app and daemon admission separately from pairing and editing. Retain the
+previous host, companion payloads and consistent state backup as one rollback set;
+follow the [state and rollback contract](docs/data-model.md).
 
-For Codium, follow its [setup guide](https://github.com/alexhopeoconnor/paseo-codium#setup) and
-[companion instructions](https://github.com/alexhopeoconnor/paseo-codium/tree/73c074e05c50414b46d2b031c3631b8b3a84ad08/companion).
-Build the companion from the same source revision. Both services need the same filesystem paths;
+For Codium, follow `README.md` and `companion/README.md` from the selected signed
+source revision; the repository's [setup guide](https://github.com/alexhopeoconnor/paseo-codium#setup)
+is the published entry point. Reuse the accepted bridge
+only when its bytes are unchanged and interoperability passes; otherwise build and accept
+the companion from that source. Both services need the same filesystem paths;
 embedded mode also requires the same Unix user, the companion, and a framing policy that permits your
 Paseo origin. Enter your own HTTPS origin, such as `https://codium.example.com`, in Connection settings.
 External-browser mode works without the companion.
@@ -155,7 +166,7 @@ upstream Paseo; upstream npm packages and Docker images do not include these for
   </a>
 </p>
 
-<p align="center">One interface for Claude Code, Codex, Copilot, OpenCode, Pi, Antigravity, and Muse Code agents.</p>
+<p align="center">One interface for Claude Code, Codex, Copilot, OpenCode, Pi, Antigravity, Mistral Vibe, and Muse Code agents.</p>
 
 <p align="center">
   <img src="https://paseo.sh/hero-mockup.png" alt="Paseo app screenshot" width="100%">
@@ -171,7 +182,7 @@ Paseo is an open source agentic development environment for desktop, mobile, web
 - **Built-in orchestration:** Agents in Paseo can create worktrees, launch other agents, and talk to them, across providers.
 - **Complete development workflow:** Edit files, review diffs, open pull requests, and run terminals, in split panes you arrange how you want.
 - **Self-hosted:** Agents run on your machine with your full dev environment. Use your tools, your configs, and your skills.
-- **Multi-provider:** Claude Code, Codex, Copilot, OpenCode, Pi, Antigravity, and Muse Code through the same interface. Pick the right model for each job.
+- **Multi-provider:** Claude Code, Codex, Copilot, OpenCode, Pi, Antigravity, Mistral Vibe, and Muse Code through the same interface. Pick the right model for each job.
 - **Voice control:** Dictate tasks or talk through problems in voice mode. Hands-free when you need it.
 - **Cross-device:** iOS, Android, desktop, web, and CLI. Start work at your desk, check in from your phone, script it from the terminal.
 - **Privacy-first:** No telemetry, tracking, or forced login. Remote access uses an optional end-to-end encrypted relay.
@@ -180,12 +191,15 @@ Paseo is an open source agentic development environment for desktop, mobile, web
 
 ## Sponsors
 
-<!-- Sponsors: one cell per sponsor in the order of packages/website/src/data/sponsors.ts, then "become a sponsor" cells up to three. -->
+<!-- Sponsors: one cell per sponsor in the order of packages/website/src/data/sponsors.ts, two to a row, then "become a sponsor" cells up to three. -->
 <table>
   <tr valign="top">
-    <td align="center" width="33%"><a href="https://hoplite.sh/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/hoplite-on-dark.svg"><img src="packages/website/public/sponsors/hoplite-on-light.svg" alt="Hoplite" height="56"></picture></a><br><sub>Hoplite runs swarms of coding agents in the cloud.</sub></td>
-    <td align="center" width="33%"><a href="https://encore.dev/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/encore-on-dark.svg"><img src="packages/website/public/sponsors/encore-on-light.svg" alt="Encore" height="56"></picture></a><br><sub>Encore lets AI agents ship to production safely, at scale, in your own cloud.</sub></td>
-    <td align="center" width="33%"><a href="https://logits.com/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/logits-on-dark.svg"><img src="packages/website/public/sponsors/logits-on-light.svg" alt="Logits" height="56"></picture></a><br><sub>Logits is a neolab that trains custom models and offers optimized inference for enterprises.</sub></td>
+    <td align="center" width="50%"><a href="https://hoplite.sh/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/hoplite-on-dark.svg"><img src="packages/website/public/sponsors/hoplite-on-light.svg" alt="Hoplite" height="56"></picture></a><br><sub>Hoplite runs swarms of coding agents in the cloud.</sub></td>
+    <td align="center" width="50%"><a href="https://encore.dev/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/encore-on-dark.svg"><img src="packages/website/public/sponsors/encore-on-light.svg" alt="Encore" height="56"></picture></a><br><sub>Encore lets AI agents ship to production safely, at scale, in your own cloud.</sub></td>
+  </tr>
+  <tr valign="top">
+    <td align="center" width="50%"><a href="https://logits.com/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/logits-on-dark.svg"><img src="packages/website/public/sponsors/logits-on-light.svg" alt="Logits" height="56"></picture></a><br><sub>Logits is a neolab that trains custom models and offers optimized inference for enterprises.</sub></td>
+    <td align="center" width="50%"><a href="https://my.host/?utm_source=paseo&utm_medium=readme&utm_campaign=sponsor"><picture><source media="(prefers-color-scheme: dark)" srcset="packages/website/public/sponsors/myhost-on-dark.svg"><img src="packages/website/public/sponsors/myhost-on-light.svg" alt="my.host" height="56"></picture></a><br><sub>my.host offers fast, affordable VPS servers, ready for your AI agents via MCP.</sub></td>
   </tr>
 </table>
 
@@ -218,6 +232,7 @@ You need at least one agent CLI installed and configured with your credentials:
 - [OpenCode](https://github.com/anomalyco/opencode)
 - [Pi](https://pi.dev)
 - [Antigravity](https://paseo.sh/docs/supported-providers/antigravity)
+- [Mistral Vibe](https://paseo.sh/docs/providers/mistral-vibe)
 - [Muse Code](https://paseo.sh/docs/supported-providers/muse-code)
 - [fx](https://paseo.sh/docs/supported-providers/fx)
 - [Hoplite](https://paseo.sh/docs/supported-providers/hoplite)

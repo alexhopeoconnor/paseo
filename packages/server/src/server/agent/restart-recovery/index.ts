@@ -42,18 +42,15 @@ export function createRestartRecovery(deps: Dependencies) {
           deps.settings().enabled &&
           (record.resumeOnStartup === true || record.lastStatus === "running") &&
           (await eligible(record));
-        await deps.storage.upsert({
-          ...record,
-          // An unresolved archive guard is not an opt-out. Preserve the
-          // operator's resume intent until its exact stop owner is repaired;
-          // otherwise startup would consume it before the manager can refuse
-          // the unsafe resume.
-          resumeOnStartup: archiveStopUnresolved ? record.resumeOnStartup : pending,
-          lastStatus:
-            record.lastStatus === "running" || record.lastStatus === "initializing"
-              ? "closed"
-              : record.lastStatus,
-        });
+        const lastStatus =
+          record.lastStatus === "running" || record.lastStatus === "initializing"
+            ? "closed"
+            : record.lastStatus;
+        // Preserve unresolved archive ownership and avoid unchanged fsync writes.
+        const resumeOnStartup = archiveStopUnresolved ? record.resumeOnStartup : pending;
+        if (record.resumeOnStartup !== resumeOnStartup || record.lastStatus !== lastStatus) {
+          await deps.storage.upsert({ ...record, resumeOnStartup, lastStatus });
+        }
         if (pending) {
           let resolve!: () => void;
           const promise = new Promise<void>((settle) => {

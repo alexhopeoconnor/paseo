@@ -3,6 +3,7 @@ import {
   applyDictationTranscript,
   computeCanStartDictation,
   type MessageInputEnterContext,
+  type MessageInputKeyboardActionKind,
   resolveActiveSendBehavior,
   resolveComposerSubmitBehavior,
   resolveComposerSurfacePresentation,
@@ -22,14 +23,25 @@ import {
 const connected = { isConnected: true } as never;
 const disconnected = { isConnected: false } as never;
 
-function createDictationKeyboard({ startsRecording }: { startsRecording: boolean }) {
+function createDictationKeyboard({
+  startsRecording,
+  emptyResult = false,
+}: {
+  startsRecording: boolean;
+  emptyResult?: boolean;
+}) {
   let isRecording = false;
   const actions: string[] = [];
 
   return {
     actions,
-    pressDictationShortcut: () =>
-      runMessageInputKeyboardAction("dictation-toggle", {
+    press: (action: MessageInputKeyboardActionKind) =>
+      runMessageInputKeyboardAction(action, {
+        discardEmptyResult: emptyResult
+          ? () => {
+              actions.push("discard");
+            }
+          : null,
         focusInput: () => undefined,
         isDictationRecording: () => isRecording,
         markTranscriptForSend: () => actions.push("send transcript"),
@@ -42,7 +54,9 @@ function createDictationKeyboard({ startsRecording }: { startsRecording: boolean
           isRecording = false;
         },
         cancelDictation: () => undefined,
-        toggleRealtimeVoice: () => undefined,
+        toggleRealtimeVoice: () => {
+          actions.push("voice");
+        },
         isRealtimeVoiceActive: false,
         toggleRealtimeVoiceMute: () => undefined,
       }),
@@ -154,12 +168,22 @@ describe("computeCanStartDictation", () => {
 });
 
 describe("dictation keyboard behavior", () => {
+  it("keeps voice and recording shortcuts from replacing an empty result", () => {
+    const keyboard = createDictationKeyboard({ startsRecording: true, emptyResult: true });
+    expect(keyboard.press("voice-toggle")).toBe(true);
+    expect(keyboard.press("dictation-toggle")).toBe(true);
+    expect(keyboard.press("dictation-confirm")).toBe(false);
+    expect(keyboard.actions).toEqual([]);
+    expect(keyboard.press("dictation-cancel")).toBe(true);
+    expect(keyboard.actions).toEqual(["discard"]);
+  });
+
   it("starts dictation again after the previous dictation finishes", () => {
     const keyboard = createDictationKeyboard({ startsRecording: true });
 
-    keyboard.pressDictationShortcut();
-    keyboard.pressDictationShortcut();
-    keyboard.pressDictationShortcut();
+    keyboard.press("dictation-toggle");
+    keyboard.press("dictation-toggle");
+    keyboard.press("dictation-toggle");
 
     expect(keyboard.actions).toEqual(["start", "send transcript", "confirm", "start"]);
   });
@@ -167,8 +191,8 @@ describe("dictation keyboard behavior", () => {
   it("can retry when starting dictation does not enter the recording state", () => {
     const keyboard = createDictationKeyboard({ startsRecording: false });
 
-    keyboard.pressDictationShortcut();
-    keyboard.pressDictationShortcut();
+    keyboard.press("dictation-toggle");
+    keyboard.press("dictation-toggle");
 
     expect(keyboard.actions).toEqual(["start", "start"]);
   });
@@ -177,6 +201,7 @@ describe("dictation keyboard behavior", () => {
 describe("voice mute keyboard behavior", () => {
   it("leaves the shortcut available to focused controls unless realtime voice is active", () => {
     const actions = {
+      discardEmptyResult: null,
       focusInput: vi.fn(),
       isDictationRecording: () => false,
       markTranscriptForSend: vi.fn(),
@@ -202,6 +227,26 @@ describe("voice mute keyboard behavior", () => {
 });
 
 describe("dictation transcript behavior", () => {
+  it.each([false, true])(
+    "keeps a blocked transcript in the draft (running: %s)",
+    (isAgentRunning) => {
+      const actions: string[] = [];
+      applyDictationTranscript("spoken prompt", {
+        value: "typed context",
+        defaultSendBehavior: "queue",
+        isAgentRunning,
+        onQueue: () => actions.push("queue"),
+        onSubmit: () => actions.push("submit"),
+        replaceText: (text) => actions.push(text),
+        attachments: [],
+        cwd: "/repo",
+        autoSend: true,
+        isSubmitDisabled: true,
+      });
+      expect(actions).toEqual(["typed context spoken prompt"]);
+    },
+  );
+
   it("publishes an auto-sent transcript to the composer before submitting it", () => {
     const actions: string[] = [];
 
@@ -215,6 +260,7 @@ describe("dictation transcript behavior", () => {
       attachments: [],
       cwd: "/repo",
       autoSend: true,
+      isSubmitDisabled: false,
     });
 
     expect(actions).toEqual([
@@ -236,6 +282,7 @@ describe("dictation transcript behavior", () => {
       attachments: [],
       cwd: "/repo",
       autoSend: true,
+      isSubmitDisabled: false,
     });
 
     expect(actions).toEqual([

@@ -1,3 +1,4 @@
+import { workspaceRef } from "@/workspace/ref";
 /** @vitest-environment jsdom */
 import { type ReactNode } from "react";
 import { act, renderHook } from "@testing-library/react";
@@ -11,7 +12,7 @@ import {
   usePublishPanelInstanceAttributes,
 } from "./panel-instance-attributes";
 
-const publisherIdentity = { serverId: "server", workspaceId: "replacement", tabId: "editor" };
+const publisherIdentity = { workspace: workspaceRef("server", "replacement"), tabId: "editor" };
 const noop = () => {};
 const publisherContext: PaneContextValue = {
   ...publisherIdentity,
@@ -32,8 +33,8 @@ function PublisherProvider({ children }: { children: ReactNode }) {
 
 describe("panel instance attributes", () => {
   test("keeps runtime attributes isolated by workspace and tab", () => {
-    const first = { serverId: "server", workspaceId: "one", tabId: "tab" };
-    const second = { serverId: "server", workspaceId: "two", tabId: "tab" };
+    const first = { workspace: workspaceRef("server", "one"), tabId: "tab" };
+    const second = { workspace: workspaceRef("server", "two"), tabId: "tab" };
 
     setPanelInstanceAttributes(first, { modified: true });
 
@@ -44,7 +45,7 @@ describe("panel instance attributes", () => {
   });
 
   test("notifies subscribers only when attributes change", () => {
-    const identity = { serverId: "server", workspaceId: "workspace", tabId: "observed" };
+    const identity = { workspace: workspaceRef("server", "workspace"), tabId: "observed" };
     let notifications = 0;
     const unsubscribe = subscribePanelInstanceAttributes(identity, () => {
       notifications += 1;
@@ -58,7 +59,7 @@ describe("panel instance attributes", () => {
     unsubscribe();
   });
   test("retains a clean panel without marking it modified, then releases it", () => {
-    const identity = { serverId: "server", workspaceId: "clean", tabId: "editor" };
+    const identity = { workspace: workspaceRef("server", "clean"), tabId: "editor" };
     setPanelInstanceAttributes(identity, { modified: false, retained: true });
     expect(getPanelInstanceAttributes(identity)).toEqual({ modified: false, retained: true });
     setPanelInstanceAttributes(identity, { modified: true, retained: false });

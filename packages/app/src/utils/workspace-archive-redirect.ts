@@ -1,5 +1,5 @@
 import type { Href } from "expo-router";
-import type { ActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
+import type { WorkspaceRef } from "@/workspace/ref";
 import type { WorkspaceDescriptor } from "@/stores/session-store";
 import {
   buildWorkspaceArchiveRedirectRoute,
@@ -9,7 +9,7 @@ import {
 export interface RedirectIfArchivingActiveWorkspaceInput {
   serverId: string;
   workspaceId: string;
-  activeWorkspaceSelection: ActiveWorkspaceSelection | null;
+  activeWorkspaceSelection: Pick<WorkspaceRef, "serverId" | "workspaceId"> | null;
   archivedWorkspaceSnapshot?: WorkspaceArchiveRedirectSnapshot | null;
 }
 

@@ -9,11 +9,10 @@ import {
 } from "react";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { usePaneContext } from "@/panels/pane-context";
-import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
+import type { WorkspaceRef } from "@/workspace/ref";
 
 export interface PanelInstanceIdentity {
-  serverId: string;
-  workspaceId: string;
+  workspace: WorkspaceRef;
   tabId: string;
 }
 
@@ -63,7 +62,7 @@ function buildWorkspacePanelKey(workspaceKey: string, tabId: string): string {
 }
 
 export function buildPanelInstanceKey(identity: PanelInstanceIdentity): string {
-  return buildWorkspacePanelKey(buildWorkspaceTabPersistenceKey(identity) ?? "", identity.tabId);
+  return buildWorkspacePanelKey(identity.workspace.key, identity.tabId);
 }
 
 /** Looks a panel up by the workspace key the layout store uses. */
@@ -119,7 +118,7 @@ export function setPanelInstanceAttributes(
     attributesByPanel.delete(key);
   }
   if (next.modified || next.retained) {
-    workspaceByPanel.set(key, buildWorkspaceTabPersistenceKey(identity) ?? "");
+    workspaceByPanel.set(key, identity.workspace.key);
   } else {
     workspaceByPanel.delete(key);
   }
@@ -137,16 +136,14 @@ export function subscribeAllPanelInstanceAttributes(listener: () => void): () =>
 }
 
 export function useModifiedPanelTabIds(input: {
-  serverId: string;
-  workspaceId: string;
+  workspace: WorkspaceRef;
   tabIds: string[];
 }): Set<string> {
   return usePanelTabIds(input, false);
 }
 
 export function useRetainedPanelTabIds(input: {
-  serverId: string;
-  workspaceId: string;
+  workspace: WorkspaceRef;
   tabIds: string[];
 }): Set<string> {
   return usePanelTabIds(input, true);
@@ -154,8 +151,7 @@ export function useRetainedPanelTabIds(input: {
 
 function usePanelTabIds(
   input: {
-    serverId: string;
-    workspaceId: string;
+    workspace: WorkspaceRef;
     tabIds: string[];
   },
   includeRetained: boolean,
@@ -170,14 +166,13 @@ function usePanelTabIds(
     return new Set(
       input.tabIds.filter((tabId) => {
         const attributes = getPanelInstanceAttributes({
-          serverId: input.serverId,
-          workspaceId: input.workspaceId,
+          workspace: input.workspace,
           tabId,
         });
         return attributes.modified || (includeRetained && attributes.retained);
       }),
     );
-  }, [input.serverId, input.tabIds, input.workspaceId, includeRetained, revision]);
+  }, [input.workspace, input.tabIds, includeRetained, revision]);
 }
 
 export function subscribePanelInstanceAttributes(
@@ -195,18 +190,16 @@ export function subscribePanelInstanceAttributes(
 }
 
 export function usePanelInstanceAttributes({
-  serverId,
-  workspaceId,
+  workspace,
   tabId,
 }: PanelInstanceIdentity): PanelInstanceAttributes {
   const subscribe = useCallback(
-    (listener: () => void) =>
-      subscribePanelInstanceAttributes({ serverId, workspaceId, tabId }, listener),
-    [serverId, tabId, workspaceId],
+    (listener: () => void) => subscribePanelInstanceAttributes({ workspace, tabId }, listener),
+    [tabId, workspace],
   );
   const getSnapshot = useCallback(
-    () => getPanelInstanceAttributes({ serverId, workspaceId, tabId }),
-    [serverId, tabId, workspaceId],
+    () => getPanelInstanceAttributes({ workspace, tabId }),
+    [tabId, workspace],
   );
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
@@ -235,7 +228,7 @@ export function useRetainedPanelWorkspaceKeys(): ReadonlySet<string> {
 export function usePublishPanelInstanceAttributes(
   attributes: PanelInstanceAttributes,
 ): (update: Partial<PanelInstanceAttributes>) => void {
-  const { serverId, workspaceId, tabId } = usePaneContext();
+  const { workspace, tabId } = usePaneContext();
   const owner = useRef(Symbol("panel attributes")).current;
   const modified = attributes.modified;
   const retained = attributes.retained;
@@ -243,7 +236,7 @@ export function usePublishPanelInstanceAttributes(
   const suspendPendingSave = attributes.suspendPendingSave;
   const resolveCloseProtection = attributes.resolveCloseProtection;
   useLayoutEffect(() => {
-    const identity = { serverId, workspaceId, tabId };
+    const identity = { workspace, tabId };
     const key = buildPanelInstanceKey(identity);
     publisherByPanel.set(key, owner);
     return () => {
@@ -251,9 +244,9 @@ export function usePublishPanelInstanceAttributes(
       publisherByPanel.delete(key);
       setPanelInstanceAttributes(identity, DEFAULT_ATTRIBUTES);
     };
-  }, [owner, serverId, tabId, workspaceId]);
+  }, [owner, workspace, tabId]);
   useLayoutEffect(() => {
-    const identity = { serverId, workspaceId, tabId };
+    const identity = { workspace, tabId };
     if (publisherByPanel.get(buildPanelInstanceKey(identity)) === owner) {
       setPanelInstanceAttributes(identity, {
         modified,
@@ -269,18 +262,17 @@ export function usePublishPanelInstanceAttributes(
     title,
     owner,
     resolveCloseProtection,
-    serverId,
+    workspace,
     suspendPendingSave,
     tabId,
-    workspaceId,
   ]);
   return useCallback(
     (update: Partial<PanelInstanceAttributes>) => {
-      const identity = { serverId, workspaceId, tabId };
+      const identity = { workspace, tabId };
       if (publisherByPanel.get(buildPanelInstanceKey(identity)) !== owner) return;
       setPanelInstanceAttributes(identity, { ...getPanelInstanceAttributes(identity), ...update });
     },
-    [owner, serverId, tabId, workspaceId],
+    [owner, workspace, tabId],
   );
 }
 

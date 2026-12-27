@@ -2,9 +2,14 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import { AgentManager, AgentProviderSwitchStartError } from "../agent-manager.js";
+import {
+  AgentArchiveStopError,
+  AgentManager,
+  AgentProviderSwitchStartError,
+  type AgentAttentionEvent,
+} from "../agent-manager.js";
 import { AgentStorage } from "../agent-storage.js";
 import { ensureAgentLoaded } from "../agent-loading.js";
 import { startAgentRun } from "../agent-prompt.js";
@@ -14,6 +19,14 @@ import {
   TimelineRewindSegmentBoundaryError,
 } from "../timeline/index.js";
 import { openTestTimelineDatabase } from "../timeline/testing.js";
+import { openDaemonDatabase } from "../../database/index.js";
+import {
+  agentMessageQueueSchema,
+  createAgentMessageDelivery,
+  createSqliteAgentMessageQueueStore,
+} from "../agent-messages/index.js";
+import { toAgentPayload } from "../agent-projections.js";
+import { runQueuedProviderSwitch } from "../provider-switch-turn.js";
 import type {
   AgentClient,
   AgentPersistenceHandle,
@@ -170,6 +183,10 @@ class FakeSession implements AgentSession {
     return null;
   }
   async setMode() {}
+  getPendingPermissions() {
+    return [];
+  }
+  async respondToPermission() {}
   async getRuntimeInfo() {
     return {
       provider: this.provider,
@@ -197,6 +214,9 @@ class FakeClient implements AgentClient {
   initialPersistenceNull = false;
   persistAfterFirstTurn = false;
   echoBeforeStartResolves = false;
+  readonly archivedHandles: AgentPersistenceHandle[] = [];
+  readonly unarchivedHandles: AgentPersistenceHandle[] = [];
+  failUnarchiveSessionIds = new Set<string>();
   onStartTurn?: (
     session: FakeSession,
     prompt: AgentPromptInput,
@@ -208,6 +228,10 @@ class FakeClient implements AgentClient {
 
   async isAvailable(): Promise<boolean> {
     return this.available;
+  }
+
+  async fetchCatalog() {
+    return { models: [], modes: [] };
   }
 
   async createSession(_config: AgentSessionConfig): Promise<AgentSession> {
@@ -231,6 +255,17 @@ class FakeClient implements AgentClient {
     });
     this.createdSessions.push(session);
     return session;
+  }
+
+  async archiveNativeSession(handle: AgentPersistenceHandle): Promise<void> {
+    this.archivedHandles.push(handle);
+  }
+
+  async unarchiveNativeSession(handle: AgentPersistenceHandle): Promise<void> {
+    if (this.failUnarchiveSessionIds.has(handle.sessionId)) {
+      throw new Error(`native session ${handle.sessionId} is gone`);
+    }
+    this.unarchivedHandles.push(handle);
   }
 
   async resumeSession(handle: AgentPersistenceHandle): Promise<AgentSession> {
@@ -259,11 +294,13 @@ function createHarness() {
   const codex = new FakeClient("codex");
   const pi = new FakeClient("pi");
   const definitions = buildProviderRegistry(logger);
+  const attention: AgentAttentionEvent[] = [];
   const manager = new AgentManager({
     logger,
     registry: storage,
     timeline,
     clients: { claude, codex, pi },
+    onAgentAttention: (event) => attention.push(event),
     providerDefinitions: {
       claude: definitions.claude,
       codex: definitions.codex,
@@ -274,8 +311,402 @@ function createHarness() {
     await manager.flush().catch(() => undefined);
     await timeline.close().catch(() => undefined);
   });
-  return { dir, cwd, logger, db, timeline, storage, claude, codex, pi, manager };
+  return { dir, cwd, logger, db, timeline, storage, claude, codex, pi, manager, attention };
 }
+
+describe("post-review provider-switch admission and queue settlement", () => {
+  it.each(["native stop", "malformed native stop", "record intent", "malformed record intent"])(
+    "refuses a dormant %s before target preparation on direct and queued entry points",
+    async (kind) => {
+      const f = createHarness();
+      const created = await f.manager.createAgent({ provider: "claude", cwd: f.cwd }, undefined, {
+        workspaceId: undefined,
+      });
+      await runAndWaitIdle(f.manager, created.id, "saved source history", "source-turn");
+      await f.manager.closeAgent(created.id);
+      const saved = (await f.storage.get(created.id))!;
+      const marker = {
+        version: 1,
+        operation: "archive",
+        provider: "claude",
+        sessionId: saved.persistence!.sessionId,
+        nativeHandle: null,
+        requestedAt: "2026-12-27T00:00:00.000Z",
+      };
+      const guarded = kind.includes("native")
+        ? {
+            ...saved,
+            persistence: {
+              ...saved.persistence!,
+              metadata: {
+                ...saved.persistence!.metadata,
+                futureOwnerEvidence: { preserved: true },
+                paseoArchiveStopPending: kind.startsWith("malformed") ? { version: 99 } : marker,
+              },
+            },
+          }
+        : {
+            ...saved,
+            paseoArchiveStopIntent: kind.startsWith("malformed")
+              ? { version: 99 }
+              : { version: 1, operation: "archive", requestedAt: marker.requestedAt },
+          };
+      await f.storage.upsert(guarded, {
+        createArchiveStopPending: true,
+        createArchiveStopIntent: true,
+      });
+      const before = await f.storage.get(created.id);
+      // New manager/storage objects simulate restart: no retained in-memory archive fence.
+      const storage = new AgentStorage(f.dir, f.logger);
+      const manager = new AgentManager({
+        clients: { claude: f.claude, codex: f.codex },
+        registry: storage,
+        timeline: f.timeline,
+        logger: f.logger,
+      });
+      onTestFinished(() => manager.flush());
+      await expect(
+        manager.switchAgentProvider(created.id, {
+          toProvider: "codex",
+          prompt: "must not run",
+          messageId: "direct-switch",
+        }),
+      ).rejects.toBeInstanceOf(AgentArchiveStopError);
+      await expect(
+        runQueuedProviderSwitch({
+          agentManager: manager,
+          agentStorage: storage,
+          agentId: created.id,
+          prompt: "queued must not run",
+          messageId: "queued-switch",
+          providerSwitch: { provider: "codex" },
+          idleOnly: true,
+          admit: () => true,
+          logger: f.logger,
+        }),
+      ).rejects.toThrow();
+      expect(f.codex.createdSessions).toEqual([]);
+      expect(f.claude.resumeCalls).toBe(0);
+      expect(
+        (
+          await f.timeline.fetch({ agentId: created.id }, { direction: "tail", limit: 30 })
+        ).rows.some((row) => row.item.type === "provider_switch"),
+      ).toBe(false);
+      expect(await storage.get(created.id)).toEqual(before);
+    },
+  );
+
+  it("refuses a retained in-memory archive fence before opening a replacement", async () => {
+    const f = createHarness();
+    Object.assign(f.claude, {
+      stopNativeSession: async () => ({ status: "uncertain", error: "fixture stop unresolved" }),
+    });
+    const created = await f.manager.createAgent({ provider: "claude", cwd: f.cwd }, undefined, {
+      workspaceId: undefined,
+    });
+    const session = f.claude.createdSessions[0]!;
+    vi.spyOn(session, "describePersistence").mockReturnValue({
+      provider: "claude",
+      sessionId: session.id,
+      nativeHandle: "native-memory-guard",
+    });
+    await runAndWaitIdle(f.manager, created.id, "saved source", "source-turn");
+    await expect(f.manager.archiveAgent(created.id)).rejects.toBeInstanceOf(AgentArchiveStopError);
+    const before = await f.storage.get(created.id);
+    await expect(
+      Promise.resolve().then(() =>
+        f.manager.switchAgentProvider(created.id, {
+          toProvider: "codex",
+          prompt: "must remain fenced",
+          messageId: "fenced-switch",
+        }),
+      ),
+    ).rejects.toBeInstanceOf(AgentArchiveStopError);
+    expect(f.codex.createdSessions).toEqual([]);
+    expect(await f.storage.get(created.id)).toEqual(before);
+    expect(f.manager.getAgent(created.id)?.session).toBe(f.claude.createdSessions[0]);
+  });
+
+  it("rejects a dormant source identity changed while reading its saved history before opening a target", async () => {
+    const f = createHarness();
+    const created = await f.manager.createAgent({ provider: "claude", cwd: f.cwd }, undefined, {
+      workspaceId: undefined,
+    });
+    await runAndWaitIdle(f.manager, created.id, "old dormant owner", "source-turn");
+    await f.manager.closeAgent(created.id);
+    const describeHead = f.timeline.describe.bind(f.timeline);
+    let reads = 0;
+    vi.spyOn(f.timeline, "describe").mockImplementation(async (scope) => {
+      const head = await describeHead(scope);
+      if (++reads === 2) {
+        const record = (await f.storage.get(created.id))!;
+        await f.storage.upsert({
+          ...record,
+          persistence: { ...record.persistence!, nativeHandle: "new-dormant-owner" },
+        });
+      }
+      return head;
+    });
+    await expect(
+      f.manager.switchAgentProvider(created.id, {
+        toProvider: "codex",
+        prompt: "stale preparation",
+        messageId: "stale-dormant-switch",
+      }),
+    ).rejects.toBeInstanceOf(AgentArchiveStopError);
+    expect(f.codex.createdSessions).toEqual([]);
+    expect((await f.storage.get(created.id))?.persistence?.nativeHandle).toBe("new-dormant-owner");
+  });
+
+  it.each(["native stop", "record intent", "stored successor", "reported successor"])(
+    "rechecks exact source after target creation when %s arrives",
+    async (kind) => {
+      const f = createHarness();
+      const created = await f.manager.createAgent({ provider: "claude", cwd: f.cwd }, undefined, {
+        workspaceId: undefined,
+      });
+      await runAndWaitIdle(f.manager, created.id, "source before preparation", "source-turn");
+      const original = f.codex.createSession.bind(f.codex);
+      let expected = await f.storage.get(created.id);
+      const source = f.claude.createdSessions[0]!;
+      vi.spyOn(f.codex, "createSession").mockImplementation(async (config) => {
+        const target = await original(config);
+        const record = (await f.storage.get(created.id))!;
+        if (kind === "reported successor") {
+          vi.spyOn(source, "describePersistence").mockReturnValue({
+            ...record.persistence!,
+            nativeHandle: "successor-B",
+          });
+        } else if (kind === "stored successor") {
+          await f.storage.upsert({
+            ...record,
+            persistence: { ...record.persistence!, nativeHandle: "successor-B" },
+          });
+        } else if (kind === "native stop") {
+          await f.storage.upsert(
+            {
+              ...record,
+              persistence: {
+                ...record.persistence!,
+                metadata: {
+                  ...record.persistence!.metadata,
+                  paseoArchiveStopPending: {
+                    version: 1,
+                    operation: "archive",
+                    provider: "claude",
+                    sessionId: record.persistence!.sessionId,
+                    nativeHandle: null,
+                    requestedAt: "2026-12-27T00:00:00.000Z",
+                  },
+                },
+              },
+            },
+            { createArchiveStopPending: true },
+          );
+        } else {
+          await f.storage.upsert(
+            {
+              ...record,
+              paseoArchiveStopIntent: {
+                version: 1,
+                operation: "archive",
+                requestedAt: "2026-12-27T00:00:00.000Z",
+              },
+            },
+            { createArchiveStopIntent: true },
+          );
+        }
+        expected = await f.storage.get(created.id);
+        return target;
+      });
+      await expect(
+        f.manager.switchAgentProvider(created.id, {
+          toProvider: "codex",
+          prompt: "do not replace the changed owner",
+          messageId: "late-switch",
+        }),
+      ).rejects.toBeInstanceOf(AgentArchiveStopError);
+      expect(source.closed).toBe(false);
+      expect(f.codex.createdSessions).toHaveLength(1);
+      expect(f.codex.createdSessions[0]!.closed).toBe(true);
+      expect(f.codex.createdSessions[0]!.receivedPrompts).toEqual([]);
+      expect(await f.storage.get(created.id)).toEqual(expected);
+      expect(
+        (
+          await f.timeline.fetch({ agentId: created.id }, { direction: "tail", limit: 30 })
+        ).rows.some((row) => row.item.type === "provider_switch"),
+      ).toBe(false);
+    },
+  );
+
+  it("rechecks the persisted owner after source close and before committing a replacement marker", async () => {
+    const f = createHarness();
+    const created = await f.manager.createAgent({ provider: "claude", cwd: f.cwd }, undefined, {
+      workspaceId: undefined,
+    });
+    await runAndWaitIdle(f.manager, created.id, "source before close", "source-turn");
+    f.claude.onClose = async () => {
+      const record = (await f.storage.get(created.id))!;
+      await f.storage.upsert(
+        {
+          ...record,
+          paseoArchiveStopIntent: {
+            version: 1,
+            operation: "archive",
+            requestedAt: "2026-12-27T00:00:00.000Z",
+          },
+        },
+        { createArchiveStopIntent: true },
+      );
+    };
+    await expect(
+      f.manager.switchAgentProvider(created.id, {
+        toProvider: "codex",
+        prompt: "do not commit",
+        messageId: "close-race-switch",
+      }),
+    ).rejects.toBeInstanceOf(AgentArchiveStopError);
+    expect(f.codex.createdSessions[0]!.closed).toBe(true);
+    expect(f.codex.createdSessions[0]!.receivedPrompts).toEqual([]);
+    expect((await f.storage.get(created.id))?.paseoArchiveStopIntent).toMatchObject({
+      operation: "archive",
+    });
+    expect(
+      (await f.timeline.fetch({ agentId: created.id }, { direction: "tail", limit: 30 })).rows.some(
+        (row) => row.item.type === "provider_switch",
+      ),
+    ).toBe(false);
+  });
+
+  it("permits harmless metadata refresh and completes a healthy replacement turn", async () => {
+    const f = createHarness();
+    const created = await f.manager.createAgent({ provider: "claude", cwd: f.cwd }, undefined, {
+      workspaceId: undefined,
+    });
+    await runAndWaitIdle(f.manager, created.id, "positive source", "source-turn");
+    const original = f.codex.createSession.bind(f.codex);
+    vi.spyOn(f.codex, "createSession").mockImplementation(async (config) => {
+      const target = await original(config);
+      const saved = (await f.storage.get(created.id))!;
+      await f.storage.upsert({ ...saved, metadata: { ...saved.metadata, harmless: true } });
+      return target;
+    });
+    const switched = await f.manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      prompt: "continue",
+      messageId: "positive-switch",
+    });
+    expect(switched.agent.provider).toBe("codex");
+    await runAndWaitIdle(f.manager, created.id, switched.handoffPrompt, "positive-turn");
+    expect(f.codex.createdSessions[0]!.receivedPrompts).toHaveLength(1);
+  });
+
+  it("uncertain-only restored queue does not claim a phantom follow-up or suppress a completed-turn notification", async () => {
+    const f = createHarness();
+    const created = await f.manager.createAgent({ provider: "claude", cwd: f.cwd }, undefined, {
+      workspaceId: undefined,
+    });
+    const database = openDaemonDatabase({
+      path: join(f.cwd, "queue.db"),
+      modules: [agentMessageQueueSchema],
+      logger: f.logger,
+    });
+    const store = createSqliteAgentMessageQueueStore(database);
+    await store.enqueue({
+      id: "uncertain",
+      recipientId: created.id,
+      text: "old task",
+      attachments: [],
+      source: null,
+      enqueuedAt: "2026-12-27T00:00:00.000Z",
+      urgency: null,
+      held: false,
+      unarchive: true,
+      clearPendingPermissions: false,
+    });
+    await store.markDispatching(created.id, ["uncertain"], "2026-12-27T00:00:01.000Z");
+    await store.markUncertain(created.id, ["uncertain"]);
+    const session = f.claude.createdSessions[0]!;
+    const emit = session.emit.bind(session);
+    const completions: AgentStreamEvent[] = [];
+    vi.spyOn(session, "emit").mockImplementation((event) => {
+      if (event.type === "turn_completed") completions.push(event);
+      else emit(event);
+    });
+    const delivery = createAgentMessageDelivery({
+      store,
+      paseoHome: f.cwd,
+      schedule: () => () => {},
+      isRunning: (id) => f.manager.hasInFlightRun(id),
+      onFollowUpCleared: (id) => f.manager.releasePendingTurnClaim(id),
+      dispatch: async (request) => {
+        const result = await startAgentRun(
+          f.manager,
+          request.recipientId,
+          request.prompt,
+          f.logger,
+          {
+            admit: request.admit,
+            isValid: request.isValid,
+            runOptions: { clientMessageId: request.messageIds[0] },
+          },
+        );
+        if (result.disposition === "turn_started") await result.started;
+        return result.disposition;
+      },
+      onError: (error) => {
+        throw error;
+      },
+    });
+    onTestFinished(async () => {
+      await delivery.close();
+      database.close();
+    });
+    f.manager.setQueuedFollowUpHook({
+      hasReadyFollowUp: (id) => delivery.hasReadyFollowUp(id),
+      onForegroundTurnFinalized: (id) => delivery.notifyTurnEnded(id),
+    });
+    await delivery.start();
+    const reopened = new Promise<void>((resolve) => {
+      const unsubscribe = delivery.onChange(() => {
+        unsubscribe();
+        resolve();
+      });
+    });
+    const result = await delivery.sendDirect(
+      { recipientId: created.id, prompt: "fresh input", messageId: "fresh" },
+      (joined) =>
+        startAgentRun(f.manager, created.id, joined.prompt, f.logger, {
+          runOptions: { clientMessageId: "fresh" },
+          isValid: joined.isValid,
+        }),
+    );
+    if (result.disposition === "turn_started") await result.started;
+    await reopened;
+    expect(delivery.hasReadyFollowUp(created.id)).toBe(false);
+    expect(delivery.hasPending(created.id)).toBe(false);
+    await vi.waitFor(() => expect(completions).toHaveLength(1));
+    emit(completions.shift()!);
+    await vi.waitFor(() => expect(f.manager.getAgent(created.id)?.lifecycle).toBe("idle"));
+    const payload = toAgentPayload(f.manager.getAgent(created.id)!);
+    expect(payload.status).toBe("idle");
+    expect(payload.nextTurnPending).not.toBe(true);
+    expect(f.attention.filter((event) => event.reason === "finished")).toHaveLength(1);
+    await delivery.waitForDispatch(created.id, new AbortController().signal);
+    await f.manager.clearAgentAttention(created.id);
+    await delivery.enqueue({
+      recipientId: created.id,
+      messageId: "healthy-follow-up",
+      text: "healthy follow-up",
+    });
+    await vi.waitFor(() => expect(completions).toHaveLength(1));
+    emit(completions.shift()!);
+    await vi.waitFor(() => expect(f.manager.getAgent(created.id)?.lifecycle).toBe("idle"));
+    expect(f.attention.filter((event) => event.reason === "finished")).toHaveLength(2);
+    expect(await store.listAll()).toMatchObject([{ id: "uncertain", held: true, uncertain: true }]);
+    expect(session.receivedPrompts).toHaveLength(2);
+  });
+});
 
 async function runAndWaitIdle(
   manager: AgentManager,
@@ -386,9 +817,69 @@ describe("AgentManager provider switching", () => {
     expect(foundForImport.map((r) => r.id)).toEqual([agentId]);
   });
 
+  it("archives and restores every native session the chat used, not only the current one", async () => {
+    const { cwd, manager, claude, codex } = createHarness();
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {
+      workspaceId: undefined,
+    });
+    await runAndWaitIdle(manager, created.id, "First", "msg-1");
+    const toCodex = await manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      prompt: "Second",
+      messageId: "msg-2",
+    });
+    await runAndWaitIdle(manager, created.id, toCodex.handoffPrompt, "msg-2");
+    const backToClaude = await manager.switchAgentProvider(created.id, {
+      toProvider: "claude",
+      prompt: "Third",
+      messageId: "msg-3",
+    });
+    await runAndWaitIdle(manager, created.id, backToClaude.handoffPrompt, "msg-3");
+
+    await manager.archiveAgent(created.id);
+
+    expect(claude.archivedHandles.map((handle) => handle.sessionId).sort()).toEqual([
+      "claude-sess-1",
+      "claude-sess-2",
+    ]);
+    expect(codex.archivedHandles.map((handle) => handle.sessionId)).toEqual(["codex-sess-1"]);
+
+    await manager.unarchiveSnapshot(created.id);
+
+    expect(claude.unarchivedHandles.map((handle) => handle.sessionId).sort()).toEqual([
+      "claude-sess-1",
+      "claude-sess-2",
+    ]);
+    expect(codex.unarchivedHandles.map((handle) => handle.sessionId)).toEqual(["codex-sess-1"]);
+  });
+
+  it("restores the chat when a previous native session can no longer be restored", async () => {
+    const { cwd, manager, storage, claude, codex } = createHarness();
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {
+      workspaceId: undefined,
+    });
+    await runAndWaitIdle(manager, created.id, "First", "msg-1");
+    const toCodex = await manager.switchAgentProvider(created.id, {
+      toProvider: "codex",
+      prompt: "Second",
+      messageId: "msg-2",
+    });
+    await runAndWaitIdle(manager, created.id, toCodex.handoffPrompt, "msg-2");
+    await manager.archiveAgent(created.id);
+    expect((await storage.get(created.id))?.archivedAt).toEqual(expect.any(String));
+    claude.failUnarchiveSessionIds.add("claude-sess-1");
+
+    await manager.unarchiveSnapshot(created.id);
+
+    expect(codex.unarchivedHandles.map((handle) => handle.sessionId)).toEqual(["codex-sess-1"]);
+    expect(await storage.get(created.id)).toMatchObject({ archivedAt: null });
+  });
+
   it("keeps the original session live and leaves no switch marker when target creation fails", async () => {
     const { cwd, manager, timeline, claude, codex } = createHarness();
-    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {
+      workspaceId: undefined,
+    });
     await runAndWaitIdle(manager, created.id, "Hello", "msg-1");
 
     codex.failNextCreate = new Error("codex CLI failed to start");
@@ -417,7 +908,7 @@ describe("AgentManager provider switching", () => {
     const created = await manager.createAgent(
       { provider: "claude", cwd, mcpServers, toolPolicy },
       randomUUID(),
-      {},
+      { workspaceId: undefined },
     );
     await runAndWaitIdle(manager, created.id, "On Claude", "msg-1");
 
@@ -437,7 +928,7 @@ describe("AgentManager provider switching", () => {
     const created = await manager.createAgent(
       { provider: "claude", cwd, providerOptions: { fast_mode: true } },
       randomUUID(),
-      {},
+      { workspaceId: undefined },
     );
     await runAndWaitIdle(manager, created.id, "Stored turn", "msg-1");
     await manager.closeAgent(created.id);
@@ -461,7 +952,9 @@ describe("AgentManager provider switching", () => {
     const { cwd, manager, storage, timeline, logger, codex } = createHarness();
     codex.initialPersistenceNull = true;
 
-    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {
+      workspaceId: undefined,
+    });
     await runAndWaitIdle(manager, created.id, "Before crash", "msg-1");
     await manager.closeAgent(created.id);
 
@@ -537,7 +1030,9 @@ describe("AgentManager provider switching", () => {
     // Simulate early echo race (provider echoes user_message before startTurn resolves!)
     codex.echoBeforeStartResolves = true;
 
-    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {
+      workspaceId: undefined,
+    });
     await runAndWaitIdle(manager, created.id, "Claude context turn", "msg-c1");
 
     let failFirstCodexTurn = true;
@@ -607,7 +1102,9 @@ describe("AgentManager provider switching", () => {
     const { cwd, manager, claude, codex } = createHarness();
     const logger = createTestLogger();
 
-    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {
+      workspaceId: undefined,
+    });
     await runAndWaitIdle(manager, created.id, "Before switch", "msg-before");
 
     let notifySourceClosing!: () => void;
@@ -694,7 +1191,9 @@ describe("AgentManager provider switching", () => {
     const { cwd, manager, codex } = createHarness();
     const logger = createTestLogger();
 
-    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+    const created = await manager.createAgent({ provider: "claude", cwd }, randomUUID(), {
+      workspaceId: undefined,
+    });
     await runAndWaitIdle(manager, created.id, "Before switch", "msg-c1");
 
     const switched = await manager.switchAgentProvider(created.id, {

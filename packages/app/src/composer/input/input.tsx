@@ -62,7 +62,7 @@ import CornerDownLeft from "lucide-react-native/icons/corner-down-left";
 import Plus from "lucide-react-native/icons/plus";
 import Square from "lucide-react-native/icons/square";
 import * as Haptics from "expo-haptics";
-import { useDictation } from "@/hooks/use-dictation";
+import { awaitsDictationDecision, useDictation } from "@/hooks/use-dictation";
 import { hasFinePointer } from "@/hooks/pointer-capabilities";
 import { DictationOverlay } from "@/components/dictation-controls";
 import { RealtimeVoiceOverlay } from "@/components/realtime-voice-overlay";
@@ -110,6 +110,7 @@ import {
   EditingTextInput,
   type EditingTextInputHandle as ComposerTextInputHandle,
   type EditingTextInputProps,
+  type ReplaceTextOptions,
 } from "@/components/ui/text-input";
 import {
   resolveSendTooltipLabel,
@@ -259,7 +260,11 @@ export interface MessageInputRef {
   isFocused: () => boolean;
   getText: () => string;
   getInputSnapshot: () => ComposerInputSnapshot;
-  replaceText: (text: string, selection?: { start: number; end: number }) => void;
+  replaceText: (
+    text: string,
+    selection?: { start: number; end: number },
+    options?: ReplaceTextOptions,
+  ) => void;
   /**
    * Submission lifecycle only: update the native editor after its owner has
    * established the exact presentation/source fence. A preparing mask may
@@ -679,7 +684,7 @@ function useClipboardPasteEffect(args: ClipboardPasteEffectArgs): void {
       }
       if (!isConnected || !onAddImages) return;
 
-      event.preventDefault();
+      if (!event.clipboardData?.getData("text/plain")) event.preventDefault();
 
       void filesToImageAttachments(imageFiles)
         .then((pastedAttachments) => {
@@ -783,6 +788,7 @@ function MessageInputOverlay({
   onRealtimeVoiceStop: () => void;
 }) {
   if (showDictationOverlay) {
+    const awaitsAcknowledgement = awaitsDictationDecision(dictationStatus);
     return (
       <DictationOverlay
         volume={dictationVolume}
@@ -790,12 +796,12 @@ function MessageInputOverlay({
         isRecording={isDictating}
         isProcessing={isDictationProcessing}
         status={dictationStatus}
-        errorText={dictationStatus === "failed" ? (dictationError ?? undefined) : undefined}
+        errorText={dictationStatus.kind === "failed" ? (dictationError ?? undefined) : undefined}
         onCancel={onCancelRecording}
         onAccept={onAcceptRecording}
         onAcceptAndSend={onAcceptAndSendRecording}
-        onRetry={dictationStatus === "failed" ? onRetryFailedRecording : undefined}
-        onDiscard={dictationStatus === "failed" ? onDiscardFailedRecording : undefined}
+        onRetry={awaitsAcknowledgement ? onRetryFailedRecording : undefined}
+        onDiscard={awaitsAcknowledgement ? onDiscardFailedRecording : undefined}
       />
     );
   }
@@ -818,6 +824,7 @@ interface ComposerTextSurfaceProps {
   textReplacementKey: string;
   textInputRef: React.Ref<ComposerTextInputHandle>;
   textInputStyle: EditingTextInputProps["style"];
+  intrinsicHeight?: EditingTextInputProps["androidIntrinsicHeight"];
   readOnlyTextStyle: React.ComponentProps<typeof Text>["style"];
   placeholder: string;
   accessibilityLabel: string;
@@ -921,6 +928,12 @@ function ComposerTextSurface(props: ComposerTextSurfaceProps): React.ReactElemen
         onFocus={props.onFocus}
         onBlur={props.onBlur}
         style={textInputStyle}
+        {...(Platform.OS === "android" &&
+          !props.fullscreen &&
+          props.intrinsicHeight && {
+            androidIntrinsicHeight: props.intrinsicHeight,
+            textAlignVertical: "top",
+          })}
         multiline
         submitBehavior={props.submitBehavior}
         scrollEnabled={props.scrollEnabled}
@@ -1246,9 +1259,9 @@ function computeIsRealtimeVoiceForAgent(
 function computeShouldShowDictationOverlay(
   isDictating: boolean,
   isDictationProcessing: boolean,
-  dictationStatus: string,
+  dictationStatus: React.ComponentProps<typeof DictationOverlay>["status"],
 ): boolean {
-  return isDictating || isDictationProcessing || dictationStatus === "failed";
+  return isDictating || isDictationProcessing || awaitsDictationDecision(dictationStatus);
 }
 
 function computeIsDictationStartEnabled(
@@ -1564,20 +1577,6 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       webTextareaRef.current = element;
       setWebTextArea(element);
     }, []);
-    // Only mouse-driven UIs restore editing focus on navigation. Touch users return
-    // to the conversation; replaying old focus would reopen their software keyboard.
-    // Read pointer capability when restoring, without making a pointer change itself
-    // a focus trigger.
-    useLayoutEffect(() => {
-      const finePointer = hasFinePointer();
-      if (!isPaneFocused && isWeb && !finePointer) {
-        // Hiding a retained tab only blurs its editor after the browser renders.
-        // A quick return before that frame would otherwise keep touch focus.
-        textInputRef.current?.blur();
-      } else if (isPaneFocused && focusIntentRef.current && finePointer) {
-        textInputRef.current?.focus();
-      }
-    }, [isPaneFocused]);
     // The compact and desktop screens mount the editor in different trees, so a
     // viewport that crosses the breakpoint remounts it. The draft owner brings the
     // text back; the session brings the caret and focus intent back. On web the
@@ -1622,6 +1621,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       presentationKey: isFullscreen,
     });
     const { style: composerHeightStyle, scrollEnabled: isComposerScrollEnabled } = composerHeight;
+    const intrinsicHeight = composerHeight.mode === "intrinsic" ? composerHeight.style : undefined;
     const measuredComposerHeight = composerHeight.mode === "measured" ? composerHeight : undefined;
     const updateComposerHeightForText = measuredComposerHeight?.onTextChange;
     const resetComposerHeight = measuredComposerHeight?.reset;
@@ -1641,7 +1641,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       (
         nextText: string,
         selection?: { start: number; end: number },
-        options?: { preserveLogicalSelection?: boolean },
+        options?: ReplaceTextOptions & { preserveLogicalSelection?: boolean },
       ) => {
         if (options?.preserveLogicalSelection) {
           maskedLogicalSelectionRef.current = selection ?? selectionRef.current;
@@ -1655,14 +1655,18 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         if (nextText === "") {
           textInputRef.current?.reset();
         } else {
-          textInputRef.current?.replaceText(nextText, selectionRef.current);
+          textInputRef.current?.replaceText(nextText, selectionRef.current, options);
         }
       },
       [updateComposerHeightForText, updateLiveTextPresence],
     );
     const replaceText = useCallback(
-      (nextText: string, selection?: { start: number; end: number }) => {
-        replaceTextInternally(nextText, selection);
+      (
+        nextText: string,
+        selection?: { start: number; end: number },
+        options?: ReplaceTextOptions,
+      ) => {
+        replaceTextInternally(nextText, selection, options);
         onChangeText(nextText);
         // iOS does not emit a selection event for a public programmatic replacement.
         onSelectionChangeCallback?.(selectionRef.current);
@@ -1732,6 +1736,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       runKeyboardAction: (action) =>
         runMessageInputKeyboardAction(action, {
           focusInput: () => textInputRef.current?.focus(),
+          discardEmptyResult: hasEmptyResult ? discardFailedDictation : null,
           isDictationRecording: isDictationActive,
           markTranscriptForSend: () => {
             sendAfterTranscriptRef.current = true;
@@ -1789,6 +1794,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         const autoSend = sendAfterTranscriptRef.current;
         sendAfterTranscriptRef.current = false;
         applyDictationTranscript(text, {
+          isSubmitDisabled,
           value: valueRef.current,
           defaultSendBehavior,
           isAgentRunning,
@@ -1800,7 +1806,16 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           autoSend,
         });
       },
-      [replaceText, onSubmit, onQueue, attachments, cwd, isAgentRunning, defaultSendBehavior],
+      [
+        replaceText,
+        onSubmit,
+        onQueue,
+        attachments,
+        cwd,
+        isAgentRunning,
+        defaultSendBehavior,
+        isSubmitDisabled,
+      ],
     );
 
     const handleDictationError = useCallback(
@@ -1865,11 +1880,37 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       voiceServerId,
       voiceAgentId,
     );
+    const hasEmptyResult = dictationStatus.kind === "empty";
     const showDictationOverlay = computeShouldShowDictationOverlay(
       isDictating,
       isDictationProcessing,
       dictationStatus,
     );
+    // Restore prior editing focus after navigation only for fine pointers.
+    // Restoring touch focus would reopen the software keyboard.
+    // Read pointer capability when restoring, without making a pointer change itself
+    // a focus trigger.
+    useLayoutEffect(() => {
+      const finePointer = hasFinePointer();
+      if (!isPaneFocused && isWeb && !finePointer) {
+        // Hiding a retained tab only blurs its editor after the browser renders.
+        // A quick return before that frame would otherwise keep touch focus.
+        textInputRef.current?.blur();
+      } else if (isPaneFocused && focusIntentRef.current && finePointer) {
+        textInputRef.current?.focus();
+      }
+    }, [isPaneFocused]);
+
+    useLayoutEffect(() => {
+      if (showDictationOverlay || !paneFocusedRef.current || !focusIntentRef.current) return;
+      if (!isWeb || !hasFinePointer()) return;
+      // Hiding the editor can leave focus on the document. Respect any new focus target.
+      if (document.activeElement === document.body) {
+        textInputRef.current?.focus();
+      } else if (!isInputFocusedRef.current) {
+        focusIntentRef.current = false;
+      }
+    }, [showDictationOverlay]);
     const showRealtimeOverlay = isRealtimeVoiceForCurrentAgent;
     const showOverlay = showDictationOverlay || showRealtimeOverlay;
     const surfacePresentation = resolveComposerSurfacePresentation(showOverlay);
@@ -2230,12 +2271,12 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     }, [onFocusChange]);
 
     const handleInputBlur = useCallback(() => {
-      // A blur in the active pane is a dismissal; only hiding the pane preserves intent.
-      if (paneFocusedRef.current) focusIntentRef.current = false;
+      // Hiding the editor for dictation or pane navigation preserves focus intent.
+      if (paneFocusedRef.current && !showDictationOverlay) focusIntentRef.current = false;
       isInputFocusedRef.current = false;
       setIsInputFocused(false);
       onFocusChange?.(false);
-    }, [onFocusChange]);
+    }, [onFocusChange, showDictationOverlay]);
 
     const handlePasteError = useCallback(
       (message: string) => {
@@ -2276,6 +2317,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         readOnly && styles.inputWrapperReadOnly,
         showFocusBorder && styles.inputWrapperFocused,
         inputWrapperStyle,
+        hasEmptyResult && { display: "none" as const },
         { opacity: surfacePresentation.input.opacity },
       ],
       [
@@ -2284,6 +2326,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         isFullscreen,
         readOnly,
         showFocusBorder,
+        hasEmptyResult,
         surfacePresentation.input.opacity,
       ],
     );
@@ -2329,8 +2372,11 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       [isPresentedSendDisabled],
     );
     const overlayContainerStyle = useMemo(
-      () => [styles.overlayContainer, { opacity: surfacePresentation.overlay.opacity }],
-      [surfacePresentation.overlay.opacity],
+      () => [
+        !hasEmptyResult && styles.overlayContainer,
+        { opacity: surfacePresentation.overlay.opacity },
+      ],
+      [hasEmptyResult, surfacePresentation.overlay.opacity],
     );
 
     const renderAttachButtonIcon = useCallback(
@@ -2419,13 +2465,16 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
             textReplacementKey={textReplacement.key}
             textInputRef={assignTextInput}
             textInputStyle={textInputStyle}
+            intrinsicHeight={intrinsicHeight}
             readOnlyTextStyle={readOnlyTextStyle}
             placeholder={placeholder ?? t("composer.placeholders.fallback")}
             accessibilityLabel={t(mode.accessibilityLabelKey)}
             onChangeText={handleInputChange}
             onFocus={handleInputFocus}
             onBlur={handleInputBlur}
-            editable={!isDictating && !isRealtimeVoiceForCurrentAgent && !disabled}
+            editable={
+              !hasEmptyResult && !isDictating && !isRealtimeVoiceForCurrentAgent && !disabled
+            }
             scrollEnabled={isComposerScrollEnabled}
             autoFocus={false}
             submitBehavior={composerSubmitBehavior}
@@ -2454,6 +2503,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         textReplacement,
         assignTextInput,
         textInputStyle,
+        intrinsicHeight,
         readOnlyTextStyle,
         placeholder,
         t,
@@ -2461,6 +2511,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         handleInputChange,
         handleInputFocus,
         handleInputBlur,
+        hasEmptyResult,
         isDictating,
         isRealtimeVoiceForCurrentAgent,
         disabled,

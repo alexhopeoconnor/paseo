@@ -1,3 +1,5 @@
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
+
 import { retainAttachmentForGarbageCollection } from "@/attachments/gc-retention";
 import { i18n } from "@/i18n/i18next";
 
@@ -102,14 +104,6 @@ function restoreRejectedSnapshot<TAttachment>(
   input.setAttachments(attachments);
 }
 
-function rejectedSubmitMessage<TAttachment>(
-  input: AgentInputSubmitActionInput<TAttachment>,
-  error: unknown,
-): string {
-  if (error instanceof Error) return error.message;
-  return input.failedToSendMessage ?? i18n.t("composer.errors.failedToSend");
-}
-
 async function clearAcceptedDraft<TAttachment>(
   input: AgentInputSubmitActionInput<TAttachment>,
   shouldClearOnSubmit: boolean,
@@ -156,7 +150,7 @@ export async function submitAgentInput<TAttachment>(
       if (shouldRestoreRejectedSnapshot(input, error, shouldClearOnSubmit, submittedRevision)) {
         restoreRejectedSnapshot(input, trimmedMessage, attachments);
       }
-      input.setSendError(rejectedSubmitMessage(input, error));
+      input.setSendError(describeSendError(error, input.failedToSendMessage));
       input.setIsProcessing(false);
       return "failed";
     }
@@ -170,4 +164,13 @@ export async function submitAgentInput<TAttachment>(
   } finally {
     for (const release of releaseAttachments) release();
   }
+}
+
+function describeSendError(error: unknown, fallback?: string): string {
+  if (error instanceof DaemonConnectionError && error.code === "DAEMON_CONNECTION_LOST") {
+    return i18n.t("composer.errors.sendConnectionLost");
+  }
+  return error instanceof Error
+    ? error.message
+    : (fallback ?? i18n.t("composer.errors.failedToSend"));
 }

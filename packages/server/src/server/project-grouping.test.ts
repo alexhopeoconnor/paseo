@@ -1,6 +1,6 @@
 import { runProjectGrouping, type ProjectGroupingAdapter } from "@getpaseo/client/project-grouping";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createTempDirSync, removeTempDirSync } from "../test-utils/temp-dir.js";
 import { join } from "node:path";
 import pino from "pino";
 import { afterEach, describe, expect, test } from "vitest";
@@ -15,14 +15,14 @@ const GROUP_TWO = "lpg_22222222-2222-4222-8222-222222222222";
 const tempDirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of tempDirs.splice(0)) removeTempDirSync(dir);
 });
 
 async function createRegistry(): Promise<{
   registry: FileBackedProjectRegistry;
   dir: string;
 }> {
-  const dir = mkdtempSync(join(tmpdir(), "paseo-project-grouping-"));
+  const dir = createTempDirSync("paseo-project-grouping-", { cleanup: "manual" });
   tempDirs.push(dir);
   const registry = new FileBackedProjectRegistry(
     join(dir, "projects.json"),

@@ -158,6 +158,21 @@ export type SubmissionRecoveryRetireResult =
   | { status: "missing" }
   | { status: "changed"; record: SubmissionRecoveryRecord };
 
+export type SubmissionRecoveryRetainUnsentResult =
+  | { status: "retained"; record: SubmissionRecoveryRecord }
+  | { status: "missing" }
+  | { status: "changed"; record: SubmissionRecoveryRecord };
+
+interface RetainUnsentSubmissionInput {
+  id: string;
+  expectedRevision: number;
+  expectedClientMessageId: string;
+  /** Null only for a review-only queue Edit whose withdrawal was confirmed. */
+  lease: SubmissionRecoveryLease | null;
+  errorMessage: string;
+  now: number;
+}
+
 export type SubmissionRecoveryDismissResult =
   | { status: "dismissed"; record: SubmissionRecoveryRecord }
   | { status: "missing" }
@@ -357,15 +372,18 @@ export interface SubmissionRecoveryStore {
   /**
    * Retire a claimed attempt only when its owner proved that no wire frame was
    * written. The exact revision, client identity and lease are checked, and the
-   * dispatch fence is retained on the tombstone.
+   * dispatch fence is retained on the tombstone. A null lease only permits an
+   * exact unleased review-only queue Edit, never uncertain dispatched state.
    */
   retireBeforeWrite(input: {
     id: string;
     expectedRevision: number;
     expectedClientMessageId: string;
-    lease: SubmissionRecoveryLease;
+    lease: SubmissionRecoveryLease | null;
     now: number;
   }): Promise<SubmissionRecoveryRetireResult>;
+  /** Retain proven-unsent bytes for explicit recovery without revoking another attempt/acceptance. */
+  retainUnsent(input: RetainUnsentSubmissionInput): Promise<SubmissionRecoveryRetainUnsentResult>;
   /** Hides the reminder without changing delivery state or draft ownership. */
   dismiss(input: {
     id: string;
@@ -1034,24 +1052,49 @@ function settleFromReceipt(
   };
 }
 
-function retireBeforeWriteDecision(
+export function retainUnsentSubmissionDecision(
   record: SubmissionRecoveryRecord | null,
-  input: {
-    expectedRevision: number;
-    expectedClientMessageId: string;
-    lease: SubmissionRecoveryLease;
-    now: number;
-  },
-): SubmissionRecoveryRetireResult {
+  input: RetainUnsentSubmissionInput,
+): SubmissionRecoveryRetainUnsentResult {
   if (!record) return { status: "missing" };
+  const ownsUnwrittenAttempt = input.lease
+    ? record.state === "dispatching" && hasLease(record, input.lease)
+    : record.state === "needs_review" && !record.lease && !record.dispatchLease;
   if (
+    record.id !== input.id ||
     record.revision !== input.expectedRevision ||
     record.clientMessageId !== input.expectedClientMessageId ||
-    record.state !== "dispatching" ||
-    !hasLease(record, input.lease)
+    !ownsUnwrittenAttempt
   ) {
     return { status: "changed", record };
   }
+  return {
+    status: "retained",
+    record: {
+      ...record,
+      revision: record.revision + 1,
+      state: "queued",
+      lease: null,
+      dispatchLease: null,
+      errorMessage: input.errorMessage,
+      updatedAt: Math.max(record.updatedAt, input.now),
+    },
+  };
+}
+
+function retireBeforeWriteDecision(
+  record: SubmissionRecoveryRecord | null,
+  input: {
+    id: string;
+    expectedRevision: number;
+    expectedClientMessageId: string;
+    lease: SubmissionRecoveryLease | null;
+    now: number;
+  },
+): SubmissionRecoveryRetireResult {
+  const decision = retainUnsentSubmissionDecision(record, { ...input, errorMessage: "" });
+  if (decision.status !== "retained") return decision;
+  if (!record) return { status: "missing" };
   return {
     status: "retired",
     record: retireRecord(record, "pre-write", input.now),
@@ -1353,6 +1396,19 @@ export function createIndexedDbSubmissionRecoveryStore(input?: {
           return decision;
         },
       );
+    },
+
+    async retainUnsent(retainInput) {
+      const db = await database();
+      return await runTransaction(db, "readwrite", async (stores) => {
+        const record = parseStoredRecord(
+          await requestResult(stores.submissions.get(retainInput.id)),
+          retainInput.id,
+        );
+        const decision = retainUnsentSubmissionDecision(record, retainInput);
+        if (decision.status === "retained") await putRecoveryRecord(stores, decision.record);
+        return decision;
+      });
     },
 
     async retireBeforeWrite(retireInput) {
@@ -1777,6 +1833,10 @@ async function reconcileNativeRecordIndexes(input: {
   }
 }
 
+// A remounted owner may reopen the same storage while the previous instance
+// still finishes a write. Serialize their CAS operations together in this JS runtime.
+const nativeRecoveryWrites = new WeakMap<AsyncKeyValueStorage, Map<string, Promise<void>>>();
+
 export function createNativeAsyncStorageSubmissionRecoveryStore(input?: {
   storage?: AsyncKeyValueStorage;
   storageKey?: string;
@@ -1784,7 +1844,12 @@ export function createNativeAsyncStorageSubmissionRecoveryStore(input?: {
   const storage = input?.storage ?? AsyncStorage;
   const storageKey = input?.storageKey ?? NATIVE_STORAGE_KEY;
   const keys = nativeRecoveryKeys(storageKey);
-  let tail: Promise<void> = Promise.resolve();
+  let writes = nativeRecoveryWrites.get(storage);
+  if (!writes) {
+    writes = new Map();
+    nativeRecoveryWrites.set(storage, writes);
+  }
+  const sharedWrites = writes;
   let migration: Promise<void> | null = null;
 
   const ensureMigrated = (): Promise<void> => {
@@ -1802,7 +1867,7 @@ export function createNativeAsyncStorageSubmissionRecoveryStore(input?: {
   };
 
   const runExclusive = <T>(operation: () => Promise<T>): Promise<T> => {
-    const result = tail.then(
+    const result = (sharedWrites.get(storageKey) ?? Promise.resolve()).then(
       async () => {
         await ensureMigrated();
         return operation();
@@ -1812,10 +1877,15 @@ export function createNativeAsyncStorageSubmissionRecoveryStore(input?: {
         return operation();
       },
     );
-    tail = result.then(
+    const tail = result.then(
       () => undefined,
       () => undefined,
     );
+    sharedWrites.set(storageKey, tail);
+    void tail.then(() => {
+      if (sharedWrites.get(storageKey) === tail) sharedWrites.delete(storageKey);
+      return undefined;
+    });
     return result;
   };
 
@@ -1961,6 +2031,17 @@ export function createNativeAsyncStorageSubmissionRecoveryStore(input?: {
         }
         return decision;
       }),
+    retainUnsent: (retainInput) =>
+      runExclusive(async () => {
+        const decision = retainUnsentSubmissionDecision(
+          await readRecord(retainInput.id),
+          retainInput,
+        );
+        if (decision.status === "retained") {
+          await writeNativeRecord({ storage, keys, id: retainInput.id, record: decision.record });
+        }
+        return decision;
+      }),
     retireBeforeWrite: (retireInput) =>
       runExclusive(async () => {
         const record = await readRecord(retireInput.id);
@@ -2101,6 +2182,7 @@ export function createUnavailableSubmissionRecoveryStore(): SubmissionRecoverySt
     listUnreadable: unavailable,
     discardQueued: unavailable,
     discardInspected: unavailable,
+    retainUnsent: unavailable,
     retireBeforeWrite: unavailable,
     dismiss: unavailable,
     claimForDispatch: unavailable,

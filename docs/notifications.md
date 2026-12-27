@@ -18,12 +18,17 @@ target host's plugin catalog to settle on cold launch, runs registered
 to declarative `open` (`agent`, `workspace`, `screen`) or the host root route.
 
 See [agent targets and deferred opens](expo-router.md#agent-targets) for route
-ownership and workspace recovery. Per-device two-knob notification preferences
+ownership and workspace recovery. Per-device notification preferences
 (`@getpaseo/protocol/notification-preferences`) sync with mobile push tokens via
 `register_push_token` (gated on `server_info.features.pushNotificationPreferences`)
 so the daemon filters Expo pushes per token, while desktop and web clients filter
 in-app OS notifications locally before calling `sendOsNotification`. Notification
 generation and presence remain daemon concerns.
+
+`hidePreviews` is one of those preferences. When it is on, the daemon strips
+previews and paths from that token's push at `packages/server/src/server/push/`
+and keeps only the routing IDs above. Older daemons ignore it, so the app warns
+when a connected host lacks `server_info.features.pushNotificationHidePreviews`.
 
 ## Native delivery
 
@@ -81,3 +86,41 @@ Existing foreign pins belong to the reconciliation fix in
 [#6900](https://github.com/getpaseo/paseo/issues/6900). Desktop main-process window
 selection is tracked separately in
 [#6875](https://github.com/getpaseo/paseo/issues/6875).
+
+## Legacy agent finish watches
+
+Agent subscriptions migrate ordinary `finish-subscriptions.json` watches into
+SQLite using their original IDs. An existing modern subscription keeps its ID,
+ownership and last-notified turn. Removing that edge later does not cause the
+same legacy file to recreate it on restart.
+
+Message-specific follows are one-shots. Their legacy records name a message but
+do not record which durable turn answered it. Migration preserves each original
+record in `agent_subscriptions_legacy_records` with `needs_review` and
+`message_turn_not_recorded`; it does not infer an answer from a later reply,
+resend the task, or convert the follow into a permanent subscription. The
+subscription service exposes passive `listLegacyFollows()` and
+`resolveLegacyFollow({ recoveryId, outcome, evidence })` operations. Resolution
+requires an observed receipt/turn or explicit operator decision, is idempotent,
+retains the original record and sends nothing. These are service APIs; this
+change does not add a client RPC or CLI command for recovery.
+
+Known legacy undelivered outcomes retain their reason and original message ID.
+Their notification is admitted using a stable ID before its recovery record is
+acknowledged. A restart in between retries that same notification ID through the
+durable message queue. An inactive caller is recorded as an explicit suppressed
+outcome. Without a receiver, the notice remains `notice_pending`.
+
+Importing a source and its valid ordinary watches is one SQLite transaction.
+The journal retains exact source bytes, unknown record fields and invalid rows;
+malformed JSON or UTF-8 also has a durable parse-failure record. Source files are
+kept unchanged, including an existing `.migrated` file that an older migration
+may have skipped one-shots into. The byte inventory makes repeated imports
+idempotent. Unresolved rows and malformed sources produce a recovery warning
+with their IDs. They are recovery obligations, not active permanent waits.
+
+A remote session can initialize and return idle without starting another turn.
+That transition refreshes the subscription and clears the parent's wait while
+leaving the subscription in place. On older hosts, initialization retains the
+previous settlement token so changing a session timestamp cannot repeat its
+finish notification. Actual running work starts a new settlement identity.

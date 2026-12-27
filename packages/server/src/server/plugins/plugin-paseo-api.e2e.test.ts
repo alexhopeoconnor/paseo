@@ -1,3 +1,4 @@
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { measureMainThreadWork } from "../../test-utils/main-thread-work.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -120,6 +121,12 @@ const observe = defineRpc({
   output: z.object({ availability: z.string(), subagents: z.array(z.unknown()), icon: z.unknown() }),
 });
 
+const refreshWorkspace = defineRpc({
+  name: "refresh-workspace",
+  input: z.object({ workspaceId: z.string() }),
+  output: z.object({ id: z.string(), projectId: z.string().nullable(), workspaceDirectory: z.string() }),
+});
+
 const patchWorkspaceMetadata = defineRpc({
   name: "patch-workspace-metadata",
   input: z.object({ workspaceId: z.string() }),
@@ -130,6 +137,11 @@ const patchWorkspaceMetadata = defineRpc({
 });
 
 export default function contribute(server: PluginServerContext) {
+  server.handle(refreshWorkspace, async ({ workspaceId }, { paseo }) => {
+    const workspace = await paseo.workspaces.ref(workspaceId).refresh();
+    if (!workspace) throw new Error("Workspace missing from plugin worker view");
+    return { id: workspace.id, projectId: workspace.projectId, workspaceDirectory: workspace.workspaceDirectory };
+  });
   server.handle(observe, async ({ agentId, workspaceId }, { paseo }) => {
     const workspace = await paseo.workspaces.ref(workspaceId).refresh();
     const roster = await paseo.agents.ref(agentId).providerSubagents.snapshot();
@@ -188,6 +200,7 @@ export default function contribute(server: PluginServerContext) {
   const client = new DaemonClient({
     url: `ws://127.0.0.1:${daemon.port}/ws`,
     appVersion: "0.4.0",
+    capabilities: { [CLIENT_CAPS.projectlessWorkspaces]: true },
   });
 
   try {
@@ -253,6 +266,18 @@ export default function contribute(server: PluginServerContext) {
       }),
     ).resolves.toMatchObject({ availability: "not_resident", subagents: [] });
     expect(daemon.daemon.agentManager.getAgent(agentId)).toBeNull();
+    const standalone = await client.createWorkspace({ source: { kind: "managed_directory" } });
+    expect(standalone.error).toBeNull();
+    expect(standalone.workspace?.projectId).toBeNull();
+    await expect(
+      client.invokePluginRpc("paseo-api", "refresh-workspace", {
+        workspaceId: standalone.workspace!.id,
+      }),
+    ).resolves.toEqual({
+      id: standalone.workspace!.id,
+      projectId: null,
+      workspaceDirectory: standalone.workspace!.workspaceDirectory,
+    });
     await client.removePlugin("paseo-api");
     const workspaces = await client.fetchWorkspaces();
     const agents = await client.fetchAgents();

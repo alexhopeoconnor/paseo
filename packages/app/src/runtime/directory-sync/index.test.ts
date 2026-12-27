@@ -264,7 +264,7 @@ const serverIds = new Set<string>();
 
 function createDirectory(
   serverId: string,
-  options?: { workspaceLabels?: boolean },
+  options?: { workspaceLabels?: boolean; checkpoints?: DirectoryCheckpointStorage },
 ): {
   client: FakeDirectoryClient;
   directory: DirectorySync;
@@ -272,11 +272,15 @@ function createDirectory(
   serverIds.add(serverId);
   const client = new FakeDirectoryClient();
   client.supportsWorkspaceLabels = options?.workspaceLabels === true;
-  const directory = new DirectorySync(serverId, {
-    markAgentLoading: () => undefined,
-    markAgentReady: () => undefined,
-    markAgentError: () => undefined,
-  });
+  const directory = new DirectorySync(
+    serverId,
+    {
+      markAgentLoading: () => undefined,
+      markAgentReady: () => undefined,
+      markAgentError: () => undefined,
+    },
+    options?.checkpoints,
+  );
   directory.connectionChanged({
     client: client as unknown as DaemonClient,
     status: "online",
@@ -389,7 +393,61 @@ describe("DirectorySync session readiness", () => {
     finishRead({ agents: new Map(), workspaces: new Map(), projects: new Map() });
     await restored;
     expect(hasRestoredCachedDirectory("restoring-empty-cache")).toBe(true);
+    expect(
+      useSessionStore.getState().sessions["restoring-empty-cache"]?.hasWorkspaceDirectorySnapshot,
+    ).toBe(false);
     directory.dispose();
+  });
+
+  it("marks a workspace directory snapshot available when an empty cache has both workspace and project checkpoints", async () => {
+    const directory = createCachedDirectory("restoring-empty-checkpoint", async () => ({
+      agents: new Map(),
+      workspaces: new Map(),
+      projects: new Map(),
+      checkpoint: {
+        workspaces: { generation: "gen-1", afterSeq: 0 },
+        projects: { generation: "gen-1", afterSeq: 0 },
+      },
+    }));
+
+    await directory.restoreCachedDirectory();
+
+    const session = useSessionStore.getState().sessions["restoring-empty-checkpoint"];
+    expect(session?.hasRestoredCachedDirectory).toBe(true);
+    expect(session?.hasWorkspaceDirectorySnapshot).toBe(true);
+    directory.dispose();
+  });
+
+  it("does not mark an empty cache as a valid snapshot when schema invalidation stripped either workspace or project checkpoint", async () => {
+    const invalidatedWorkspaces = createCachedDirectory("invalidated-ws-cache", async () => ({
+      agents: new Map(),
+      workspaces: new Map(),
+      projects: new Map(),
+      checkpoint: { projects: { generation: "gen-1", afterSeq: 0 } },
+    }));
+    await invalidatedWorkspaces.restoreCachedDirectory();
+    expect(
+      useSessionStore.getState().sessions["invalidated-ws-cache"]?.hasRestoredCachedDirectory,
+    ).toBe(true);
+    expect(
+      useSessionStore.getState().sessions["invalidated-ws-cache"]?.hasWorkspaceDirectorySnapshot,
+    ).toBe(false);
+    invalidatedWorkspaces.dispose();
+
+    const invalidatedProjects = createCachedDirectory("invalidated-prj-cache", async () => ({
+      agents: new Map(),
+      workspaces: new Map(),
+      projects: new Map(),
+      checkpoint: { workspaces: { generation: "gen-1", afterSeq: 0 } },
+    }));
+    await invalidatedProjects.restoreCachedDirectory();
+    expect(
+      useSessionStore.getState().sessions["invalidated-prj-cache"]?.hasRestoredCachedDirectory,
+    ).toBe(true);
+    expect(
+      useSessionStore.getState().sessions["invalidated-prj-cache"]?.hasWorkspaceDirectorySnapshot,
+    ).toBe(false);
+    invalidatedProjects.dispose();
   });
 
   it("records the cached directory as restored when its read fails", async () => {
@@ -2157,6 +2215,39 @@ async function flushWorkspaceLabels(): Promise<void> {
 }
 
 describe("DirectorySync workspace labels", () => {
+  it("drops the previous catalog when a host loses label support", async () => {
+    const serverId = "workspace-labels-unsupported";
+    const { directory, client } = createWorkspaceLabelDirectory(serverId);
+    await directory.connectWorkspaceLabels();
+    expect(useWorkspaceLabels.getState().hosts[serverId]?.labels).toHaveLength(1);
+    client.supportsWorkspaceLabels = false;
+    await directory.connectWorkspaceLabels();
+    expect(useWorkspaceLabels.getState().hosts[serverId]).toMatchObject({
+      status: "unsupported",
+      labels: [],
+    });
+    directory.dispose();
+  });
+
+  it("retains labels through disconnect but forgets them on removal before the same ID returns", async () => {
+    const serverId = "workspace-labels-removed";
+    const { directory } = createWorkspaceLabelDirectory(serverId);
+    await directory.connectWorkspaceLabels();
+    directory.connectionChanged({
+      client: null,
+      status: "offline",
+      source: { clientGeneration: 1, connectionEpoch: 1 },
+    });
+    expect(useWorkspaceLabels.getState().hosts[serverId]?.labels).toHaveLength(1);
+    directory.dispose();
+    expect(useWorkspaceLabels.getState().hosts[serverId]).toBeUndefined();
+    const replacement = createWorkspaceLabelDirectory(serverId);
+    const pending = replacement.directory.connectWorkspaceLabels();
+    expect(useWorkspaceLabels.getState().hosts[serverId]?.labels ?? []).toEqual([]);
+    await pending;
+    replacement.directory.dispose();
+  });
+
   it("loads the catalog when an agent route is open before the sidebar", async () => {
     const serverId = "workspace-labels-route-then-full";
     const { directory } = createWorkspaceLabelDirectory(serverId);
@@ -2677,6 +2768,48 @@ describe("workspace route lookup", () => {
       features: { discoveryQuery: true },
     });
   }
+
+  it("commits an authoritative workspace with no project without inventing a cached project", async () => {
+    const serverId = "workspace-route-no-project";
+    const mutations: DirectoryReplicaMutation[] = [];
+    const { client, directory } = createDirectory(serverId, {
+      checkpoints: {
+        readAgent: async () => undefined,
+        readWorkspace: async () => undefined,
+        readDirectory: async () => ({
+          agents: new Map(),
+          workspaces: new Map(),
+          projects: new Map(),
+        }),
+        commitDirectoryMutations: (_serverId, changes) => mutations.push(...changes),
+      },
+    });
+    initialize(serverId, client);
+    client.workspaceResult = {
+      ...createWorkspaceEntry("ws-unowned"),
+      projectId: null,
+      projectDisplayName: null,
+      projectRootPath: null,
+      projectKind: null,
+      workspaceDirectory: "/managed/ws-unowned",
+    };
+    const workspace = normalizeWorkspaceDescriptor(client.workspaceResult);
+    try {
+      await expect(directory.prepareWorkspaceRoute(workspace.id)).resolves.toMatchObject({
+        kind: "found",
+        source: "authoritative",
+        workspace,
+      });
+      const session = useSessionStore.getState().sessions[serverId];
+      expect(session?.workspaces.get(workspace.id)).toEqual(workspace);
+      expect(session?.projects.size).toBe(0);
+      expect(mutations).toEqual([
+        { kind: "workspace", type: "upsert", id: workspace.id, value: workspace },
+      ]);
+    } finally {
+      directory.dispose();
+    }
+  });
 
   it("dedupes concurrent authoritative lookups and commits one workspace", async () => {
     const serverId = "workspace-route-dedupe";

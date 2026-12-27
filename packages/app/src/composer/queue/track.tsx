@@ -1,4 +1,4 @@
-import { useCallback, useMemo, type ReactElement, type ReactNode } from "react";
+import { useCallback, useMemo, useRef, type ReactElement, type ReactNode } from "react";
 import { Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -25,7 +25,9 @@ import { ICON_SIZE } from "@/styles/theme";
 import {
   cancelQueuedMessage,
   editQueuedMessage,
+  queuedMessageToDraft,
   sendQueuedMessageNow,
+  type QueuedMessageRestoration,
   type RestoredQueuedMessage,
 } from "./actions";
 import { presentQueue, type QueueRowView } from "./view";
@@ -51,7 +53,7 @@ interface ComposerQueueTrackProps {
   sendBehavior: SendBehavior;
   providerLabel: (provider: string) => string;
   onMessageSent?: () => void;
-  onRestore: (message: RestoredQueuedMessage) => void;
+  prepareRestore: (message: RestoredQueuedMessage) => Promise<QueuedMessageRestoration>;
   onAlreadySending: () => void;
   onError: (error: unknown) => void;
 }
@@ -63,10 +65,11 @@ export function ComposerQueueTrack({
   sendBehavior,
   providerLabel,
   onMessageSent,
-  onRestore,
+  prepareRestore,
   onAlreadySending,
   onError,
 }: ComposerQueueTrackProps): ReactElement | null {
+  const preparingEdits = useRef(new Set<string>());
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
   const { model, queue } = useAgentQueue(serverId, agentId);
@@ -89,14 +92,19 @@ export function ComposerQueueTrack({
 
   const handleEdit = useCallback(
     (messageId: string) => {
+      const item = model.getSnapshot().items.find((entry) => entry.id === messageId);
+      if (!item || preparingEdits.current.has(messageId)) return;
+      preparingEdits.current.add(messageId);
       editQueuedMessage({
         model,
         messageId,
-        restore: onRestore,
+        prepareRestore: () => prepareRestore(queuedMessageToDraft(item)),
         alreadySending: onAlreadySending,
-      }).catch(onError);
+      })
+        .catch(onError)
+        .finally(() => preparingEdits.current.delete(messageId));
     },
-    [model, onRestore, onAlreadySending, onError],
+    [model, prepareRestore, onAlreadySending, onError],
   );
   const handleCancel = useCallback(
     (messageId: string) => {

@@ -221,5 +221,29 @@
     "sha256": "66e867f9d4b24ed7c103b764d68adef2c2d79801e4ce6850e9a9a3895f70f91f",
     "rule": "generic-api-key",
     "reason": "Released v0.21.1 synthetic expired OAuth fixture for the isolated usage-source test."
+  },
+  {
+    "path": "packages/app/src/mcp-server/mcp-server.browser.test.tsx",
+    "sha256": "09e5c2fc2fc92da5e6bc88d8f832ddf2ed4e7c5c306014de97361d1c6450237f",
+    "rule": "generic-api-key",
+    "reason": "Released v0.22.4 fake MCP client returns a fixed pmcp placeholder from createMcpServerToken for UI assertions; no real MCP credential is present."
+  },
+  {
+    "path": "packages/server/src/server/plugins/usage-sources.e2e.test.ts",
+    "sha256": "b7b815003fd2409634dca890b6a339f84dd56d5723a571bd895dc10089ac9f8d",
+    "rule": "generic-api-key",
+    "reason": "Released v0.22.4 isolated usage-source test writes a deliberately expired fixture-stale-v1 OAuth value and fixture-go-key into its temporary fixture state; no live provider credential is present."
+  },
+  {
+    "path": "packages/server/src/server/websocket-server.daemon-password.test.ts",
+    "sha256": "0966dcade3652fe424204c8c3ad828f0f0cb95d1fd7f3f91a1fa132e2789741f",
+    "rule": "generic-api-key",
+    "reason": "Released v0.22.4 isolated daemon/client identity fixture uses the fixed initial-secret-123 test password; no deployed daemon password is present."
+  },
+  {
+    "path": "plugins/copilot-usage-source/server/usage.test.ts",
+    "sha256": "477821f0bb21c3230149a04b4cd6bad3d4649857083d54ff606f506301c3c456",
+    "rule": "generic-api-key",
+    "reason": "Released v0.22.4 parsing tests use explicit gho_double_quoted_123 and gho_unquoted_789 placeholder strings with mocked fetch to assert header formatting; no real GitHub credential is present."
   }
 ]

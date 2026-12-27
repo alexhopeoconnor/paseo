@@ -274,6 +274,7 @@ function useWorkspaceScreenArchiveController({
   const controller = useWorkspaceArchive({
     serverId,
     workspaceId: workspaceDescriptor?.id ?? "",
+    routeWorkspaceId: workspaceId ?? undefined,
     workspaceKind: workspaceDescriptor?.workspaceKind ?? "directory",
     workspaceDirectory: workspaceDescriptor?.workspaceDirectory ?? "",
     name: workspaceDescriptor?.name ?? branchLabel,

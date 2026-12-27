@@ -1,3 +1,4 @@
+import { resolveAgentTitle } from "./agent-projections.js";
 import {
   prepareAgentMessage,
   type AgentMessageDelivery,
@@ -35,6 +36,9 @@ export class AgentTurnBusyError extends Error {}
 /** The turn a steer targeted ended or changed before the provider took the steer. */
 export class AgentTurnChangedError extends Error {}
 
+/** The agent's provider has no such session mode, so no retry can succeed. */
+export class AgentModeUnavailableError extends Error {}
+
 /** The provider took a queued prompt and then refused to start a turn with it. */
 export class AgentTurnStartRejectedError extends Error {}
 
@@ -58,8 +62,6 @@ export interface StartAgentRunOptions {
    * is flattened into marked provider text before the canonical rows are recorded.
    */
   attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>;
-  /** Publish canonical prompt before turn_started and gate start settlement on prompt publication. */
-  publishPromptBeforeTurnStart?: boolean;
   /** Ask the provider to deny permissions blocking this steer. */
   clearPendingPermissions?: boolean;
   /** Exclusive switch reservation token handed off from `switchAgentProvider` into `streamAgent`. */
@@ -70,7 +72,6 @@ function toSubmissionOptions(
   runOptions: AgentRunOptions | undefined,
   uploadedImages: readonly UploadedImage[] | undefined,
   uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>,
-  publishPromptBeforeTurnStart?: boolean,
   attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>,
 ): AgentPromptSubmissionOptions | undefined {
   const hasImages = Boolean(uploadedImages && uploadedImages.length > 0);
@@ -80,12 +81,7 @@ function toSubmissionOptions(
   const hasPerMessageAttachments = Boolean(
     attachmentsByMessageId && attachmentsByMessageId.size > 0,
   );
-  if (
-    !hasImages &&
-    !hasPerMessageImages &&
-    !hasPerMessageAttachments &&
-    !publishPromptBeforeTurnStart
-  ) {
+  if (!hasImages && !hasPerMessageImages && !hasPerMessageAttachments) {
     return runOptions;
   }
   return {
@@ -93,7 +89,6 @@ function toSubmissionOptions(
     ...(hasImages ? { uploadedImages } : {}),
     ...(hasPerMessageImages ? { uploadedImagesByMessageId } : {}),
     ...(hasPerMessageAttachments ? { attachmentsByMessageId } : {}),
-    ...(publishPromptBeforeTurnStart ? { publishPromptBeforeTurnStart: true } : {}),
   };
 }
 
@@ -125,7 +120,6 @@ async function steerOrReplaceActiveRun(
     options.runOptions,
     options.uploadedImages,
     options.uploadedImagesByMessageId,
-    options.publishPromptBeforeTurnStart,
     options.attachmentsByMessageId,
   );
   const steerOptions =
@@ -168,7 +162,6 @@ async function startOrReplaceRun(
     options?.runOptions,
     options?.uploadedImages,
     options?.uploadedImagesByMessageId,
-    options?.publishPromptBeforeTurnStart,
     options?.attachmentsByMessageId,
   );
   const replaced = Boolean(options?.replaceRunning && agentManager.hasInFlightRun(agentId));
@@ -388,8 +381,6 @@ export interface SendPromptToAgentParams {
   uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
   /** Per-message structured text attachments (pasted text) for flattened queued batches. */
   attachmentsByMessageId?: ReadonlyMap<string, readonly AgentAttachment[]>;
-  /** Publish canonical prompt before turn_started and gate start settlement on prompt publication. */
-  publishPromptBeforeTurnStart?: boolean;
   source?: AgentPromptSource;
   messageId?: string;
   activeTurnBehavior?: ActiveTurnBehavior;
@@ -416,8 +407,6 @@ export interface SendDirectPromptParams extends SendPromptToAgentParams {
   text?: string;
   /** Raw message attachments when the caller has them, used if queueing behind a boundary. */
   attachments?: readonly AgentAttachment[];
-  /** Lazy attachment persistence invoked only when a direct prompt is queued behind a boundary. */
-  resolveAttachments?: () => Promise<AgentAttachment[]>;
   /** The sender's identity for retries of `messageId` when queued behind a boundary. */
   fingerprint?: string;
   /** Resumes a turn the daemon's restart cut off, so queued messages stay behind it. */
@@ -502,15 +491,23 @@ function createStartAbortError(reason: unknown): Error {
   return Object.assign(new Error(message), { name: "AbortError" });
 }
 
+export async function resolveLocalSenderTitle(
+  agentId: string,
+  manager: Pick<AgentManager, "getAgent">,
+  storage: AgentStorage,
+): Promise<string | undefined> {
+  return (
+    resolveAgentTitle(await storage.get(agentId), manager.getAgent(agentId))?.trim() || undefined
+  );
+}
+
 async function resolvePromptSource(
   source: AgentPromptSource | undefined,
   manager: Pick<AgentManager, "getAgent">,
   storage: AgentStorage,
 ): Promise<AgentPromptSource | undefined> {
   if (!source || source.kind === "change-request-update" || source.title) return source;
-  const title = (
-    manager.getAgent(source.agentId)?.config.title ?? (await storage.get(source.agentId))?.title
-  )?.trim();
+  const title = await resolveLocalSenderTitle(source.agentId, manager, storage);
   return title ? { ...source, title } : source;
 }
 
@@ -531,24 +528,14 @@ async function resolvePromptSource(
 export async function sendPromptToAgent(
   params: SendDirectPromptParams,
 ): Promise<SendDirectPromptResult> {
-  const {
-    agentMessages,
-    source,
-    messageId,
-    text,
-    attachments,
-    resolveAttachments,
-    fingerprint,
-    resumesTurn,
-    ...send
-  } = params;
+  const { agentMessages, source, messageId, text, attachments, fingerprint, resumesTurn, ...send } =
+    params;
   return agentMessages.sendDirect(
     {
       recipientId: params.agentId,
       prompt: params.prompt,
       text,
       attachments,
-      resolveAttachments,
       uploadedImages: params.uploadedImages,
       source: await resolvePromptSource(source, params.agentManager, params.agentStorage),
       messageId,
@@ -617,7 +604,13 @@ export async function sendPreparedPromptToAgent(
     throw new AgentTurnBusyError(`Agent ${params.agentId} is running`);
   }
   if (params.sessionMode) {
-    await params.agentManager.setAgentMode(params.agentId, params.sessionMode);
+    try {
+      await params.agentManager.setAgentMode(params.agentId, params.sessionMode);
+    } catch (error) {
+      // The provider refused the mode. If the session does not list it, no retry can succeed.
+      params.agentManager.assertModeAvailable(params.agentId, params.sessionMode);
+      throw error;
+    }
   }
 
   assertPromptIsValid(params.isValid);
@@ -638,7 +631,6 @@ export async function sendPreparedPromptToAgent(
     uploadedImages: params.uploadedImages,
     uploadedImagesByMessageId: params.uploadedImagesByMessageId,
     attachmentsByMessageId: params.attachmentsByMessageId,
-    publishPromptBeforeTurnStart: params.publishPromptBeforeTurnStart,
   });
 }
 

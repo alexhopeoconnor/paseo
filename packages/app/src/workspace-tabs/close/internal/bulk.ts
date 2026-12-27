@@ -36,7 +36,7 @@ export const DEFAULT_BULK_CLOSE_CONFIRMATION_LABELS: BulkCloseConfirmationLabels
 
 interface CloseWorkspaceTabWithCleanupInput {
   tabId: string;
-  target?: WorkspaceTabDescriptor["target"];
+  target: WorkspaceTabDescriptor["target"];
 }
 
 interface CloseBulkWorkspaceTabsInput {
@@ -47,6 +47,9 @@ interface CloseBulkWorkspaceTabsInput {
   closeLayoutOnlyAgent: (agentId: string) => Promise<void>;
   canCloseDestructive?: () => boolean;
   onConfirmedAgents?: (agents: ReadonlyArray<{ agentId: string; archivedAt: string }>) => void;
+  archiveAgentBatch?: (
+    agentIds: readonly string[],
+  ) => Promise<readonly { agentId: string; archivedAt: string }[]>;
   logLabel: string;
   warn?: (message: string, payload: object) => void;
 }
@@ -191,13 +194,28 @@ export async function closeBulkWorkspaceTabs(
       warn?.(`[workspaceTabClose] Failed to bulk close tabs ${logLabel}`, { error });
     } else {
       try {
-        const result = await client.closeItems({
-          agentIds: groups.archiveAgentTabs.map((tab) => tab.agentId),
-          terminalIds: groups.terminalTabs.map((tab) => tab.terminalId),
-        });
+        const agentIds = groups.archiveAgentTabs.map((tab) => tab.agentId);
+        const terminalIds = groups.terminalTabs.map((tab) => tab.terminalId);
+        const result = input.archiveAgentBatch
+          ? await (async () => {
+              const agents = await input.archiveAgentBatch!(agentIds);
+              // Retain confirmed agent outcomes even if a later terminal request fails.
+              const requested = new Set(agentIds);
+              const confirmedAgents = agents.filter((agent) => requested.has(agent.agentId));
+              onConfirmedAgents?.(confirmedAgents);
+              for (const agent of confirmedAgents) confirmedAgentIds.add(agent.agentId);
+              const terminals = terminalIds.length
+                ? (await client.closeItems({ agentIds: [], terminalIds })).terminals
+                : [];
+              return { agents, terminals };
+            })()
+          : await client.closeItems({ agentIds, terminalIds });
         const confirmed = confirmedCloseItemIds(result);
         const requestedAgentIds = new Set(groups.archiveAgentTabs.map((tab) => tab.agentId));
-        onConfirmedAgents?.(result.agents.filter((agent) => requestedAgentIds.has(agent.agentId)));
+        if (!input.archiveAgentBatch)
+          onConfirmedAgents?.(
+            result.agents.filter((agent) => requestedAgentIds.has(agent.agentId)),
+          );
         for (const agentId of confirmed.agents) confirmedAgentIds.add(agentId);
         for (const terminalId of confirmed.terminals) confirmedTerminalIds.add(terminalId);
       } catch (caught) {

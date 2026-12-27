@@ -1,3 +1,4 @@
+import { workspaceRef } from "@/workspace/ref";
 import { collectAllTabs, useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { requestPanelClose } from "@/panels/close-protection";
 import { getFilePanelChoice } from "@/file-panels/choice/registry";
@@ -86,7 +87,8 @@ export function useWorkspaceFileOpen(input: {
       remember: (selectorKey, panelId) => current.current.remember(selectorKey, panelId),
       present,
       confirmReplacement(location, panelId, open) {
-        const workspaceKey = `${serverId}:${workspaceId}`;
+        const workspace = workspaceRef(serverId, workspaceId);
+        const workspaceKey = workspace.key;
         const store = useWorkspaceLayoutStore.getState();
         const layout = store.layoutByWorkspace[workspaceKey];
         const tabs = [
@@ -97,7 +99,7 @@ export function useWorkspaceFileOpen(input: {
           (entry) => entry.target.kind === "file" && entry.target.path === location.path,
         );
         if (!tab || tab.target.kind !== "file") return open();
-        const identity = { serverId, workspaceId, tabId: tab.tabId };
+        const identity = { workspace, tabId: tab.tabId };
         const currentPanelId =
           getFilePanelChoice(identity)?.getSnapshot().openWith?.activePanelId ?? tab.target.panelId;
         if (currentPanelId === panelId) return open();

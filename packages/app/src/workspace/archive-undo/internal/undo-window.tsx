@@ -1,4 +1,9 @@
-import type { DismissToast, ToastApi } from "@/components/toast-host";
+import type {
+  DismissToast,
+  ToastApi,
+  ToastDismissReason,
+  ToastShowOptions,
+} from "@/components/toast-host";
 import { i18n } from "@/i18n/i18next";
 import { isWorkspaceArchiveUndoPending } from "@/contexts/session-workspace-upserts";
 import type { WorkspaceDescriptor } from "@/stores/session-store";
@@ -8,7 +13,14 @@ import {
   undoWorkspaceArchiveOptimistically,
   type WorkspaceArchiveTarget,
   type WorkspaceArchiveClient,
+  type WorkspaceDirectoryLeftBehind,
 } from "@/workspace/workspace-archive";
+import {
+  presentDirectoryLeftBehindNotice,
+  flushDirectoryLeftBehindNotices,
+  formatDirectoryLeftBehindMessage,
+  DIRECTORY_LEFT_BEHIND_TOAST_DURATION_MS,
+} from "./directory-left-behind-notices";
 import { WorkspaceArchivedToast } from "./workspace-archived-toast";
 
 /** How long the archived toast, and with it the chance to undo, stays up. */
@@ -219,10 +231,43 @@ interface UndoWindowHandle {
   undo(): boolean;
 }
 
-let latest: UndoWindowHandle | null = null;
-
-function setLatest(owner: UndoWindowHandle | null): void {
-  latest = owner;
+const activeWindowByHost = new WeakMap<ToastApi, UndoWindowHandle>();
+const openWindows: UndoWindowHandle[] = [];
+// A closed/running latest operation blocks older recovery until it reaches a terminal result.
+// Only visible windows belong in the stack; closed predecessors must never be resurrected.
+let latestShortcutOwner: UndoWindowHandle | null = null;
+const hostByWindow = new WeakMap<UndoWindowHandle, ToastApi>();
+function setLatest(owner: UndoWindowHandle, toast: ToastApi): void {
+  const previous = activeWindowByHost.get(toast);
+  if (previous && previous !== owner) clearOpenWindow(previous);
+  clearOpenWindow(owner);
+  hostByWindow.set(owner, toast);
+  activeWindowByHost.set(toast, owner);
+  openWindows.push(owner);
+  latestShortcutOwner = owner;
+}
+function unregisterToastHost(owner: UndoWindowHandle): void {
+  const index = openWindows.indexOf(owner);
+  if (index >= 0) openWindows.splice(index, 1);
+  const toast = hostByWindow.get(owner);
+  if (toast && activeWindowByHost.get(toast) === owner) {
+    activeWindowByHost.delete(toast);
+    const flush = () => {
+      if (!activeWindowByHost.has(toast)) flushDirectoryLeftBehindNotices(toast);
+    };
+    if (toast.whenIdle) toast.whenIdle(flush);
+    else queueMicrotask(flush);
+  }
+}
+function clearOpenWindow(owner: UndoWindowHandle): void {
+  unregisterToastHost(owner);
+  if (latestShortcutOwner === owner) latestShortcutOwner = openWindows.at(-1) ?? null;
+}
+export function presentWorkspaceDirectoryLeftBehindNotice(
+  toast: ToastApi,
+  directory: WorkspaceDirectoryLeftBehind,
+): void {
+  presentDirectoryLeftBehindNotice(toast, directory, { defer: activeWindowByHost.has(toast) });
 }
 
 /**
@@ -252,6 +297,11 @@ class UndoWindow implements ArchiveRetentionOwner {
   private archivedAgentIds: ReadonlySet<string> = new Set();
   private readonly batch?: BatchUndoWindow;
   private dismissToast: DismissToast | null = null;
+  private timerStartedAt = 0;
+  private toastUpdateKey: object = {};
+  private toastToken: object | null = null;
+  private readonly foldersLeftBehind: string[] = [];
+  private readonly lateDirectories: WorkspaceDirectoryLeftBehind[] = [];
 
   constructor(
     input: UndoWindowInput,
@@ -284,12 +334,49 @@ class UndoWindow implements ArchiveRetentionOwner {
       this.batch.add(this);
       return;
     }
-    setLatest(this);
-    this.dismissToast = this.input.toast.show(<WorkspaceArchivedToast onUndo={this.undo} />, {
-      durationMs: WORKSPACE_ARCHIVE_UNDO_WINDOW_MS,
-      testID: "workspace-archived-toast",
-      onDismiss: this.close,
-    });
+    setLatest(this, this.input.toast);
+    this.timerStartedAt = Date.now();
+    this.renderToast();
+  }
+
+  private renderToast(): void {
+    const token = {};
+    this.toastToken = token;
+    this.dismissToast = this.input.toast.show(
+      <WorkspaceArchivedToast
+        message={this.foldersLeftBehind.length ? this.foldersLeftBehind.join("\n") : undefined}
+        onUndo={this.undo}
+      />,
+      {
+        variant: this.foldersLeftBehind.length ? "warning" : "default",
+        updateKey: this.toastUpdateKey,
+        durationMs: Math.max(
+          1,
+          WORKSPACE_ARCHIVE_UNDO_WINDOW_MS - (Date.now() - this.timerStartedAt),
+        ),
+        testID: "workspace-archived-toast",
+        onDismiss: (reason) => {
+          if (this.toastToken === token) this.close(reason);
+        },
+      },
+    );
+  }
+
+  recordDirectoryLeftBehind(directory: WorkspaceDirectoryLeftBehind): void {
+    if (this.phase === "undone") return;
+    if (this.batch) {
+      this.batch.recordDirectoryLeftBehind(directory);
+      return;
+    }
+    if (this.phase === "open" && activeWindowByHost.get(this.input.toast) === this) {
+      this.foldersLeftBehind.push(formatDirectoryLeftBehindMessage(directory));
+      if (
+        WORKSPACE_ARCHIVE_UNDO_WINDOW_MS - (Date.now() - this.timerStartedAt) <
+        DIRECTORY_LEFT_BEHIND_TOAST_DURATION_MS
+      )
+        this.lateDirectories.push(directory);
+      this.renderToast();
+    } else presentWorkspaceDirectoryLeftBehindNotice(this.input.toast, directory);
   }
 
   /** The host finished the archive. It commits now if undo is no longer offered. */
@@ -362,11 +449,14 @@ class UndoWindow implements ArchiveRetentionOwner {
     }
   }
 
-  readonly close = (): void => {
+  readonly close = (_reason?: ToastDismissReason): void => {
     if (this.phase !== "open") {
       return;
     }
     this.phase = "closed";
+    for (const directory of this.lateDirectories.splice(0))
+      presentDirectoryLeftBehindNotice(this.input.toast, directory, { defer: true });
+    unregisterToastHost(this);
     if (this.outcome === "archived") {
       this.commit();
       return;
@@ -419,6 +509,7 @@ class UndoWindow implements ArchiveRetentionOwner {
     this.phase = "undone";
     this.undoOutcome = "running";
     this.operationActive = true;
+    unregisterToastHost(this);
     this.dismiss();
     this.runUndo();
     return true;
@@ -558,14 +649,13 @@ class UndoWindow implements ArchiveRetentionOwner {
   }
 
   private clearLatest(): void {
-    if (latest === this) {
-      setLatest(null);
-    }
+    clearOpenWindow(this);
+    if (this.phase !== "open") this.batch?.remove(this);
   }
 
   private dismiss(): void {
     if (this.batch) {
-      this.batch.remove(this);
+      if (this.undoOutcome !== "running") this.batch.remove(this);
       return;
     }
     const dismiss = this.dismissToast;
@@ -580,18 +670,26 @@ class BatchUndoWindow implements UndoWindowHandle {
   private readonly windows = new Set<UndoWindow>();
   private dismissToast: DismissToast | null = null;
   private toastToken: object | null = null;
+  private timerStartedAt = 0;
+  private updateKey: object = {};
+  private partialFailure: string | undefined;
+  private readonly foldersLeftBehind: string[] = [];
+  private readonly lateDirectories: WorkspaceDirectoryLeftBehind[] = [];
 
   constructor(private readonly toast: ToastApi) {}
 
   add(window: UndoWindow): void {
     this.windows.add(window);
-    setLatest(this);
+    setLatest(this, this.toast);
     this.showToast();
   }
 
   remove(window: UndoWindow): void {
     if (!this.windows.delete(window)) return;
-    if (this.phase !== "open") return;
+    if (this.phase !== "open") {
+      if (this.windows.size === 0) this.clearLatest();
+      return;
+    }
     if (this.windows.size === 0) {
       this.close();
       this.dismiss();
@@ -600,15 +698,46 @@ class BatchUndoWindow implements UndoWindowHandle {
     }
   }
 
-  private showToast(message?: string): void {
+  recordDirectoryLeftBehind(directory: WorkspaceDirectoryLeftBehind): void {
+    if (this.phase === "undone") return;
+    if (!this.canJoin()) {
+      presentWorkspaceDirectoryLeftBehindNotice(this.toast, directory);
+      return;
+    }
+    this.foldersLeftBehind.push(formatDirectoryLeftBehindMessage(directory));
+    if (
+      WORKSPACE_ARCHIVE_UNDO_WINDOW_MS - (Date.now() - this.timerStartedAt) <
+      DIRECTORY_LEFT_BEHIND_TOAST_DURATION_MS
+    )
+      this.lateDirectories.push(directory);
+    this.showToast(this.partialFailure, false);
+  }
+
+  canJoin(): boolean {
+    return this.phase === "open" && activeWindowByHost.get(this.toast) === this;
+  }
+
+  private showToast(message = this.partialFailure, refreshTimer = true): void {
+    if (refreshTimer) {
+      this.timerStartedAt = Date.now();
+      this.updateKey = {};
+    }
     const token = {};
     this.toastToken = token;
+    message = [message, ...this.foldersLeftBehind].filter(Boolean).join("\n") || undefined;
+    let variant: ToastShowOptions["variant"] = "default";
+    if (this.partialFailure) variant = "error";
+    else if (this.foldersLeftBehind.length) variant = "warning";
     this.dismissToast = this.toast.show(
       <WorkspaceArchivedToast count={this.windows.size} message={message} onUndo={this.undo} />,
       {
-        variant: message ? "error" : "default",
+        variant,
         layout: "action",
-        durationMs: WORKSPACE_ARCHIVE_UNDO_WINDOW_MS,
+        durationMs: Math.max(
+          1,
+          WORKSPACE_ARCHIVE_UNDO_WINDOW_MS - (Date.now() - this.timerStartedAt),
+        ),
+        updateKey: this.updateKey,
         testID: "workspace-archived-toast",
         onDismiss: () => {
           if (this.toastToken === token) this.close();
@@ -618,26 +747,29 @@ class BatchUndoWindow implements UndoWindowHandle {
   }
 
   showPartialFailure(message: string): boolean {
-    if (this.phase !== "open" || latest !== this) return false;
-    this.showToast(message);
+    if (this.phase !== "open" || activeWindowByHost.get(this.toast) !== this) return false;
+    this.partialFailure = message;
+    this.showToast(message, false);
     return true;
   }
 
   private clearLatest(): void {
-    if (latest === this) setLatest(null);
+    clearOpenWindow(this);
   }
 
   private readonly close = (): void => {
     if (this.phase !== "open") return;
     this.phase = "closed";
-    this.clearLatest();
+    for (const directory of this.lateDirectories.splice(0))
+      presentDirectoryLeftBehindNotice(this.toast, directory, { defer: true });
+    unregisterToastHost(this);
     for (const window of this.windows) window.close();
   };
 
   readonly undo = (): boolean => {
     if (this.phase !== "open") return false;
     this.phase = "undone";
-    this.clearLatest();
+    unregisterToastHost(this);
     this.dismiss();
     for (const window of this.windows) window.undo();
     return true;
@@ -656,16 +788,32 @@ export interface WorkspaceArchiveBatchFailure {
   error: unknown;
 }
 
-export interface WorkspaceArchiveBatchResult {
+export interface WorkspaceArchiveBatch {
+  archiveMore: (
+    entries: readonly UndoableWorkspaceArchiveEntryInput[],
+  ) => Promise<WorkspaceArchiveBatchResult>;
+}
+
+export interface WorkspaceArchiveBatchResult extends WorkspaceArchiveBatch {
   failures: WorkspaceArchiveBatchFailure[];
   showPartialFailure: (message: string) => boolean;
 }
 
-export async function archiveWorkspacesWithUndo(input: {
+export function archiveWorkspacesWithUndo(input: {
   entries: readonly UndoableWorkspaceArchiveEntryInput[];
   toast: ToastApi;
 }): Promise<WorkspaceArchiveBatchResult> {
-  const batch = new BatchUndoWindow(input.toast);
+  return archiveInUndoWindow(input);
+}
+
+async function archiveInUndoWindow(
+  input: {
+    entries: readonly UndoableWorkspaceArchiveEntryInput[];
+    toast: ToastApi;
+  },
+  joining?: BatchUndoWindow,
+): Promise<WorkspaceArchiveBatchResult> {
+  const batch = joining?.canJoin() ? joining : new BatchUndoWindow(input.toast);
   const failures: WorkspaceArchiveBatchFailure[] = [];
   await Promise.all(
     input.entries.map(async (entry) => {
@@ -676,7 +824,11 @@ export async function archiveWorkspacesWithUndo(input: {
       }
     }),
   );
-  return { failures, showPartialFailure: (message) => batch.showPartialFailure(message) };
+  return {
+    failures,
+    showPartialFailure: (message) => batch.showPartialFailure(message),
+    archiveMore: (entries) => archiveInUndoWindow({ entries, toast: input.toast }, batch),
+  };
 }
 
 export function archiveWorkspaceWithUndo(input: UndoWindowInput): Promise<"archived" | "canceled"> {
@@ -723,23 +875,26 @@ async function archiveWorkspaceEntry(
     window.archiveFailed();
     throw error;
   }
-  if (outcome === "archived") {
+  if (outcome.status === "archived") {
     window.archiveFinished();
   } else {
     window.archiveCanceled();
   }
-  return window.phase === "undone" ? "canceled" : outcome;
+  if (outcome.status === "archived" && outcome.directoryLeftBehind && window.phase !== "undone") {
+    window.recordDirectoryLeftBehind(outcome.directoryLeftBehind);
+  }
+  return window.phase === "undone" ? "canceled" : outcome.status;
 }
 
 /** Undoes the latest open archive, or retries the oldest unresolved failed Undo. */
 export function undoLatestWorkspaceArchive(): boolean {
-  if (latest) {
-    return latest.undo();
-  }
+  if (latestShortcutOwner) return latestShortcutOwner.undo();
   const recovery = firstRetryableRecoveryOwner();
   return recovery ? recovery.retry() : false;
 }
 
-export function hasUndoableWorkspaceArchive(): boolean {
-  return latest !== null || firstRetryableRecoveryOwner() !== null;
+export function hasUndoableWorkspaceArchive(toast?: ToastApi): boolean {
+  return toast
+    ? activeWindowByHost.has(toast)
+    : latestShortcutOwner !== null || firstRetryableRecoveryOwner() !== null;
 }

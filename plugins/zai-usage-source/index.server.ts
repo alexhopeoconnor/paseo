@@ -7,6 +7,7 @@ export default function contribute(server: PluginServerContext) {
     id: "zai",
     label: "Z.ai",
     providers: ["opencode", "zai"],
+    locatorEnvKeys: ["OPENCODE_CONFIG_DIR", "OPENCODE_DB"],
     icon: "icon.svg",
     input: inputSchema,
     discover: (scope) => (scope.kind === "global" ? discover() : discoverSession(scope)),

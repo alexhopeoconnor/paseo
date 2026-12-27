@@ -1,3 +1,4 @@
+import { workspaceRef } from "@/workspace/ref";
 /**
  * @vitest-environment jsdom
  */
@@ -11,8 +12,7 @@ import { useWorkspaceLayoutStore, type SheetTab } from "@/stores/workspace-layou
 import { usePanelVisibility } from "./visibility";
 
 const pane: PaneContextValue = {
-  serverId: "server",
-  workspaceId: "workspace",
+  workspace: workspaceRef("server", "workspace"),
   host: "main",
   tabId: "plugin_tab",
   target: {

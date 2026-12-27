@@ -35,9 +35,11 @@ vi.mock("@/workspace/workspace-archive", async (importOriginal) => ({
   isWorkspaceListed,
 }));
 vi.mock("@/workspace/archive-undo", () => ({
+  presentWorkspaceDirectoryLeftBehindNotice: vi.fn(),
   archiveWorkspaceWithUndo,
   supportsWorkspaceArchiveUndo,
 }));
+vi.mock("@/workspace/archive-warnings", () => ({ supportsWorkspaceArchiveWarnings: () => false }));
 vi.mock("@/runtime/host-runtime", () => ({
   getHostRuntimeStore: () => ({ getClient }),
 }));
@@ -111,6 +113,16 @@ describe("useWorkspaceArchive", () => {
       diffStat: null,
       scripts: [],
     });
+    store.setProjects("server", [
+      {
+        projectId: "project-1",
+        projectKey: "project-1",
+        projectCustomName: null,
+        projectDisplayName: "Project",
+        projectRootPath: "/repo",
+        projectKind: "git",
+      },
+    ]);
     store.setWorkspaces("server", new Map([[workspace.id, workspace]]));
     archiveWorkspaceOptimistically.mockReset();
     archiveWorkspaceWithUndo.mockReset();
@@ -183,7 +195,9 @@ describe("useWorkspaceArchive", () => {
       const { rerender } = renderHook(() => useGlobalWorkspaceArchiveAction(), { wrapper });
 
       expect(shortcut.handle).toBeTypeOf("function");
-      act(() => expect(shortcut.handle?.()).toBeUndefined());
+      await act(async () => {
+        expect(shortcut.handle?.()).toBeUndefined();
+      });
       expect(archiveWorkspaceWithUndo).toHaveBeenCalledTimes(1);
       // Simulate the optimistic removal and its hook rerender, before RPC completion.
       shortcut.workspace = null;
@@ -218,9 +232,9 @@ describe("useWorkspaceArchive", () => {
   );
 
   it("hides while pending but redirects and purges only after archive confirmation", async () => {
-    let resolveArchive!: (outcome: "archived") => void;
+    let resolveArchive!: (outcome: { status: "archived" }) => void;
     archiveWorkspaceOptimistically.mockImplementation(
-      () => new Promise<"archived">((resolve) => (resolveArchive = resolve)),
+      () => new Promise<{ status: "archived" }>((resolve) => (resolveArchive = resolve)),
     );
     const onArchiveStarted = vi.fn();
     const onSetHiding = vi.fn();
@@ -240,13 +254,13 @@ describe("useWorkspaceArchive", () => {
       { wrapper },
     );
 
-    act(() => result.current.archive());
+    await act(async () => result.current.archive());
     expect(onSetHiding).toHaveBeenCalledWith(true);
     expect(onArchiveStarted).not.toHaveBeenCalled();
     expect(purgeWorkspace).not.toHaveBeenCalled();
 
     await act(async () => {
-      resolveArchive("archived");
+      resolveArchive({ status: "archived" });
       await Promise.resolve();
     });
     expect(onArchiveStarted).toHaveBeenCalledTimes(1);
@@ -280,7 +294,7 @@ describe("useWorkspaceArchive", () => {
       },
     );
 
-    act(() => result.current.archive());
+    await act(async () => result.current.archive());
     await act(async () => {
       rejectArchive(new Error("archive failed"));
       await Promise.resolve();
@@ -292,7 +306,7 @@ describe("useWorkspaceArchive", () => {
   });
 
   it("keeps the current route when a canceled archive restores the row", async () => {
-    archiveWorkspaceOptimistically.mockResolvedValue("canceled");
+    archiveWorkspaceOptimistically.mockResolvedValue({ status: "canceled" });
     isWorkspaceListed.mockReturnValue(true);
     selectWorkspace.mockReturnValue({
       serverId: "server",
@@ -347,7 +361,7 @@ describe("useWorkspaceArchive", () => {
       { wrapper },
     );
 
-    act(() => result.current.archive());
+    await act(async () => result.current.archive());
     expect(archiveWorkspaceWithUndo).toHaveBeenCalledTimes(1);
     expect(onArchiveStarted).not.toHaveBeenCalled();
 
@@ -361,9 +375,9 @@ describe("useWorkspaceArchive", () => {
   });
 
   it("passes the pre-hide route snapshot only after the archive settles with no listed row", async () => {
-    let resolveArchive!: (outcome: "archived") => void;
+    let resolveArchive!: (outcome: { status: "archived" }) => void;
     archiveWorkspaceOptimistically.mockImplementation(
-      () => new Promise<"archived">((resolve) => (resolveArchive = resolve)),
+      () => new Promise<{ status: "archived" }>((resolve) => (resolveArchive = resolve)),
     );
     const archivedWorkspaceSnapshot = {
       serverId: "server",
@@ -390,7 +404,7 @@ describe("useWorkspaceArchive", () => {
       { initialProps: { onArchiveStarted: initialOnArchiveStarted }, wrapper },
     );
 
-    act(() => result.current.archive());
+    await act(async () => result.current.archive());
     expect(initialOnArchiveStarted).not.toHaveBeenCalled();
     selectWorkspace.mockReturnValue({
       ...archivedWorkspaceSnapshot,
@@ -399,7 +413,7 @@ describe("useWorkspaceArchive", () => {
     rerender({ onArchiveStarted: latestOnArchiveStarted });
 
     await act(async () => {
-      resolveArchive("archived");
+      resolveArchive({ status: "archived" });
       await Promise.resolve();
     });
 
@@ -407,6 +421,48 @@ describe("useWorkspaceArchive", () => {
     expect(latestOnArchiveStarted).toHaveBeenCalledWith({
       serverId: "server",
       workspaceId: "workspace",
+      archivedWorkspaceSnapshot,
+    });
+  });
+
+  it("retains the captured projectless completion callback when hiding removes its target", async () => {
+    const completion = Promise.withResolvers<"archived">();
+    supportsWorkspaceArchiveUndo.mockReturnValue(true);
+    archiveWorkspaceWithUndo.mockReturnValue(completion.promise);
+    const archivedWorkspaceSnapshot = {
+      serverId: "server",
+      id: "workspace",
+      projectId: null,
+      projectRootPath: null,
+      projectDisplayName: null,
+      workspaceDirectory: "/scratch",
+    };
+    selectWorkspace.mockReturnValue(archivedWorkspaceSnapshot);
+    const onArchiveStarted = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ present }) =>
+        useWorkspaceArchive(
+          present
+            ? {
+                serverId: "server",
+                workspaceId: "workspace",
+                routeWorkspaceId: "alias",
+                workspaceKind: "directory",
+                workspaceDirectory: "/scratch",
+                name: "Scratch",
+                onArchiveStarted,
+              }
+            : null,
+        ),
+      { initialProps: { present: true }, wrapper },
+    );
+    await act(async () => result.current.archive());
+    rerender({ present: false });
+    await act(async () => completion.resolve("archived"));
+    expect(onArchiveStarted).toHaveBeenCalledExactlyOnceWith({
+      serverId: "server",
+      workspaceId: "workspace",
+      routeWorkspaceId: "alias",
       archivedWorkspaceSnapshot,
     });
   });
@@ -467,8 +523,8 @@ describe("useWorkspaceArchive", () => {
       { wrapper },
     );
     isWorkspaceListed.mockReturnValue(true);
-    act(() => result.current.archive());
-    act(() => result.current.archive());
+    await act(async () => result.current.archive());
+    await act(async () => result.current.archive());
     expect(resolve).toHaveLength(2);
     isWorkspaceListed.mockReturnValue(false);
     await act(async () => resolve[0]("canceled"));

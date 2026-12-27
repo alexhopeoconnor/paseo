@@ -6,9 +6,9 @@ import { resolveWorkspaceRouteId } from "@/utils/workspace-identity";
 export interface WorkspaceArchiveRedirectSnapshot {
   serverId: string;
   id: string;
-  projectId: string;
-  projectDisplayName: string;
-  projectRootPath: string;
+  projectId: string | null;
+  projectDisplayName: string | null;
+  projectRootPath: string | null;
   workspaceDirectory: string;
 }
 
@@ -50,10 +50,17 @@ export function buildWorkspaceArchiveRedirectRoute(input: {
       : null;
   const listedSourceDirectory = workspaceSourceDirectory(listedArchivedWorkspace);
   const snapshotSourceDirectory = workspaceSourceDirectory(matchingSnapshot);
-  const archivedWorkspace =
-    !listedSourceDirectory && snapshotSourceDirectory
-      ? matchingSnapshot
-      : (listedArchivedWorkspace ?? matchingSnapshot);
+  let archivedWorkspace = listedArchivedWorkspace ?? matchingSnapshot;
+  if (
+    listedArchivedWorkspace?.projectId !== null &&
+    !listedSourceDirectory &&
+    snapshotSourceDirectory
+  ) {
+    archivedWorkspace = matchingSnapshot;
+  }
+  if (archivedWorkspace?.projectId === null) {
+    return buildNewWorkspaceRoute({ serverId: input.serverId });
+  }
   const sourceDirectory = workspaceSourceDirectory(archivedWorkspace);
   if (!sourceDirectory || !archivedWorkspace) {
     return buildHostRootRoute(input.serverId);
@@ -62,7 +69,7 @@ export function buildWorkspaceArchiveRedirectRoute(input: {
   return buildNewWorkspaceRoute({
     serverId: input.serverId,
     sourceDirectory,
-    displayName: archivedWorkspace.projectDisplayName,
+    displayName: archivedWorkspace.projectDisplayName ?? undefined,
     projectId: archivedWorkspace.projectId,
   });
 }

@@ -302,3 +302,64 @@ describe("workspace bulk close helpers", () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("native archive convergence with confirmed layout settlement", () => {
+  it("retains confirmed agent success when the terminal RPC fails", async () => {
+    const cleaned: string[] = [];
+    const confirmed = vi.fn();
+    const result = await closeBulkWorkspaceTabs({
+      groups: classifyBulkClosableTabs([makeAgentTab("native"), makeTerminalTab("failed")]),
+      client: {
+        closeItems: vi.fn(async () => {
+          throw new Error("Terminal disconnected");
+        }),
+      },
+      archiveAgentBatch: async () => [
+        { agentId: "native", archivedAt: "2026-12-27T00:00:00.000Z" },
+      ],
+      closeTab: async (_tabId, action) => {
+        await action();
+      },
+      closeWorkspaceTabWithCleanup: ({ tabId }) => {
+        cleaned.push(tabId);
+      },
+      closeLayoutOnlyAgent: async () => {},
+      onConfirmedAgents: confirmed,
+      logLabel: "mixed native batch",
+    });
+    expect(cleaned).toEqual(["agent_native"]);
+    expect(confirmed).toHaveBeenCalledOnce();
+    expect(result.failedAgentIds).toEqual([]);
+    expect(result.failedTerminalIds).toEqual(["failed"]);
+    expect(result.error).toBeInstanceOf(Error);
+  });
+  it("removes only native batch confirmations and successful terminals", async () => {
+    const cleaned: string[] = [],
+      rpc = vi.fn(async () => ({
+        agents: [],
+        terminals: [{ terminalId: "terminal", success: true }],
+        requestId: "native-test",
+      }));
+    const result = await closeBulkWorkspaceTabs({
+      groups: classifyBulkClosableTabs([
+        makeAgentTab("ok"),
+        makeAgentTab("omitted"),
+        makeTerminalTab("terminal"),
+      ]),
+      client: { closeItems: rpc },
+      archiveAgentBatch: async () => [{ agentId: "ok", archivedAt: "2026-12-27T00:00:00.000Z" }],
+      closeTab: async (_tabId, action) => {
+        await action();
+      },
+      closeWorkspaceTabWithCleanup: ({ tabId }) => {
+        cleaned.push(tabId);
+      },
+      closeLayoutOnlyAgent: async () => {},
+      logLabel: "partial native batch",
+    });
+    expect(rpc).toHaveBeenCalledExactlyOnceWith({ agentIds: [], terminalIds: ["terminal"] });
+    expect(cleaned).toEqual(["agent_ok", "terminal_terminal"]);
+    expect(result.failedAgentIds).toEqual(["omitted"]);
+    expect(result.failedTerminalIds).toEqual([]);
+  });
+});

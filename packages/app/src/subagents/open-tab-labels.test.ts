@@ -296,6 +296,66 @@ describe("open agent tab labels", () => {
   });
 });
 
+describe("native open-tab label locks", () => {
+  it("holds the native lock until acknowledgement and forwards write rejection", async () => {
+    const acknowledgement = Promise.withResolvers<void>();
+    const client = {
+      clientId: "native-lock-client",
+      updateAgent: vi.fn(() => acknowledgement.promise),
+    };
+    const request = vi.fn(async (_name: string, write: () => Promise<void>) => await write());
+    vi.stubGlobal("navigator", { locks: { request } });
+    try {
+      const pending = writeAgentTabLabel({
+        client,
+        serverId: "host",
+        agentId: "child",
+        open: false,
+      });
+      let settled = false;
+      void pending.then(
+        () => {
+          settled = true;
+          return true;
+        },
+        () => {
+          settled = true;
+          return true;
+        },
+      );
+      await Promise.resolve();
+      expect(request).toHaveBeenCalledOnce();
+      expect(client.updateAgent).toHaveBeenCalledExactlyOnceWith("child", {
+        labels: { [getOpenAgentTabLabel(client.clientId)]: "false" },
+      });
+      expect(settled).toBe(false);
+      const failure = new Error("write was rejected");
+      const rejected = expect(pending).rejects.toBe(failure);
+      acknowledgement.reject(failure);
+      await rejected;
+      expect(client.updateAgent).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("preserves native lock failure without dispatching an unlocked fallback", async () => {
+    const failure = new Error("lock is unavailable");
+    const request = vi.fn().mockRejectedValue(failure);
+    const client = { clientId: "failed-native-lock-client", updateAgent: vi.fn(async () => {}) };
+    vi.stubGlobal("navigator", { locks: { request } });
+    try {
+      await expect(
+        writeAgentTabLabel({ client, serverId: "host", agentId: "child", open: true }),
+      ).rejects.toBe(failure);
+      expect(request).toHaveBeenCalledOnce();
+      expect(client.updateAgent).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("selectOpenTabAgents", () => {
   function stateWith(agents: Agent[]) {
     return {

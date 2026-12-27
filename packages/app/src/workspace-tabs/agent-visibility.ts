@@ -27,10 +27,10 @@ export function deriveWorkspaceAgentVisibility(input: {
   }
 
   const activeAgentIds = new Set<string>();
-  const autoOpenAgentIds = new Set<string>();
+  const autoOpenCandidates: Agent[] = [];
   const foreignAgentIds = new Set<string>();
   const openTabLabel = input.clientId ? getOpenAgentTabLabel(input.clientId) : undefined;
-  for (const agent of agentsByCreation(sessionAgents)) {
+  for (const agent of sessionAgents?.values() ?? []) {
     const ownerId = normalizeWorkspaceOpaqueId(agent.workspaceId);
     if (ownerId !== workspaceId) {
       if (ownerId) {
@@ -42,9 +42,15 @@ export function deriveWorkspaceAgentVisibility(input: {
       // A background agent stays active so a tab opened by id isn't pruned, but never auto-opens.
       activeAgentIds.add(agent.id);
       if (shouldAutoOpenAgent({ agent, sessionAgents, agentDetails, openTabLabel })) {
-        autoOpenAgentIds.add(agent.id);
+        autoOpenCandidates.push(agent);
       }
     }
+  }
+  // Tabs open in the order their agents were created, so a workspace's first agent stays first.
+  autoOpenCandidates.sort(compareAgentsByCreation);
+  const autoOpenAgentIds = new Set<string>();
+  for (const agent of autoOpenCandidates) {
+    autoOpenAgentIds.add(agent.id);
   }
   for (const agent of agentDetails?.values() ?? []) {
     if (sessionAgents?.has(agent.id)) {
@@ -58,11 +64,8 @@ export function deriveWorkspaceAgentVisibility(input: {
   return { activeAgentIds, autoOpenAgentIds, foreignAgentIds };
 }
 
-// Tabs open in the order their agents were created, so a workspace's first agent stays first.
-function agentsByCreation(agents: Map<string, Agent> | undefined): Agent[] {
-  return [...(agents?.values() ?? [])].sort(
-    (a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id),
-  );
+function compareAgentsByCreation(a: Agent, b: Agent): number {
+  return a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id);
 }
 
 function shouldAutoOpenAgent(input: {
@@ -131,6 +134,7 @@ export function buildWorkspaceTabSnapshot(input: {
   agentVisibility: WorkspaceAgentVisibility;
   agentsHydrated: boolean;
   terminalsHydrated: boolean;
+  terminalsSettled?: boolean;
   knownTerminalIds: Iterable<string>;
   standaloneTerminalIds: Iterable<string>;
   hasActivePendingTerminalCreate: boolean;
@@ -139,6 +143,7 @@ export function buildWorkspaceTabSnapshot(input: {
   return {
     agentsHydrated: input.agentsHydrated,
     terminalsHydrated: input.terminalsHydrated,
+    ...(input.terminalsSettled !== undefined ? { terminalsSettled: input.terminalsSettled } : {}),
     activeAgentIds: input.agentVisibility.activeAgentIds,
     autoOpenAgentIds: input.agentVisibility.autoOpenAgentIds,
     foreignAgentIds: input.agentVisibility.foreignAgentIds,

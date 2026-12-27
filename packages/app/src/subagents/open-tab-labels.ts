@@ -1,6 +1,18 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { getOpenAgentTabLabel } from "@getpaseo/protocol/agent-labels";
 import type { Agent } from "@/stores/session-store";
+import { resolveCloseAgentTabPolicy } from "./close-tab-policy";
+
+export function isSameWorkspaceSubagent(
+  agent: Agent | null | undefined,
+  getAgent: (agentId: string) => Agent | null | undefined,
+): agent is Agent {
+  if (!agent || agent.archivedAt != null || !agent.parentAgentId) {
+    return false;
+  }
+  const parentAgent = getAgent(agent.parentAgentId) ?? undefined;
+  return resolveCloseAgentTabPolicy(agent, parentAgent).kind === "layout-only";
+}
 
 /** One agent tab as the observation sees it, including a tab whose close is pending. */
 export interface ObservedAgentTab {
@@ -147,15 +159,17 @@ const writes = new Map<string, Promise<void>>();
 // An earlier failure does not prevent the next user action from recording its intent.
 // Same-origin pages can share a client identity. Hold the Web Lock through the daemon ACK.
 // The in-process queue covers native clients and browsers without Web Locks.
-export function writeAgentTabLabel(input: {
-  client: Pick<DaemonClient, "updateAgent" | "clientId">;
+export async function writeAgentTabLabel(input: {
+  client: Pick<DaemonClient, "updateAgent"> & Partial<Pick<DaemonClient, "clientId">>;
+  label?: string;
   serverId: string;
   agentId: string;
   open: boolean;
   isCurrent?: () => boolean | Promise<boolean>;
 }): Promise<void> {
   const { client, serverId, agentId, open } = input;
-  const label = getOpenAgentTabLabel(client.clientId);
+  const label = input.label ?? (client.clientId ? getOpenAgentTabLabel(client.clientId) : null);
+  if (!label) return Promise.reject(new Error("Client identity is not available"));
   const key = JSON.stringify([serverId, agentId, label]);
   const write = async () => {
     if (!input.isCurrent || (await input.isCurrent())) {
@@ -163,7 +177,7 @@ export function writeAgentTabLabel(input: {
     }
   };
   if (typeof navigator !== "undefined" && navigator.locks) {
-    return navigator.locks.request(`paseo:open-tab:${key}`, write);
+    return await navigator.locks.request(`paseo:open-tab:${key}`, write);
   }
   const previous = writes.get(key);
   const pending = previous ? previous.then(write, write) : write();

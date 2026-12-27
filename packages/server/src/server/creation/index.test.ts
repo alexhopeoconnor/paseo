@@ -1,6 +1,6 @@
 import pino from "pino";
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
@@ -356,4 +356,59 @@ test("observer failures are logged without failing creation", async () => {
       err: expect.objectContaining({ message: "delivery failed" }),
     }),
   );
+});
+
+test("workspace preparation refuses before any receipt or claim and is reused on replay", async () => {
+  const outer = await mkdtemp(join(tmpdir(), "creation-preparation-"));
+  directories.push(outer);
+  const directory = join(outer, "receipts");
+  let allowed = false;
+  let preparations = 0;
+  let provisions = 0;
+  let validations = 0;
+  const input: CreationInput = {
+    kind: "workspace",
+    key: "prepared-workspace",
+    request: { source: "original" },
+    workspaceId: workspace.id,
+    hasAgent: false,
+    hasPrompt: false,
+    exists: async () => false,
+    prepareWorkspace: async () => {
+      preparations += 1;
+      return {
+        type: "workspace.create.request",
+        requestId: "original",
+        source: { kind: "managed_directory" },
+      };
+    },
+    validatePreparedWorkspace: (prepared) => {
+      validations += 1;
+      expect(prepared.source.kind).toBe("managed_directory");
+      if (!allowed) throw new Error("Projectless workspaces require a newer client");
+    },
+    provision: async () => {
+      provisions += 1;
+      return { workspace };
+    },
+  };
+  const service = new CreationService(directory, silentLogger);
+  await expect(service.create(input)).rejects.toThrow(
+    "Projectless workspaces require a newer client",
+  );
+  await expect(stat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(provisions).toBe(0);
+  allowed = true;
+  expect((await service.create(input)).phase).toBe("completed");
+  const restarted = new CreationService(directory, silentLogger);
+  expect((await restarted.create(input)).phase).toBe("completed");
+  expect(preparations).toBe(2);
+  expect(provisions).toBe(1);
+  expect(validations).toBe(3);
+  allowed = false;
+  await expect(restarted.create(input)).rejects.toThrow(
+    "Projectless workspaces require a newer client",
+  );
+  expect(preparations).toBe(2);
+  expect(provisions).toBe(1);
 });

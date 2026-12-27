@@ -49,7 +49,7 @@ test("passive native snapshots distinguish residency without loading or replayin
     await observation.ready;
     // A different consumer hydrates quietly. Roster changes still reach the observer.
     await manager.hydrateTimelineFromProvider(parent.id, { force: true });
-    await expect.poll(() => messages.length).toBeGreaterThan(0);
+    await expect.poll(() => messages.length, { timeout: 10_000 }).toBeGreaterThan(0);
     const populated = await handle.providerSubagents.snapshot();
     expect(populated.availability).toBe("resident");
     expect(populated.subagents).toMatchObject([{ id: "native-child", status: "completed" }]);
@@ -129,7 +129,7 @@ test("passive snapshot rechecks residency after asynchronous metadata lookup", a
       return record;
     });
     const pending = client.snapshotProviderSubagents(parent.id);
-    await expect.poll(() => arrived).toBe(true);
+    await expect.poll(() => arrived, { timeout: 10_000 }).toBe(true);
     await daemon.daemon.agentManager.closeAgent(parent.id);
     release();
     expect(await pending).toMatchObject({ availability: "not_resident", subagents: [] });

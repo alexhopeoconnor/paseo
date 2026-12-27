@@ -1,6 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
+import { workspaceRef } from "@/workspace/ref";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import React, { useCallback, useMemo, useState, type ReactNode } from "react";
@@ -416,7 +417,7 @@ describe("useFileLink", () => {
             <AssistantFileLinkResolverProvider
               client={client}
               serverId="server-1"
-              workspaceId={workspaceId}
+              workspace={workspaceRef("server-1", workspaceId)}
               workspaceRoot="/Users/test/project"
               onOpenWorkspaceFile={openInWorkspace}
               toast={toast}

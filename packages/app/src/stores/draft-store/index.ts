@@ -105,6 +105,7 @@ interface DraftStoreActions {
   }) => DraftSubmissionSnapshot | null;
   hydrateDraftInput: (input: { draftKey: string }) => Promise<DraftInput | undefined>;
   saveDraftInput: (input: { draftKey: string; draft: DraftInput }) => void;
+  restoreDraftInputIfEmpty: (input: { draftKey: string; draft: DraftInput }) => boolean;
   /** Saves what `update` makes of the current input; an emptied input abandons the draft. */
   updateDraftInput: (input: {
     draftKey: string;
@@ -324,12 +325,12 @@ function serializedCandidateRawWrite<T>(operation: () => Promise<T>): Promise<T>
  * peers. The preserving storage's hydration/flush gates must stay outside this lock: holding
  * it while waiting for reference hydration lets an early save deadlock a bootstrap waiter.
  */
-function withCandidateDraftRawWriteLock<T>(operation: () => Promise<T>): Promise<T> {
+async function withCandidateDraftRawWriteLock<T>(operation: () => Promise<T>): Promise<T> {
   const locks =
     typeof navigator !== "undefined" && typeof navigator.locks?.request === "function"
       ? navigator.locks
       : null;
-  if (locks) return locks.request(CANDIDATE_DRAFT_RAW_WRITE_LOCK, operation);
+  if (locks) return await locks.request(CANDIDATE_DRAFT_RAW_WRITE_LOCK, operation);
   return serializedCandidateRawWrite(operation);
 }
 
@@ -1239,6 +1240,19 @@ export const useDraftStore = create<DraftStore>()(
           recordDraftHydrationMutation(draftKey, "updated");
           scheduleAttachmentGc();
         }
+      },
+
+      restoreDraftInputIfEmpty: ({ draftKey, draft }) => {
+        get().flushDraftText(draftKey);
+        const store = get();
+        const record = store.drafts[draftKey];
+        if (record?.lifecycle === "active") {
+          const current = toDraftInputIfReady(record);
+          if (!current || hasDraftContent(current)) return false;
+        }
+        if (!hasDraftContent(draft)) return false;
+        store.saveDraftInput({ draftKey, draft });
+        return true;
       },
 
       updateDraftInput: ({ draftKey, update }) => {

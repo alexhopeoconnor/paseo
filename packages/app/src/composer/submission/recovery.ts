@@ -1,6 +1,7 @@
 import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import type { ComposerAttachment } from "@/attachments/types";
 import type { StagedProviderSwitch } from "@/composer/provider-switch";
+import { ComposerSubmissionBlockedError } from "./admission";
 import {
   createSubmissionRecoveryOwnerKey,
   createSubmissionRecoveryReservation,
@@ -190,13 +191,31 @@ export async function retireUnwrittenSubmission(recovery: PreparedComposerSubmis
   });
 }
 
-export type ComposerSubmissionReviewResult = "none" | "needs-review" | "retired";
+export type ComposerSubmissionReviewResult =
+  | "none"
+  | "needs-review"
+  | "retired"
+  | "retained"
+  | "accepted";
 
 export async function markComposerSubmissionNeedsReview(input: {
   recovery: PreparedComposerSubmissionRecovery;
   error: unknown;
 }): Promise<ComposerSubmissionReviewResult> {
   if (!input.recovery.lease) return "none";
+  if (input.error instanceof ComposerSubmissionBlockedError) {
+    const result = await getSubmissionRecoveryStore().retainUnsent({
+      id: input.recovery.record.id,
+      expectedRevision: input.recovery.record.revision,
+      expectedClientMessageId: input.recovery.record.clientMessageId,
+      lease: input.recovery.lease,
+      errorMessage: input.error.message,
+      now: Date.now(),
+    });
+    if (result.status === "retained") return "retained";
+    if (result.status === "changed" && result.record.state === "settled") return "accepted";
+    return "none";
+  }
   if (input.error instanceof DaemonConnectionError && input.error.outcome === "not-written") {
     const result = await retireUnwrittenSubmission(input.recovery);
     return result?.status === "retired" ? "retired" : "none";
