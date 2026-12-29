@@ -70,7 +70,17 @@ function createClient(overrides: { rejection?: Error } = {}) {
     options: Parameters<ComposerSendClient["sendAgentMessage"]>[2];
   }> = [];
   const client: ComposerSendClient = {
+    isRelayed: false,
     getLastServerInfoMessage: () => ({ features: { uploadedImageAttachments: true } }),
+    async listAgentQueue() {
+      return { items: [] };
+    },
+    async switchAgentProvider() {
+      throw new Error("Unexpected provider switch");
+    },
+    async switchAgentProviderAndSendLegacy() {
+      throw new Error("Unexpected provider switch");
+    },
     async sendAgentMessage(_agentId, text, options) {
       calls.push({ text, options });
       if (overrides.rejection) throw overrides.rejection;

@@ -85,18 +85,10 @@ export class FakeClaude {
 
   async askPermission(
     toolName: string,
-    options: Omit<Parameters<CanUseTool>[2], "signal" | "requestId">,
+    options: Omit<Parameters<CanUseTool>[2], "signal">,
   ): ReturnType<CanUseTool> {
     if (!this.canUseTool) throw new Error("Claude has no permission callback");
-    return this.canUseTool(
-      toolName,
-      {},
-      {
-        signal: new AbortController().signal,
-        requestId: `fake-${options.toolUseID}`,
-        ...options,
-      },
-    );
+    return this.canUseTool(toolName, {}, { signal: new AbortController().signal, ...options });
   }
 
   async received(text: string): Promise<void> {

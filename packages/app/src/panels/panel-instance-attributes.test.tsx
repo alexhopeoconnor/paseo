@@ -3,7 +3,8 @@ import { workspaceRef } from "@/workspace/ref";
 import { type ReactNode } from "react";
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
-import { PaneProvider, type PaneContextValue } from "./pane-context";
+import { PaneProvider } from "./pane-context";
+import { testPane } from "@/test/pane";
 import {
   capturePanelInstanceAttributes,
   getPanelInstanceAttributes,
@@ -13,22 +14,13 @@ import {
 } from "./panel-instance-attributes";
 
 const publisherIdentity = { workspace: workspaceRef("server", "replacement"), tabId: "editor" };
-const noop = () => {};
-const publisherContext: PaneContextValue = {
+const publisherPane = testPane({
   ...publisherIdentity,
-  host: "main",
   target: { kind: "file", path: "notes.md" },
-  openTab: noop,
-  openPreferredTarget: noop,
-  closeCurrentTab: noop,
-  retargetCurrentTab: noop,
-  setCurrentTabState: noop,
-  openFileInWorkspace: noop,
-  openImportSheet: noop,
-};
+});
 
 function PublisherProvider({ children }: { children: ReactNode }) {
-  return <PaneProvider value={publisherContext}>{children}</PaneProvider>;
+  return <PaneProvider {...publisherPane}>{children}</PaneProvider>;
 }
 
 describe("panel instance attributes", () => {

@@ -80,6 +80,7 @@ interface CreateFlowState {
     errorMessage?: string;
     presentationToken?: string;
   }) => void;
+  dismissError: (input: { draftId: string }) => void;
   rekeyDraft: (input: { fromDraftId: string; toDraftId: string }) => void;
   clear: (input: { draftId: string }) => void;
   clearByAgent: (input: { serverId: string; agentId: string }) => void;
@@ -233,6 +234,19 @@ export const useCreateFlowStore = create<CreateFlowState>((set, get) => ({
         pendingByDraftId: {
           ...state.pendingByDraftId,
           [draftId]: { ...current, lifecycle, errorMessage },
+        },
+      };
+    }),
+  dismissError: ({ draftId }) =>
+    set((state) => {
+      const current = state.pendingByDraftId[draftId];
+      if (current?.errorMessage === undefined) {
+        return state;
+      }
+      return {
+        pendingByDraftId: {
+          ...state.pendingByDraftId,
+          [draftId]: { ...current, errorMessage: undefined },
         },
       };
     }),

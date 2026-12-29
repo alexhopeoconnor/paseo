@@ -1,103 +1,66 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { handleWebClipboardPasteEvent, type WebClipboardPasteEvent } from "./input";
+import { describe, expect, it, vi } from "vitest";
+import { handlePromptClipboardPaste, type WebClipboardPasteEvent } from "./input";
 
 vi.mock("@/contexts/toast-context", () => ({
   useToast: () => ({ show: vi.fn(), copied: vi.fn(), error: vi.fn() }),
 }));
 
-const mountedElements: HTMLElement[] = [];
-
-function dispatchPaste(input: {
-  textarea: HTMLTextAreaElement;
-  clipboardData: DataTransfer;
-  isConnected: boolean;
-  received: WebClipboardPasteEvent[];
-}): ClipboardEvent {
-  const event = new ClipboardEvent("paste", {
-    clipboardData: input.clipboardData,
-    bubbles: true,
-    cancelable: true,
-  });
-  input.textarea.addEventListener("paste", (nativeEvent) => {
-    handleWebClipboardPasteEvent({
-      event: nativeEvent as ClipboardEvent,
-      isConnected: input.isConnected,
-      disabled: false,
-      isDictating: false,
-      isRealtimeVoiceForCurrentAgent: false,
-      onWebPaste: (paste) => input.received.push(paste),
-    });
-  });
-  input.textarea.dispatchEvent(event);
-  return event;
-}
-
-afterEach(() => {
-  vi.restoreAllMocks();
-  for (const element of mountedElements.splice(0)) element.remove();
-});
-
 describe("MessageInput web clipboard surface", () => {
-  it("delivers an offline long-text paste to the local persistence owner", () => {
-    const textarea = document.createElement("textarea");
-    textarea.value = "before ";
-    textarea.setSelectionRange(7, 7);
-    document.body.appendChild(textarea);
-    mountedElements.push(textarea);
-    const clipboardData = new DataTransfer();
-    const pastedText = "😀".repeat(8_000);
-    clipboardData.setData("text/plain", pastedText);
-    clipboardData.setData("text/html", '<a href="https://example.com/ignored">ignored</a>');
+  it("delivers an offline long-text paste and the editor snapshot to the local persistence owner", () => {
     const received: WebClipboardPasteEvent[] = [];
-
-    const event = dispatchPaste({
-      textarea,
-      clipboardData,
+    const pastedText = "😀".repeat(8_000);
+    const result = handlePromptClipboardPaste({
+      paste: {
+        text: pastedText,
+        html: '<a href="https://example.com/ignored">ignored</a>',
+        files: [],
+      },
+      inputSnapshot: { text: "before ", selection: { start: 7, end: 7 } },
       isConnected: false,
-      received,
+      onWebPaste: (paste) => received.push(paste),
     });
-
-    expect(event.defaultPrevented).toBe(true);
+    expect(result).toBeNull();
     expect(received).toHaveLength(1);
     expect(received[0]).toMatchObject({
       isConnected: false,
-      paste: {
-        text: pastedText,
-        codePointCount: 8_000,
-        shouldCreatePastedTextAttachment: true,
-      },
+      paste: { text: pastedText, codePointCount: 8_000, shouldCreatePastedTextAttachment: true },
       inputSnapshot: { text: "before ", selection: { start: 7, end: 7 } },
     });
   });
 
-  it("keeps short linked HTML on the upstream rich-text branch", () => {
-    const textarea = document.createElement("textarea");
-    document.body.appendChild(textarea);
-    mountedElements.push(textarea);
-    const clipboardData = new DataTransfer();
-    clipboardData.setData("text/html", '<a href="https://example.com/ticket">external ticket</a>');
-    clipboardData.setData("text/plain", "external ticket");
+  it("keeps short linked HTML on the rich-text editor's undoable paste path", () => {
     const received: WebClipboardPasteEvent[] = [];
-    const insertText = vi
-      .spyOn(document, "execCommand")
-      .mockImplementation((_command, _showUi, value) => {
-        textarea.setRangeText(String(value));
-        return true;
-      });
-
-    const event = dispatchPaste({
-      textarea,
-      clipboardData,
+    const result = handlePromptClipboardPaste({
+      paste: {
+        text: "external ticket",
+        html: '<a href="https://example.com/ticket">external ticket</a>',
+        files: [],
+      },
+      inputSnapshot: { text: "", selection: { start: 0, end: 0 } },
       isConnected: true,
-      received,
+      onWebPaste: (paste) => received.push(paste),
     });
-
-    expect(event.defaultPrevented).toBe(true);
     expect(received).toEqual([]);
-    expect(insertText).toHaveBeenCalledWith(
-      "insertText",
-      false,
-      "[external ticket](https://example.com/ticket)",
-    );
+    expect(result).toBe("[external ticket](https://example.com/ticket)");
+  });
+
+  it("retains an item MIME hint and short text without duplicating the file", () => {
+    const file = new File(["image"], "unnamed", { type: "" });
+    const received: WebClipboardPasteEvent[] = [];
+    const result = handlePromptClipboardPaste({
+      paste: {
+        text: "caption",
+        html: null,
+        files: [
+          { kind: "blob", file, mimeType: "image/png" },
+          { kind: "blob", file, mimeType: "image/png" },
+        ],
+      },
+      inputSnapshot: { text: "", selection: { start: 0, end: 0 } },
+      isConnected: false,
+      onWebPaste: (paste) => received.push(paste),
+    });
+    expect(result).toBe("caption");
+    expect(received[0]?.paste.imageFiles).toEqual([{ file, mimeType: "image/png" }]);
   });
 });

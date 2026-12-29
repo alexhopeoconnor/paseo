@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page as browserPage, userEvent } from "vitest/browser";
 import { DaemonConnectionError, type DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import {
   AgentQueueCollection,
   type CollectionState,
@@ -18,12 +19,13 @@ const { flushDraftPersistStorageOrThrowMock } = vi.hoisted(() => ({
 const dictationTestState = vi.hoisted(() => ({
   isRecording: false,
   transcript: "",
-  onTranscript: null as ((text: string, meta: { requestId: string }) => void) | null,
+  onTranscript: null as ((text: string, meta: { autoSend: boolean }) => void) | null,
 }));
 const hostRuntimeTestState = vi.hoisted(() => ({
   client: null as unknown,
   isConnected: false,
   waitForArchive: null as (() => Promise<void>) | null,
+  acceptSnapshot: null as ((agent: unknown) => void) | null,
 }));
 
 vi.mock("@/contexts/toast-context", () => ({
@@ -63,12 +65,24 @@ vi.mock("@/stores/draft-store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/stores/draft-store")>()),
   flushDraftPersistStorageOrThrow: flushDraftPersistStorageOrThrowMock,
 }));
+vi.mock("@/composer/dictation-recipient", () => ({
+  DictationRecipient: ({
+    onTranscript,
+  }: {
+    onTranscript: (text: string, meta: { autoSend: boolean }) => void;
+  }) => {
+    React.useLayoutEffect(() => {
+      dictationTestState.onTranscript = onTranscript;
+      return () => {
+        dictationTestState.onTranscript = null;
+      };
+    }, [onTranscript]);
+    return null;
+  },
+}));
 vi.mock("@/hooks/use-dictation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/hooks/use-dictation")>()),
-  useDictation: (options: {
-    onTranscript: (text: string, meta: { requestId: string }) => void;
-  }) => {
-    dictationTestState.onTranscript = options.onTranscript;
+  useDictation: () => {
     return {
       isRecording: dictationTestState.isRecording,
       isRecordingActive: () => dictationTestState.isRecording,
@@ -77,12 +91,20 @@ vi.mock("@/hooks/use-dictation", async (importOriginal) => ({
       volume: 0,
       duration: 0,
       error: null,
-      status: dictationTestState.isRecording ? "recording" : "idle",
+      status: { kind: dictationTestState.isRecording ? "recording" : "idle" },
+      canSaveRecording: false,
+      startError: null,
+      clearStartError: () => undefined,
       startDictation: async () => undefined,
       cancelDictation: async () => undefined,
       confirmDictation: async () => {
-        options.onTranscript(dictationTestState.transcript, { requestId: "test-dictation" });
+        dictationTestState.onTranscript?.(dictationTestState.transcript, { autoSend: false });
       },
+      confirmDictationAndSend: async () => {
+        dictationTestState.onTranscript?.(dictationTestState.transcript, { autoSend: true });
+      },
+      retryDictation: () => undefined,
+      saveDictationRecording: async () => undefined,
       retryFailedDictation: async () => undefined,
       discardFailedDictation: () => undefined,
       reset: () => undefined,
@@ -92,23 +114,42 @@ vi.mock("@/hooks/use-dictation", async (importOriginal) => ({
 vi.mock("@/runtime/host-runtime", () => {
   const connectionStatuses = new Map();
   const hosts: never[] = [];
+  const runtime = {
+    accounts: { replace: () => undefined },
+    readCachedSyncRowSync: () => null,
+    readCachedSyncRow: async () => null,
+    tryAcceptAgentSnapshot: (_serverId: string, agent: unknown) => {
+      hostRuntimeTestState.acceptSnapshot?.(agent);
+      return agent;
+    },
+    beginAgentCancellation: () => "test-cancellation",
+    settleAgentCancellation: () => undefined,
+    whenAgentArchiveSettled: () => hostRuntimeTestState.waitForArchive?.() ?? Promise.resolve(),
+    getClient: () => {
+      const client = hostRuntimeTestState.client as Record<string, unknown> | null;
+      if (!client) return null;
+      // The host sync/queue store asks the runtime client for server info.
+      // Fixture clients only implement the send/upload surface they need.
+      return { getLastServerInfoMessage: () => null, ...client };
+    },
+    subscribe: (_serverId: string, _listener: () => void) => () => undefined,
+    fetchAgentTimeline: async () => {
+      throw new Error("Unexpected timeline fetch in submission fixture");
+    },
+  };
   return {
-    getHostRuntimeStore: () => ({
-      beginAgentCancellation: () => "test-cancellation",
-      settleAgentCancellation: () => undefined,
-      whenAgentArchiveSettled: () => hostRuntimeTestState.waitForArchive?.() ?? Promise.resolve(),
-      getClient: () => {
-        const client = hostRuntimeTestState.client as Record<string, unknown> | null;
-        if (!client) return null;
-        // The host sync/queue store asks the runtime client for server info.
-        // Fixture clients only implement the send/upload surface they need.
-        return { getLastServerInfoMessage: () => null, ...client };
-      },
-      subscribe: (_serverId: string, _listener: () => void) => () => undefined,
-      fetchAgentTimeline: async () => {
-        throw new Error("Unexpected timeline fetch in submission fixture");
-      },
-    }),
+    HostRuntimeStore: function HostRuntimeStore() {
+      throw new Error("Unexpected host runtime construction in fixture");
+    },
+    HostRuntimeStoreProvider: ({ children }: { children: React.ReactNode }) => children,
+    getHostRuntimeStore: () => runtime,
+    useHostRuntimeStore: () => runtime,
+    hasConfiguredLocalDaemonOverride: () => false,
+    isHostRuntimeDirectoryLoading: () => false,
+    useHostConfirmation: () => ({ pending: null, answer: () => undefined }),
+    useHostMutations: () => ({}),
+    useHostRegistryStatus: () => "ready",
+    useHostRemovalRevokesAccess: () => false,
     useHostRuntimeClient: () => hostRuntimeTestState.client,
     useHostRuntimeIsConnected: () => hostRuntimeTestState.isConnected,
     isHostRuntimeConnected: () => hostRuntimeTestState.isConnected,
@@ -117,13 +158,15 @@ vi.mock("@/runtime/host-runtime", () => {
     useHostRuntimeConnectionStatuses: () => connectionStatuses,
     useHostRuntimeSnapshot: () => null,
     useHostRuntimeLastError: () => null,
+    useHostRuntimeHelloRejection: () => null,
     useHostRuntimeIsDirectoryLoading: () => false,
     useHosts: () => hosts,
     useHostsOnFirstConnection: () => new Set<string>(),
     useHostRegistryLoaded: () => true,
   };
 });
-vi.mock("@/git/use-status-query", () => ({
+vi.mock("@/git/use-status-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/git/use-status-query")>()),
   useCheckoutStatusQuery: () => ({
     status: null,
     isLoading: false,
@@ -132,7 +175,8 @@ vi.mock("@/git/use-status-query", () => ({
     error: null,
   }),
 }));
-vi.mock("@/git/use-pr-status-query", () => ({
+vi.mock("@/git/use-pr-status-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/git/use-pr-status-query")>()),
   useCheckoutPrStatusQuery: () => ({
     status: null,
     githubFeaturesEnabled: true,
@@ -316,9 +360,17 @@ function makeAgentIdle(agentId: string): void {
     const agent = agents.get(agentId);
     if (!agent) throw new Error("Missing fixture agent");
     const next = new Map(agents);
-    next.set(agentId, { ...agent, turn: { phase: "idle", cancellationRequestId: null } });
+    next.set(agentId, {
+      ...agent,
+      status: "idle",
+      turn: { phase: "idle", cancellationRequestId: null },
+    });
     return next;
   });
+}
+
+function acceptFixtureAgent(agent: Agent): void {
+  useSessionStore.getState().setAgents("server", (agents) => new Map(agents).set(agent.id, agent));
 }
 
 function enableAgentMessageQueue(): void {
@@ -781,6 +833,7 @@ interface MountedComposer {
 }
 
 const mounted: MountedComposer[] = [];
+const DICTATION_TARGET = { key: "test-draft", sendsTo: "draft", open: null };
 
 function PersistedDraftComposer({
   agentId,
@@ -807,6 +860,7 @@ function PersistedDraftComposer({
   return (
     <Composer
       isPaneFocused
+      dictationTarget={DICTATION_TARGET}
       serverId="server"
       agentId={agentId}
       workspaceId="workspace"
@@ -900,6 +954,7 @@ function ControlledComposer({
     () => ({
       kind: "initial" as const,
       key: `${agentId}:initial`,
+      documentKey: agentId,
       text: source.textSource.getSnapshot(),
     }),
     [agentId, source],
@@ -931,6 +986,7 @@ function ControlledComposer({
   return (
     <Composer
       isPaneFocused
+      dictationTarget={DICTATION_TARGET}
       serverId="server"
       agentId={agentId}
       workspaceId="workspace"
@@ -1185,14 +1241,37 @@ function expectFrozenSubmissionCalls(
   }
 }
 
-async function queueWithKeyboard(textarea: HTMLTextAreaElement): Promise<void> {
+function expectNewerProviderChoice(
+  kind: "direct" | "queue" | "switch",
+  newerSwitch: {
+    provider: "claude";
+    model: string;
+    modeId: null;
+    thinkingOptionId: null;
+    providerOptions: object;
+  },
+  applyAgentConfig: unknown,
+): void {
+  if (kind === "switch") {
+    expect(applyAgentConfig).toHaveBeenCalledWith(
+      "agent-a",
+      { modelId: "newer-model" },
+      { expectedProvider: "claude" },
+    );
+    expect(captureStagedProviderSwitch("server", "agent-a")).toBeNull();
+  } else {
+    expect(captureStagedProviderSwitch("server", "agent-a")?.snapshot).toEqual(newerSwitch);
+  }
+}
+
+async function queueWithKeyboard(textarea: HTMLElement): Promise<void> {
   act(() => textarea.focus());
   await act(async () => {
     await userEvent.keyboard("{Control>}{Enter}{/Control}");
   });
 }
 
-async function sendWithKeyboard(textarea: HTMLTextAreaElement): Promise<void> {
+async function sendWithKeyboard(textarea: HTMLElement): Promise<void> {
   act(() => textarea.focus());
   await act(async () => {
     await userEvent.keyboard("{Enter}");
@@ -1223,8 +1302,8 @@ function dictationInsertAndSendButton(container: HTMLElement): HTMLElement {
 }
 
 function pasteFile(container: HTMLElement, file: File): ClipboardEvent {
-  const textarea = container.querySelector("textarea");
-  if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("composer textarea not found");
+  const textarea = container.querySelector<HTMLElement>("[data-prompt-editor]");
+  if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
   const clipboardData = new DataTransfer();
   clipboardData.items.add(file);
   const event = new ClipboardEvent("paste", {
@@ -1240,8 +1319,8 @@ function pasteFile(container: HTMLElement, file: File): ClipboardEvent {
 }
 
 function pasteText(container: HTMLElement, text: string): ClipboardEvent {
-  const textarea = container.querySelector("textarea");
-  if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("composer textarea not found");
+  const textarea = container.querySelector<HTMLElement>("[data-prompt-editor]");
+  if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
   const clipboardData = new DataTransfer();
   clipboardData.setData("text/plain", text);
   const event = new ClipboardEvent("paste", {
@@ -1254,15 +1333,45 @@ function pasteText(container: HTMLElement, text: string): ClipboardEvent {
   return event;
 }
 
-function replaceInputText(container: HTMLElement, text: string): void {
-  const textarea = container.querySelector("textarea");
-  if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("composer textarea not found");
-  const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-  if (!setValue) throw new Error("textarea value setter not found");
-  act(() => {
-    setValue.call(textarea, text);
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+function editorSelectionOffset(editor: HTMLElement, edge: "start" | "end"): number | null {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return null;
+  const selected = selection.getRangeAt(0);
+  const node = edge === "start" ? selected.startContainer : selected.endContainer;
+  const offset = edge === "start" ? selected.startOffset : selected.endOffset;
+  if (!editor.contains(node)) return null;
+  const preceding = document.createRange();
+  preceding.selectNodeContents(editor);
+  preceding.setEnd(node, offset);
+  return preceding.toString().length;
+}
+
+async function replaceInputText(container: HTMLElement, text: string): Promise<void> {
+  const editor = container.querySelector<HTMLElement>("[data-prompt-editor]");
+  if (!editor) throw new Error("composer editor not found");
+  await act(async () => {
+    if (editor.getAttribute("aria-readonly") === "true") {
+      await userEvent.click(editor);
+      await userEvent.keyboard(text);
+    } else {
+      await userEvent.fill(editor, text);
+    }
   });
+}
+
+/** Read the editor's source text, including paragraph breaks and token source text. */
+function readEditorText(container: HTMLElement): string | null {
+  const editor = container.querySelector<HTMLElement>("[data-prompt-editor]");
+  if (!editor) return null;
+  const textOf = (node: Node): string => {
+    if (node instanceof Element) {
+      const token = node.getAttribute("data-token-source");
+      if (token !== null) return token;
+    }
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+    return Array.from(node.childNodes, textOf).join("");
+  };
+  return Array.from(editor.children, textOf).join("\n");
 }
 
 beforeEach(() => {
@@ -1277,6 +1386,7 @@ beforeEach(() => {
   hostRuntimeTestState.client = null;
   hostRuntimeTestState.isConnected = false;
   hostRuntimeTestState.waitForArchive = null;
+  hostRuntimeTestState.acceptSnapshot = null;
   useStagedProviderSwitchStore.getState().clearForServer("server");
   useDraftStore.setState({
     drafts: {},
@@ -1321,6 +1431,101 @@ afterEach(async ({ task }) => {
 });
 
 describe("Composer submission lifecycle", () => {
+  it.each(["blocked", "callback", "disconnected", "send-timeout"] as const)(
+    "retains the switched provider and a review-only occurrence after %s",
+    async (failure) => {
+      const recoveryStore = createRecoveryStore({ putGate: Promise.resolve(), onPut: () => {} });
+      __setSubmissionRecoveryStoreForTests(recoveryStore);
+      makeAgentRunning("agent-a");
+      makeAgentIdle("agent-a");
+      enableAgentMessageQueue();
+      const original = createRunningAgent("agent-a");
+      const switched = {
+        ...original,
+        provider: "claude",
+        status: "idle",
+        turn: { phase: "idle", cancellationRequestId: null },
+        createdAt: new Date(0).toISOString(),
+        updatedAt: new Date(0).toISOString(),
+      } as unknown as AgentSnapshotPayload;
+      const observed = vi.fn((value: unknown) => {
+        const agent = value as Agent;
+        acceptFixtureAgent(agent);
+        if (failure === "callback") throw new Error("settlement callback failed");
+      });
+      hostRuntimeTestState.acceptSnapshot = observed;
+      const gate = createDeferred<{ agent: AgentSnapshotPayload }>();
+      const switchAgentProvider = vi.fn(async () => await gate.promise);
+      const sendAgentMessage = vi.fn(async () => {
+        if (failure === "disconnected") {
+          throw new DaemonConnectionError("disconnected", "DAEMON_CONNECTION_LOST", {
+            outcome: "not-written",
+          });
+        }
+        if (failure === "send-timeout") {
+          throw new DaemonConnectionError("timeout", "DAEMON_REQUEST_TIMEOUT", {
+            outcome: "unknown",
+          });
+        }
+      });
+      hostRuntimeTestState.client = {
+        getLastServerInfoMessage: () => ({ features: { imperativeProviderSwitch: true } }),
+        listAgentQueue: async () => ({ items: [] }),
+        switchAgentProvider,
+        sendAgentMessage,
+      };
+      hostRuntimeTestState.isConnected = true;
+      useStagedProviderSwitchStore.getState().stage("server", "agent-a", {
+        provider: "claude",
+        model: null,
+        modeId: null,
+        thinkingOptionId: null,
+        providerOptions: {},
+      });
+      const draftKey = `test:switch-review:${failure}`;
+      const text = "retain this switched-provider prompt";
+      useDraftStore.getState().saveDraftInput({ draftKey, draft: { text, attachments: [] } });
+      const composer = mountComposer();
+      const render = (blocked: boolean) =>
+        composer.render({
+          agentId: "agent-a",
+          persistedDraftKey: draftKey,
+          source: createTextSource(""),
+          onSubmit: vi.fn(),
+          runtimeSubmit: true,
+          isSubmitBlocked: blocked,
+        });
+      render(false);
+      await waitForReact(
+        () =>
+          composer.container
+            .querySelector('[data-testid="composer-root"]')
+            ?.getAttribute("data-submission-recovery-state") === "ready",
+      );
+      act(() => submitButton(composer.container).click());
+      await waitForReact(() => switchAgentProvider.mock.calls.length === 1);
+      const record = (await recoveryStore.list())[0]!;
+      if (failure === "blocked") render(true);
+      await act(async () => gate.resolve({ agent: switched }));
+      await waitForRecoveryState(recoveryStore, record.id, "needs_review");
+      expect(observed).toHaveBeenCalledOnce();
+      expect(useSessionStore.getState().sessions.server?.agents.get("agent-a")?.provider).toBe(
+        "claude",
+      );
+      expect(sendAgentMessage).toHaveBeenCalledTimes(
+        failure === "disconnected" || failure === "send-timeout" ? 1 : 0,
+      );
+      expect(await recoveryStore.get(record.id)).toMatchObject({
+        clientMessageId: record.clientMessageId,
+        originalDraft: { text },
+        state: "needs_review",
+        errorMessage: expect.stringContaining(
+          failure === "send-timeout" ? "outcome is unknown" : "prompt was not sent",
+        ),
+      });
+    },
+  );
+
   it.each(["button", "enter", "queue"] as const)(
     "keeps the draft editable without admitting a submission while rewind is blocked (%s)",
     async (trigger) => {
@@ -1350,11 +1555,10 @@ describe("Composer submission lifecycle", () => {
             .querySelector('[data-testid="composer-root"]')
             ?.getAttribute("data-submission-recovery-state") === "ready",
       );
-      replaceInputText(composer.container, "editable while rewind is blocked");
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
-      expect(textarea.disabled).toBe(false);
+      await replaceInputText(composer.container, "editable while rewind is blocked");
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
+      expect(textarea.getAttribute("aria-readonly")).not.toBe("true");
       if (trigger === "enter") await sendWithKeyboard(textarea);
       else if (trigger === "queue") await queueWithKeyboard(textarea);
       else act(() => submitButton(composer.container).click());
@@ -1426,7 +1630,14 @@ describe("Composer submission lifecycle", () => {
       __setSubmissionRecoveryStoreForTests(recoveryStore);
       const sendAgentMessage = vi.fn(async () => undefined);
       const switchAgentProvider = vi.fn(async () => ({}));
-      const client = { sendAgentMessage, switchAgentProvider };
+      const applyAgentConfig = vi.fn(async () => undefined);
+      const client = {
+        sendAgentMessage,
+        switchAgentProvider,
+        applyAgentConfig,
+        switchAgentProviderAndSendLegacy: switchAgentProvider,
+        getLastServerInfoMessage: () => ({ features: { providerSwitching: true } }),
+      };
       hostRuntimeTestState.client = client;
       hostRuntimeTestState.isConnected = true;
       hostRuntimeTestState.waitForArchive = async () => {
@@ -1474,9 +1685,8 @@ describe("Composer submission lifecycle", () => {
             ?.getAttribute("data-submission-recovery-state") === "ready",
       );
       if (kind === "queue") {
-        const textarea = composer.container.querySelector("textarea");
-        if (!(textarea instanceof HTMLTextAreaElement))
-          throw new Error("composer textarea not found");
+        const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+        if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
         await queueWithKeyboard(textarea);
       } else act(() => submitButton(composer.container).click());
       await waitForReact(() => entered.mock.calls.length === 1);
@@ -1504,9 +1714,15 @@ describe("Composer submission lifecycle", () => {
           onSubmit: vi.fn(),
           runtimeSubmit: true,
         });
-        await waitForReact(() => next.container.querySelector("textarea") !== null);
-        expect(next.container.querySelector("textarea")?.disabled).toBe(false);
-        replaceInputText(next.container, "newer draft D");
+        await waitForReact(
+          () => next.container.querySelector<HTMLElement>("[data-prompt-editor]") !== null,
+        );
+        expect(
+          next.container
+            .querySelector<HTMLElement>("[data-prompt-editor]")
+            ?.getAttribute("aria-readonly"),
+        ).not.toBe("true");
+        await replaceInputText(next.container, "newer draft D");
         act(() => useDraftStore.getState().flushDraftText(draftKey));
         expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe("newer draft D");
         act(() => useStagedProviderSwitchStore.getState().stage("server", "agent-a", newerSwitch));
@@ -1545,7 +1761,9 @@ describe("Composer submission lifecycle", () => {
           isSubmitBlocked: true,
         });
         await waitForReact(
-          () => fresh.container.querySelector("textarea")?.value === "frozen request A",
+          () =>
+            fresh.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent ===
+            "frozen request A",
         );
         expect(sendAgentMessage).not.toHaveBeenCalled();
         expect(switchAgentProvider).not.toHaveBeenCalled();
@@ -1558,7 +1776,9 @@ describe("Composer submission lifecycle", () => {
         );
         if (scenario === "newer-draft") {
           expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe("newer draft D");
-          expect(captureStagedProviderSwitch("server", "agent-a")?.snapshot).toEqual(newerSwitch);
+          // Upstream applies a newer setting for the provider that just
+          // became live, rather than leaving a redundant switch staged.
+          expectNewerProviderChoice(kind, newerSwitch, applyAgentConfig);
         } else
           expect(useDraftStore.getState().getDraftInput(`${draftKey}:other`)?.text).toBe(
             "other target D",
@@ -1640,7 +1860,7 @@ describe("Composer submission lifecycle", () => {
         providerOptions: { reasoning: "new" },
       };
       if (nextText) {
-        replaceInputText(composer.container, nextText);
+        await replaceInputText(composer.container, nextText);
         act(() => useDraftStore.getState().flushDraftText(draftKey));
       }
       if (attachment) {
@@ -1693,7 +1913,9 @@ describe("Composer submission lifecycle", () => {
         },
         submission: { providerSwitch: { provider: "claude", model: "Q-model" } },
       });
-      expect(fresh.container.querySelector("textarea")?.value).toBe(nextText);
+      expect(fresh.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent).toBe(
+        nextText,
+      );
       expect(onSubmit).not.toHaveBeenCalled();
       expect(queue.withdrawAgentQueueItem).toHaveBeenCalledTimes(1);
     },
@@ -1745,7 +1967,11 @@ describe("Composer submission lifecycle", () => {
     });
     await waitForReact(() => queue.withdrawAgentQueueItem.mock.calls.length === 2);
     await act(async () => queue.acknowledge());
-    await waitForReact(() => first.container.querySelector("textarea")?.value === "parallel Q");
+    await waitForReact(
+      () =>
+        first.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent ===
+        "parallel Q",
+    );
     await settleReact();
     const records = await recoveryStore.list();
     const active = records.filter((record) => record.state !== "retired");
@@ -1832,17 +2058,21 @@ describe("Composer submission lifecycle", () => {
         act(() => useDraftStore.setState({ drafts: JSON.parse(savedDrafts) }));
       }
       const next = render();
-      await waitForReact(() => next.container.querySelector("textarea")?.value === "");
+      await waitForReact(
+        () => next.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent === "",
+      );
       expect(onSubmit).not.toHaveBeenCalled();
       await act(async () => queue.acknowledge());
       if (dispatchWins) {
         await settleReact();
-        expect(next.container.querySelector("textarea")?.value).toBe("");
+        expect(next.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent).toBe(
+          "",
+        );
         expect(useDraftStore.getState().getDraftInput(draftKey)?.attachments).toEqual([]);
         expect(captureStagedProviderSwitch("server", "agent-a")).toBeNull();
         expect(next.container.textContent).toContain(text.trim());
       } else {
-        await waitForReact(() => next.container.querySelector("textarea")?.value === text);
+        await waitForReact(() => readEditorText(next.container) === text);
         expect(useDraftStore.getState().getDraftInput(draftKey)?.attachments).toEqual([
           { kind: "agent_attachment", attachment },
         ]);
@@ -1853,7 +2083,7 @@ describe("Composer submission lifecycle", () => {
         disposeComposer(next);
         act(() => useDraftStore.setState({ drafts: JSON.parse(restored) }));
         const reopened = render();
-        await waitForReact(() => reopened.container.querySelector("textarea")?.value === text);
+        await waitForReact(() => readEditorText(reopened.container) === text);
         expect(useDraftStore.getState().getDraftInput(draftKey)?.attachments).toEqual([
           { kind: "agent_attachment", attachment },
         ]);
@@ -1894,9 +2124,8 @@ describe("Composer submission lifecycle", () => {
     try {
       composer.render({ agentId: "agent-a", source, onSubmit });
       await settleReact();
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
 
       // This is the keyboard route used by Ctrl/Cmd+Enter while a turn runs.
       // The durable put is intentionally held so a premature input clear would
@@ -1905,7 +2134,7 @@ describe("Composer submission lifecycle", () => {
       await waitForReact(() => records.length === 1);
       expect(records[0]?.submission.providerSwitch).toEqual(stagedProviderSwitch);
       expect(source.textSource.getSnapshot()).toBe("queue after durable reservation");
-      expect(textarea.value).toBe("queue after durable reservation");
+      expect(textarea.textContent).toBe("queue after durable reservation");
       expect(sendAgentMessage).not.toHaveBeenCalled();
 
       await act(async () => reservation.resolve());
@@ -1914,9 +2143,10 @@ describe("Composer submission lifecycle", () => {
         messageId: records[0]?.clientMessageId,
         activeTurnBehavior: "queue",
         attachments: [],
+        providerSwitch: stagedProviderSwitch,
       });
       expect(source.textSource.getSnapshot()).toBe("");
-      expect(textarea.value).toBe("");
+      expect(textarea.textContent).toBe("");
       await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({
         state: "settled",
         acceptedAt: expect.any(Number),
@@ -1949,16 +2179,16 @@ describe("Composer submission lifecycle", () => {
     const newer = { ...original, model: "claude-opus-4-5" };
     useStagedProviderSwitchStore.getState().stage("server", "agent-a", original);
     const switchAgentProvider = vi.fn(async () => ({}));
-    hostRuntimeTestState.client = { sendAgentMessage: vi.fn(), switchAgentProvider };
+    const sendAgentMessage = vi.fn(async () => undefined);
+    hostRuntimeTestState.client = { sendAgentMessage, switchAgentProvider };
     hostRuntimeTestState.isConnected = true;
     const source = createTextSource("captured provider choice");
     const composer = mountComposer();
     try {
       composer.render({ agentId: "agent-a", source, onSubmit: vi.fn() });
       await settleReact();
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
       await queueWithKeyboard(textarea);
       await waitForReact(() => records.length === 1);
       expect(records[0]?.submission.providerSwitch).toEqual(original);
@@ -1966,15 +2196,17 @@ describe("Composer submission lifecycle", () => {
         useStagedProviderSwitchStore.getState().stage("server", "agent-a", newer);
       });
       await act(async () => reservation.resolve());
-      await waitForReact(() => switchAgentProvider.mock.calls.length === 1);
-      expect(switchAgentProvider).toHaveBeenCalledWith(
+      await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
+      expect(sendAgentMessage).toHaveBeenCalledWith(
         "agent-a",
+        "captured provider choice",
         expect.objectContaining({
-          provider: original.provider,
-          model: original.model,
+          providerSwitch: original,
+          activeTurnBehavior: "queue",
           messageId: records[0]?.clientMessageId,
         }),
       );
+      expect(switchAgentProvider).not.toHaveBeenCalled();
       expect(captureStagedProviderSwitch("server", "agent-a")?.snapshot).toEqual(newer);
     } finally {
       useStagedProviderSwitchStore.getState().clear("server", "agent-a");
@@ -2022,11 +2254,10 @@ describe("Composer submission lifecycle", () => {
       await waitForReact(() => records.length === 1);
 
       const queuedText = `${initialText} ${transcript}`;
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
       expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(queuedText);
-      expect(textarea.value).toBe(queuedText);
+      expect(textarea.textContent).toBe(queuedText);
       expect(sendAgentMessage).not.toHaveBeenCalled();
 
       await act(async () => reservation.resolve());
@@ -2041,7 +2272,7 @@ describe("Composer submission lifecycle", () => {
         expect.objectContaining({ lifecycle: "sent", input: { text: "", attachments: [] } }),
       );
       expect(useDraftStore.getState().getDraftInput(draftKey)).toBeUndefined();
-      expect(textarea.value).toBe("");
+      expect(textarea.textContent).toBe("");
       await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({
         state: "settled",
         acceptedAt: expect.any(Number),
@@ -2093,12 +2324,12 @@ describe("Composer submission lifecycle", () => {
       });
       await waitForReact(() => records.length === 1);
 
-      const heldTextarea = composer.container.querySelector("textarea");
-      if (!(heldTextarea instanceof HTMLTextAreaElement)) {
-        throw new Error("composer textarea not found");
+      const heldTextarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(heldTextarea instanceof HTMLElement)) {
+        throw new Error("composer editor not found");
       }
       expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(queuedText);
-      expect(heldTextarea.value).toBe(queuedText);
+      expect(heldTextarea.textContent).toBe(queuedText);
       expect(sendAgentMessage).not.toHaveBeenCalled();
 
       await act(async () =>
@@ -2111,11 +2342,10 @@ describe("Composer submission lifecycle", () => {
             ?.textContent?.includes("dictation queue reservation unavailable") ?? false,
       );
 
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
       expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(queuedText);
-      expect(textarea.value).toBe(queuedText);
+      expect(textarea.textContent).toBe(queuedText);
       expect(sendAgentMessage).not.toHaveBeenCalled();
       expect(onSubmit).not.toHaveBeenCalled();
     } finally {
@@ -2145,9 +2375,8 @@ describe("Composer submission lifecycle", () => {
     try {
       composer.render({ agentId: "agent-a", source, onSubmit });
       await settleReact();
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
       await queueWithKeyboard(textarea);
 
       await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
@@ -2194,10 +2423,12 @@ describe("Composer submission lifecycle", () => {
       onSubmit,
     });
     await waitForReact(
-      () => composer.container.querySelector("textarea")?.value === "retry this pre-write message",
+      () =>
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent ===
+        "retry this pre-write message",
     );
-    const textarea = composer.container.querySelector("textarea");
-    if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("composer textarea not found");
+    const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+    if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
     act(() => textarea.focus());
     await queueWithKeyboard(textarea);
     await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
@@ -2346,9 +2577,8 @@ describe("Composer submission lifecycle", () => {
     try {
       composer.render({ agentId: "agent-a", source, onSubmit });
       await settleReact();
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
       act(() => {
         textarea.dispatchEvent(
           new KeyboardEvent("keydown", {
@@ -2359,19 +2589,14 @@ describe("Composer submission lifecycle", () => {
         );
       });
 
-      await waitForReact(() => switchAgentProvider.mock.calls.length === 1);
-      expect(switchAgentProvider).toHaveBeenCalledWith("agent-a", {
-        provider: stagedProviderSwitch.provider,
-        model: stagedProviderSwitch.model,
-        modeId: stagedProviderSwitch.modeId,
-        thinkingOptionId: stagedProviderSwitch.thinkingOptionId,
-        providerOptions: stagedProviderSwitch.providerOptions,
-        text: "queue the staged switch",
-        messageId: expect.any(String),
+      await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
+      expect(sendAgentMessage).toHaveBeenCalledWith("agent-a", "queue the staged switch", {
+        providerSwitch: stagedProviderSwitch,
+        messageId: records[0]?.clientMessageId,
         activeTurnBehavior: "queue",
         attachments: [],
       });
-      expect(sendAgentMessage).not.toHaveBeenCalled();
+      expect(switchAgentProvider).not.toHaveBeenCalled();
       await expect(recoveryStore.get(records[0]!.id)).resolves.toMatchObject({
         state: "settled",
         submission: { providerSwitch: stagedProviderSwitch },
@@ -2406,8 +2631,8 @@ describe("Composer submission lifecycle", () => {
     const first = mountComposer();
     const second = mountComposer();
     const submit = async (container: HTMLElement) => {
-      const textarea = container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("composer textarea missing");
+      const textarea = container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor missing");
       await queueWithKeyboard(textarea);
     };
     first.render({ agentId: "agent-a", source: firstSource, onSubmit: async () => undefined });
@@ -2485,7 +2710,7 @@ describe("Composer submission lifecycle", () => {
     expect(error.getBoundingClientRect().height).toBeGreaterThan(24);
     expect(
       composer.container
-        .querySelector('[data-testid="composer-failed-file-attachment"]')
+        .querySelector('[data-testid="composer-failed-file-attachment"] button')
         ?.getAttribute("aria-label"),
     ).toBe(`Retry ${fileName}: ${message}`);
   });
@@ -2577,7 +2802,7 @@ describe("Composer submission lifecycle", () => {
       composer.container.querySelectorAll('[data-testid="composer-pasted-text-attachment-pill"]'),
     ).toHaveLength(0);
 
-    replaceInputText(composer.container, "second message");
+    await replaceInputText(composer.container, "second message");
     await settleReact();
     act(() => submitButton(composer.container).click());
     await waitForReact(() => onSubmit.mock.calls.length === 2);
@@ -2667,11 +2892,10 @@ describe("Composer submission lifecycle", () => {
         { kind: "user_message", text: "show before durable reservation" },
       ]);
       expect(source.textSource.getSnapshot()).toBe("show before durable reservation");
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
-      expect(textarea.value).toBe("");
-      expect(textarea.readOnly).toBe(true);
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
+      expect(textarea.textContent).toBe("");
+      expect(textarea.getAttribute("aria-readonly")).toBe("true");
       expect(submitButton(composer.container).querySelector('[role="progressbar"]')).not.toBeNull();
       await waitForStreamPaint();
       expect(composer.container.querySelector('[aria-label="Stop agent"]')).toBeNull();
@@ -2686,7 +2910,7 @@ describe("Composer submission lifecycle", () => {
       });
 
       expect(source.textSource.getSnapshot()).toBe("show before durable reservation");
-      expect(textarea.value).toBe("show before durable reservation");
+      expect(textarea.textContent).toBe("show before durable reservation");
       expect(
         useSessionStore.getState().sessions.server?.agentStreamTail.get("agent-a") ?? [],
       ).toEqual([]);
@@ -2846,10 +3070,9 @@ describe("Composer submission lifecycle", () => {
       // CAS has. The native surface must clear without going through the
       // public source-lock callback.
       expect(source.textSource.getSnapshot()).toBe("controlled source publishes later");
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
-      expect(textarea.value).toBe("");
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
+      expect(textarea.textContent).toBe("");
 
       act(() => delayedSource.publish());
       await act(async () => submitted.resolve());
@@ -2877,9 +3100,9 @@ describe("Composer submission lifecycle", () => {
     await waitForReact(() => onSubmit.mock.calls.length === 1);
 
     expect(source.textSource.getSnapshot()).toBe("");
-    const textarea = composer.container.querySelector("textarea");
-    if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("composer textarea not found");
-    expect(textarea.value).toBe("");
+    const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+    if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
+    expect(textarea.textContent).toBe("");
 
     await act(async () => submitted.resolve());
   });
@@ -2888,9 +3111,9 @@ describe("Composer submission lifecycle", () => {
     const source = createTextSource("B outgoing source");
     const publish = source.set;
     let nativeTextWhenOwnerPublishedC: string | undefined;
-    let nativeInput: HTMLTextAreaElement | null = null;
+    let nativeInput: HTMLElement | null = null;
     source.set = (text) => {
-      if (text === "") nativeTextWhenOwnerPublishedC = nativeInput?.value;
+      if (text === "") nativeTextWhenOwnerPublishedC = nativeInput?.textContent ?? undefined;
       publish(text === "" ? "C newer controlled source" : text);
     };
     const submitted = createDeferred<void>();
@@ -2902,8 +3125,8 @@ describe("Composer submission lifecycle", () => {
 
     composer.render({ agentId: "agent-a", source, onSubmit });
     await settleReact();
-    const textarea = composer.container.querySelector("textarea");
-    if (!(textarea instanceof HTMLTextAreaElement)) throw new Error("composer textarea not found");
+    const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+    if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
     nativeInput = textarea;
     act(() => submitButton(composer.container).click());
     await waitForReact(() => onSubmit.mock.calls.length === 1);
@@ -2913,7 +3136,7 @@ describe("Composer submission lifecycle", () => {
     // The old B executor may not clear C. A subsequent controlled-source
     // render must instead reconcile the DOM-owned input to C; otherwise the
     // logical next draft and native surface would remain split indefinitely.
-    await waitForReact(() => textarea.value === "C newer controlled source");
+    await waitForReact(() => textarea.textContent === "C newer controlled source");
     expect(nativeTextWhenOwnerPublishedC).toBe("B outgoing source");
 
     await act(async () => submitted.resolve());
@@ -3201,12 +3424,11 @@ describe("Composer submission lifecycle", () => {
       );
       expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBe(record.id);
       expect(await recoveryStore.get(record.id)).toMatchObject({ state: "needs_review" });
-      const textarea = composer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
-      expect(textarea.value).toBe("B source remains reviewable");
-      expect(textarea.selectionStart).toBe("B source remains reviewable".length);
-      expect(textarea.selectionEnd).toBe("B source remains reviewable".length);
+      const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
+      expect(textarea.textContent).toBe("B source remains reviewable");
+      expect(editorSelectionOffset(textarea, "start")).toBe("B source remains reviewable".length);
+      expect(editorSelectionOffset(textarea, "end")).toBe("B source remains reviewable".length);
       expect(
         useSessionStore.getState().sessions.server?.agentStreamTail.get("agent-a"),
       ).toMatchObject([{ id: "canonical-a", text: "A canonical message" }]);
@@ -3235,6 +3457,7 @@ describe("Composer submission lifecycle", () => {
     __setSubmissionRecoveryStoreForTests(recoveryStore);
     const draftKey = "test:canonical-promotion-review-write-failure";
     const editingSession = new ComposerEditingSession();
+    const retainedEditor = vi.spyOn(editingSession, "retainEditor");
     useDraftStore.getState().saveDraftInput({
       draftKey,
       draft: { text: "B survives failed review write", attachments: [] },
@@ -3299,18 +3522,23 @@ describe("Composer submission lifecycle", () => {
 
       await act(async () => reservation.resolve());
       await waitForReact(() => {
-        const textarea = composer.container.querySelector("textarea");
+        const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
         return (
-          textarea instanceof HTMLTextAreaElement &&
-          textarea.value === "B survives failed review write"
+          textarea instanceof HTMLElement &&
+          textarea.textContent === "B survives failed review write"
         );
       });
-      const unmaskedTextarea = composer.container.querySelector("textarea");
-      if (!(unmaskedTextarea instanceof HTMLTextAreaElement)) {
-        throw new Error("composer textarea not found");
+      const unmaskedTextarea =
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(unmaskedTextarea instanceof HTMLElement)) {
+        throw new Error("composer editor not found");
       }
-      expect(unmaskedTextarea.selectionStart).toBe("B survives failed review write".length);
-      expect(unmaskedTextarea.selectionEnd).toBe("B survives failed review write".length);
+      expect(editorSelectionOffset(unmaskedTextarea, "start")).toBe(
+        "B survives failed review write".length,
+      );
+      expect(editorSelectionOffset(unmaskedTextarea, "end")).toBe(
+        "B survives failed review write".length,
+      );
       expect(sendAgentMessage).not.toHaveBeenCalled();
       expect(parentSubmit).not.toHaveBeenCalled();
 
@@ -3324,7 +3552,14 @@ describe("Composer submission lifecycle", () => {
       expect(await recoveryStore.get(record.id)).toMatchObject({ state: "dispatching" });
       expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBe(record.id);
 
+      // A DOM selection only exists in the focused rich editor. Keep a real active caret
+      // through the remount, as the editing session does during a layout transition.
+      await userEvent.click(unmaskedTextarea);
+      await userEvent.keyboard("{End}");
+      expect(editorSelectionOffset(unmaskedTextarea, "start")).toBe(30);
+      expect(editorSelectionOffset(unmaskedTextarea, "end")).toBe(30);
       disposeComposer(composer);
+      expect(retainedEditor.mock.calls.at(-1)?.[0].selection).toEqual({ start: 30, end: 30 });
       composer = mountComposer();
       composer.render({
         agentId: "agent-a",
@@ -3335,18 +3570,27 @@ describe("Composer submission lifecycle", () => {
         runtimeSubmit: true,
       });
       await waitForReact(() => {
-        const textarea = composer.container.querySelector("textarea");
+        const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
         return (
-          textarea instanceof HTMLTextAreaElement &&
-          textarea.value === "B survives failed review write"
+          textarea instanceof HTMLElement &&
+          textarea.textContent === "B survives failed review write"
         );
       });
-      const remountedTextarea = composer.container.querySelector("textarea");
-      if (!(remountedTextarea instanceof HTMLTextAreaElement)) {
-        throw new Error("composer textarea not found");
+      const remountedTextarea =
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(remountedTextarea instanceof HTMLElement)) {
+        throw new Error("composer editor not found");
       }
-      expect(remountedTextarea.selectionStart).toBe("B survives failed review write".length);
-      expect(remountedTextarea.selectionEnd).toBe("B survives failed review write".length);
+      // Headless browsers can report no fine pointer, so restore focus through the same
+      // editing-session API used by the app without opening a touch keyboard automatically.
+      act(() => editingSession.focus());
+      await waitForReact(() => document.activeElement === remountedTextarea);
+      expect(editorSelectionOffset(remountedTextarea, "start")).toBe(
+        "B survives failed review write".length,
+      );
+      expect(editorSelectionOffset(remountedTextarea, "end")).toBe(
+        "B survives failed review write".length,
+      );
       expect(sendAgentMessage).not.toHaveBeenCalled();
       expect(parentSubmit).not.toHaveBeenCalled();
       expect(
@@ -3419,18 +3663,20 @@ describe("Composer submission lifecycle", () => {
         runtimeSubmit: true,
       });
       await waitForReact(() => {
-        const textarea = initialComposer.container.querySelector("textarea");
-        return textarea instanceof HTMLTextAreaElement && textarea.value === "";
+        const textarea =
+          initialComposer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+        return textarea instanceof HTMLElement && textarea.textContent === "";
       });
       expect(source.textSource.getSnapshot()).toBe("");
-      replaceInputText(initialComposer.container, "unsafe remount edit");
+      await replaceInputText(initialComposer.container, "unsafe remount edit");
       await settleReact();
       expect(source.textSource.getSnapshot()).toBe("");
-      const lockedTextarea = initialComposer.container.querySelector("textarea");
-      if (!(lockedTextarea instanceof HTMLTextAreaElement)) {
-        throw new Error("composer textarea not found");
+      const lockedTextarea =
+        initialComposer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(lockedTextarea instanceof HTMLElement)) {
+        throw new Error("composer editor not found");
       }
-      expect(lockedTextarea.value).toBe("");
+      expect(lockedTextarea.textContent).toBe("");
       expect(
         useSessionStore.getState().sessions.server?.agentStreamTail.get("agent-a") ?? [],
       ).toMatchObject([{ kind: "user_message", text: "legacy source must survive remount" }]);
@@ -3439,19 +3685,19 @@ describe("Composer submission lifecycle", () => {
       await waitForReact(() => {
         const submissions =
           useSessionStore.getState().sessions.server?.messageSubmissions.get("agent-a") ?? [];
-        const textarea = initialComposer.container.querySelector("textarea");
+        const textarea =
+          initialComposer.container.querySelector<HTMLElement>("[data-prompt-editor]");
         return (
           submissions.length === 0 &&
           source.textSource.getSnapshot() === "legacy source must survive remount" &&
-          textarea instanceof HTMLTextAreaElement &&
-          textarea.value === "legacy source must survive remount"
+          textarea instanceof HTMLElement &&
+          textarea.textContent === "legacy source must survive remount"
         );
       });
 
-      const textarea = initialComposer.container.querySelector("textarea");
-      if (!(textarea instanceof HTMLTextAreaElement))
-        throw new Error("composer textarea not found");
-      expect(textarea.value).toBe("legacy source must survive remount");
+      const textarea = initialComposer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+      if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
+      expect(textarea.textContent).toBe("legacy source must survive remount");
       expect(source.textSource.getSnapshot()).toBe("legacy source must survive remount");
       expect(
         useSessionStore.getState().sessions.server?.agentStreamTail.get("agent-a") ?? [],
@@ -3940,7 +4186,7 @@ describe("Composer submission lifecycle", () => {
 
     // The draft hook creates a new local draft. It deliberately has the same
     // bytes as a historical accepted submission, but has never been sent.
-    replaceInputText(composer.container, text);
+    await replaceInputText(composer.container, text);
     await waitForReact(() => useDraftStore.getState().getDraftInput(draftKey)?.text === text);
     expect(onSubmit).not.toHaveBeenCalled();
     expect(reservedRecords).toHaveLength(0);
@@ -3953,7 +4199,7 @@ describe("Composer submission lifecycle", () => {
     act(() => submitButton(composer.container).click());
     await waitForReact(() => onSubmit.mock.calls.length === 1);
     await waitForReact(() => useDraftStore.getState().drafts[draftKey]?.lifecycle === "sent");
-    replaceInputText(composer.container, text);
+    await replaceInputText(composer.container, text);
     await waitForReact(() => useDraftStore.getState().getDraftInput(draftKey)?.text === text);
     act(() => submitButton(composer.container).click());
     await waitForReact(() => onSubmit.mock.calls.length === 2);
@@ -4019,21 +4265,20 @@ describe("Composer submission lifecycle", () => {
           ?.getAttribute("data-submission-recovery-state");
       await settleReact();
       expect(state()).toBe("ready");
-      replaceInputText(composer.container, "Send after checking this occurrence");
+      await replaceInputText(composer.container, "Send after checking this occurrence");
       act(() => useDraftStore.getState().flushDraftText(draftKey));
       await settleReact();
       expect(state()).toBe("loading");
       if (trigger === "enter") {
-        const textarea = composer.container.querySelector("textarea");
-        if (!(textarea instanceof HTMLTextAreaElement))
-          throw new Error("composer textarea not found");
+        const textarea = composer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+        if (!(textarea instanceof HTMLElement)) throw new Error("composer editor not found");
         await sendWithKeyboard(textarea);
       } else {
         act(() => submitButton(composer.container).click());
       }
       expect(onSubmit).not.toHaveBeenCalled();
       expect(onPut).not.toHaveBeenCalled();
-      if (action === "edited") replaceInputText(composer.container, "Keep this newer text");
+      if (action === "edited") await replaceInputText(composer.container, "Keep this newer text");
       if (action === "unmounted") disposeComposer(composer);
       await act(async () => gate.resolve());
       if (action === "unchanged") {
@@ -4077,7 +4322,7 @@ describe("Composer submission lifecycle", () => {
       onSubmit,
     });
     await settleReact();
-    replaceInputText(composer.container, "send beside a quarantined record");
+    await replaceInputText(composer.container, "send beside a quarantined record");
     await waitForReact(
       () =>
         useDraftStore.getState().getDraftInput(draftKey)?.text ===
@@ -4122,17 +4367,21 @@ describe("Composer submission lifecycle", () => {
             ?.getAttribute("data-submission-recovery-state"),
         ).toBe("error");
       });
-      replaceInputText(composer.container, text);
+      await replaceInputText(composer.container, text);
       act(() => useDraftStore.getState().flushDraftText(draftKey));
       await settleReact();
-      expect(composer.container.querySelector("textarea")?.value).toBe(text);
+      expect(
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent,
+      ).toBe(text);
       act(() => submitButton(composer.container).click());
       await settleReact();
       expect(onPut).not.toHaveBeenCalled();
       expect(onSubmit).not.toHaveBeenCalled();
       expect(composer.container.textContent).toContain("Could not check previous submissions");
       expect(submitButton(composer.container).getAttribute("aria-disabled")).not.toBe("true");
-      expect(composer.container.querySelector("textarea")?.value).toBe(text);
+      expect(
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent,
+      ).toBe(text);
 
       blocked = false;
       act(() => submitButton(composer.container).click());
@@ -4213,13 +4462,17 @@ describe("Composer submission lifecycle", () => {
       await settleReact();
       expect(inspectionState()).toBe("loading");
       expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBe(checkpointId);
-      expect(composer.container.querySelector("textarea")?.value).toBe("previous draft");
+      expect(
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent,
+      ).toBe("previous draft");
       expect(composer.container.textContent).not.toContain("Checking the previous submission");
-      replaceInputText(composer.container, "test");
+      await replaceInputText(composer.container, "test");
       act(() => useDraftStore.getState().flushDraftText(draftKey));
       await act(async () => gate.resolve());
       await waitForReact(() => inspectionState() === "ready");
-      expect(composer.container.querySelector("textarea")?.value).toBe("test");
+      expect(
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent,
+      ).toBe("test");
       expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe("test");
       expect(await store.get(checkpointId)).toEqual(record);
       expect(
@@ -4267,16 +4520,20 @@ describe("Composer submission lifecycle", () => {
             ?.getAttribute("data-submission-recovery-state"),
         ).toBe("error");
       });
-      replaceInputText(composer.container, text);
+      await replaceInputText(composer.container, text);
       act(() => useDraftStore.getState().flushDraftText(draftKey));
       await settleReact();
-      expect(composer.container.querySelector("textarea")?.value).toBe(text);
+      expect(
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent,
+      ).toBe(text);
       act(() => submitButton(composer.container).click());
       await settleReact();
       expect(composer.container.textContent).toContain("Refresh your other Paseo windows");
       act(() => submitButton(composer.container).click());
       await settleReact();
-      expect(composer.container.querySelector("textarea")?.value).toBe(text);
+      expect(
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent,
+      ).toBe(text);
       expect(submitButton(composer.container).getAttribute("aria-disabled")).not.toBe("true");
       expect(reserve).not.toHaveBeenCalled();
       expect(onSubmit).not.toHaveBeenCalled();
@@ -4454,7 +4711,10 @@ describe("Composer submission lifecycle", () => {
     );
     if (!fresh) throw new Error("Expected a fresh draft action");
     act(() => fresh.click());
-    await waitForReact(() => composer.container.querySelector("textarea")?.value === "");
+    await waitForReact(
+      () =>
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent === "",
+    );
     expect(useDraftStore.getState().drafts[draftKey]?.submissionCheckpointId).toBeUndefined();
     expect(await recoveryStore.get(checkpointId)).toEqual(foreignRecord);
     expect(dismiss).not.toHaveBeenCalled();
@@ -4529,7 +4789,10 @@ describe("Composer submission lifecycle", () => {
     }
 
     act(() => startFresh.click());
-    await waitForReact(() => composer.container.querySelector("textarea")?.value === "");
+    await waitForReact(
+      () =>
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent === "",
+    );
 
     expect(useDraftStore.getState().getDraftInput(draftKey)).toEqual({
       text: "",
@@ -5095,7 +5358,9 @@ describe("Composer submission lifecycle", () => {
       onSubmit,
     });
     await waitForReact(
-      () => composer.container.querySelector("textarea")?.value === "uncertain send",
+      () =>
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent ===
+        "uncertain send",
     );
     const pill = composer.container.querySelector(
       '[data-testid="composer-submission-needs-review"]',
@@ -5110,7 +5375,10 @@ describe("Composer submission lifecycle", () => {
     );
     if (!(startFresh instanceof HTMLElement)) throw new Error("Start fresh button not found");
     act(() => startFresh.click());
-    await waitForReact(() => composer.container.querySelector("textarea")?.value === "");
+    await waitForReact(
+      () =>
+        composer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent === "",
+    );
     await waitForReact(
       () =>
         Boolean(useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey) &&
@@ -5143,7 +5411,10 @@ describe("Composer submission lifecycle", () => {
       persistedDraftKey: draftKey,
       onSubmit,
     });
-    await waitForReact(() => reloaded.container.querySelector("textarea")?.value === "");
+    await waitForReact(
+      () =>
+        reloaded.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent === "",
+    );
     expect(useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey).toBe(freshOccurrence);
     // The large reminder is gone; the exact attempt stays in quiet history.
     expect(
@@ -5179,7 +5450,9 @@ describe("Composer submission lifecycle", () => {
     });
     await settleReact();
     expect(useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey).toBe(freshOccurrence);
-    expect(reloaded.container.querySelector("textarea")?.value).toBe("");
+    expect(reloaded.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent).toBe(
+      "",
+    );
     expect(onSubmit).not.toHaveBeenCalled();
     await expect(recoveryStore.get(checkpointId)).resolves.toMatchObject({
       state: "settled",
@@ -5270,7 +5543,7 @@ describe("Composer submission lifecycle", () => {
     ).toHaveLength(0);
 
     const recoveryPill = composer.container.querySelector(
-      '[data-testid="composer-submission-needs-review"]',
+      '[data-testid="composer-submission-needs-review"] button',
     );
     if (!(recoveryPill instanceof HTMLElement))
       throw new Error("Fullscreen recovery pill not found");
@@ -5633,8 +5906,17 @@ describe("Composer submission lifecycle", () => {
 
     act(() => submitButton(composer.container).click());
     await waitForReact(() => onPut.mock.calls.length === 1);
-    replaceInputText(composer.container, `${text} edited`);
-    replaceInputText(composer.container, text);
+    act(() => {
+      useDraftStore.getState().saveDraftInput({
+        draftKey,
+        draft: { text: `${text} edited`, attachments: [] },
+      });
+    });
+    expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(`${text} edited`);
+    act(() => {
+      useDraftStore.getState().saveDraftInput({ draftKey, draft: { text, attachments: [] } });
+    });
+    expect(useDraftStore.getState().getDraftInput(draftKey)?.text).toBe(text);
 
     await act(async () => preparation.resolve());
     await settleReact();
@@ -5759,7 +6041,7 @@ describe("Composer submission lifecycle", () => {
       path: "newer-draft.md",
       selection: { kind: "whole_file" },
     };
-    replaceInputText(composer.container, "newer typed draft");
+    await replaceInputText(composer.container, "newer typed draft");
     useDraftStore.getState().saveDraftInput({
       draftKey,
       draft: { text: "newer typed draft", attachments: [newerAttachment] },
@@ -5966,9 +6248,10 @@ describe("Composer submission lifecycle", () => {
       runtimeSubmit: true,
     });
     await settleReact();
-    const firstTextarea = firstComposer.container.querySelector("textarea");
-    if (!(firstTextarea instanceof HTMLTextAreaElement)) {
-      throw new Error("composer textarea not found");
+    const firstTextarea =
+      firstComposer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+    if (!(firstTextarea instanceof HTMLElement)) {
+      throw new Error("composer editor not found");
     }
     await queueWithKeyboard(firstTextarea);
     await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
@@ -6040,7 +6323,9 @@ describe("Composer submission lifecycle", () => {
       submissionCheckpointId: sentRecord.submissionCheckpointId,
       draftOccurrenceKey: sentRecord.draftOccurrenceKey,
     });
-    expect(reloadedComposer.container.querySelector("textarea")?.value).toBe(originalText);
+    expect(
+      reloadedComposer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent,
+    ).toBe(originalText);
     expect(sendAgentMessage).toHaveBeenCalledTimes(1);
 
     releaseGate.resolve();
@@ -6050,7 +6335,8 @@ describe("Composer submission lifecycle", () => {
         reloadedComposer.container
           .querySelector('[data-testid="composer-root"]')
           ?.getAttribute("data-submission-recovery-state") === "ready" &&
-        reloadedComposer.container.querySelector("textarea")?.value === "",
+        reloadedComposer.container.querySelector<HTMLElement>("[data-prompt-editor]")
+          ?.textContent === "",
     );
 
     expect(sendAgentMessage).toHaveBeenCalledTimes(1);
@@ -6073,15 +6359,16 @@ describe("Composer submission lifecycle", () => {
 
     // The release is a fresh occurrence. Retyping sends exactly once and does
     // not reclaim the accepted attempt.
-    replaceInputText(reloadedComposer.container, originalText);
+    await replaceInputText(reloadedComposer.container, originalText);
     await settleReact();
     const releasedOccurrence = sentRecord.draftOccurrenceKey;
     expect(useDraftStore.getState().drafts[draftKey]?.draftOccurrenceKey).not.toBe(
       releasedOccurrence,
     );
-    const reloadedTextarea = reloadedComposer.container.querySelector("textarea");
-    if (!(reloadedTextarea instanceof HTMLTextAreaElement)) {
-      throw new Error("reloaded composer textarea not found");
+    const reloadedTextarea =
+      reloadedComposer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+    if (!(reloadedTextarea instanceof HTMLElement)) {
+      throw new Error("reloaded composer editor not found");
     }
     await queueWithKeyboard(reloadedTextarea);
     await waitForReact(() => sendAgentMessage.mock.calls.length === 2);
@@ -6114,9 +6401,10 @@ describe("Composer submission lifecycle", () => {
       runtimeSubmit: true,
     });
     await settleReact();
-    const firstTextarea = firstComposer.container.querySelector("textarea");
-    if (!(firstTextarea instanceof HTMLTextAreaElement)) {
-      throw new Error("composer textarea not found");
+    const firstTextarea =
+      firstComposer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+    if (!(firstTextarea instanceof HTMLElement)) {
+      throw new Error("composer editor not found");
     }
     await queueWithKeyboard(firstTextarea);
     await waitForReact(() => sendAgentMessage.mock.calls.length === 1);
@@ -6165,15 +6453,18 @@ describe("Composer submission lifecycle", () => {
       submissionCheckpointId: sentRecord.submissionCheckpointId,
       draftOccurrenceKey: sentRecord.draftOccurrenceKey,
     });
-    expect(reloadedComposer.container.querySelector("textarea")?.value).toBe(originalText);
+    expect(
+      reloadedComposer.container.querySelector<HTMLElement>("[data-prompt-editor]")?.textContent,
+    ).toBe(originalText);
     expect(
       reloadedComposer.container.querySelectorAll(
         '[data-testid="composer-submission-needs-review"]',
       ),
     ).toHaveLength(1);
     expect(sendAgentMessage).toHaveBeenCalledTimes(1);
-    const reloadedTextarea = reloadedComposer.container.querySelector("textarea");
-    if (reloadedTextarea instanceof HTMLTextAreaElement) {
+    const reloadedTextarea =
+      reloadedComposer.container.querySelector<HTMLElement>("[data-prompt-editor]");
+    if (reloadedTextarea instanceof HTMLElement) {
       await queueWithKeyboard(reloadedTextarea);
     }
     await settleReact();

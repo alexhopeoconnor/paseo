@@ -2,10 +2,17 @@ import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
+import type { UserMessageAuthor } from "@getpaseo/protocol/agent-types";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
+import {
+  createDispatchTracker,
+  waitForDispatchOrEnqueueFailure,
+} from "../../test-utils/agent-messages.js";
 import { openDaemonDatabase, type DaemonDatabase } from "../../database/index.js";
 import { AgentTurnStartRejectedError } from "../agent-prompt.js";
 import type { AgentPromptInput, AgentTimelineItem } from "../agent-sdk-types.js";
+import { AgentTimeline, createStoredAgentTimeline, type DeliveryKeys } from "../timeline/index.js";
+import { openTestTimelineDatabase, switchProvider } from "../timeline/testing.js";
 import {
   AgentMessageWithdrawnError,
   agentMessageQueueSchema,
@@ -13,6 +20,7 @@ import {
   createSqliteAgentMessageQueueStore,
   MAX_AGENT_QUEUE_DEPTH,
   projectAgentMessages,
+  type AgentPromptSource,
   type AgentMessageDelivery,
   type AgentMessageQueueStore,
 } from "./index.js";
@@ -48,12 +56,37 @@ interface DaemonOptions {
   neverAnswers?: boolean;
   refuseStart?: () => boolean;
   failClearRecipient?: () => boolean;
-  history?: Record<string, AgentTimelineItem[]>;
   /** Simulates a history store that cannot prove what the provider received. */
   historyError?: unknown;
+  /** The histories the restarted daemon reads. */
+  timeline?: AgentTimeline;
   status?: Record<string, "active" | "archived" | "deleted">;
   clearedMessageIds?: Record<string, readonly string[]>;
   failRemove?: () => boolean;
+}
+
+function timelineEvidence(timeline: AgentTimeline | undefined) {
+  if (!timeline) return {};
+  return {
+    readDeliveryEvidence: (recipientId: string, keys: DeliveryKeys) =>
+      timeline.findDeliveryEvidence({ agentId: recipientId }, keys),
+  };
+}
+
+/** A stored history holding what the recipient's provider reported. */
+async function recordHistory(
+  recipientId: string,
+  items: readonly AgentTimelineItem[],
+): Promise<AgentTimeline> {
+  const timeline = createStoredAgentTimeline(openTestTimelineDatabase());
+  await timeline.create({ agentId: recipientId });
+  if (items.length > 0) {
+    await timeline.append(
+      { agentId: recipientId },
+      items.map((item) => ({ item })),
+    );
+  }
+  return timeline;
 }
 
 /** The real store, with a way to wait until every write the delivery asked for has finished. */
@@ -103,7 +136,13 @@ function openDaemon(paseoHome: string, options: DaemonOptions = {}) {
         }
       : sqliteStore;
   const { store, settle } = trackWrites(baseStore);
-  const sent: Array<{ ids: readonly string[]; behavior: string; prompt: AgentPromptInput }> = [];
+  const sent: Array<{
+    ids: readonly string[];
+    behavior: string;
+    prompt: AgentPromptInput;
+    authors: ReadonlyMap<string, UserMessageAuthor>;
+  }> = [];
+  const dispatchTracker = createDispatchTracker();
   const withdrawn: string[] = [];
   const withdrawnEvents: Array<{ recipientId: string; id: string; reason: string }> = [];
   const purgedClearedIds: Array<{ recipientId: string; ids: readonly string[] }> = [];
@@ -140,10 +179,14 @@ function openDaemon(paseoHome: string, options: DaemonOptions = {}) {
     onClearedMessageIdsPurged: (recipientId, ids) => {
       purgedClearedIds.push({ recipientId, ids });
     },
-    readHistory: async (recipientId) => {
-      if (options.historyError !== undefined) throw options.historyError;
-      return options.history?.[recipientId] ?? [];
-    },
+    ...timelineEvidence(options.timeline),
+    ...(options.historyError === undefined
+      ? {}
+      : {
+          readDeliveryEvidence: async () => {
+            throw options.historyError;
+          },
+        }),
     dispatch: async (request) => {
       if (!request.admit()) throw new Error("The prompt was not admitted");
       if (options.refuseStart?.()) throw new AgentTurnStartRejectedError("no turn");
@@ -151,7 +194,9 @@ function openDaemon(paseoHome: string, options: DaemonOptions = {}) {
         ids: request.messageIds,
         behavior: request.activeTurnBehavior,
         prompt: request.prompt,
+        authors: request.authorsByMessageId,
       });
+      dispatchTracker.record(request.messageIds);
       if (options.neverAnswers) await new Promise<never>(() => {});
       running = true;
       return "turn_started";
@@ -173,6 +218,7 @@ function openDaemon(paseoHome: string, options: DaemonOptions = {}) {
     store,
     errors,
     sent,
+    waitForSent: (...messageIds: string[]) => dispatchTracker.waitFor(...messageIds),
     withdrawn,
     withdrawnEvents,
     purgedClearedIds,
@@ -239,6 +285,47 @@ test("admission refuses an empty message and a full queue, and saves neither", a
   await daemon.delivery.close();
 });
 
+test("people's queued messages keep their authors across a restart, and agents' never gain one", async () => {
+  const home = await createHome();
+  const owner = { accountId: "owner", label: "Owner", avatarRevision: null };
+  const alex = { accountId: "acct_alex", label: "Alex", avatarRevision: "custom:abc" };
+  const first = openDaemon(home, { running: true });
+  await first.delivery.enqueue({
+    recipientId: "parent",
+    messageId: "from-owner",
+    text: "a",
+    author: owner,
+  });
+  await first.delivery.enqueue({
+    recipientId: "parent",
+    messageId: "from-alex",
+    text: "b",
+    author: alex,
+  });
+  await queue(first.delivery, "from-peer");
+  await first.delivery.close();
+
+  const second = openDaemon(home, { running: true });
+  await second.delivery.start();
+  expect((await second.saved("parent")).map(({ id }) => id)).toEqual([
+    "from-owner",
+    "from-alex",
+    "from-peer",
+  ]);
+  expect(
+    (await second.delivery.list("parent")).items.map(({ id, author }) => ({ id, author })),
+  ).toEqual([
+    { id: "from-owner", author: owner },
+    { id: "from-alex", author: alex },
+    { id: "from-peer", author: undefined },
+  ]);
+  await second.endTurn();
+  await second.tick();
+  const authors = new Map(second.sent.flatMap((dispatch) => [...dispatch.authors]));
+  expect(Object.fromEntries(authors)).toEqual({ "from-owner": owner, "from-alex": alex });
+  await second.delivery.close();
+});
+
 test("a retried admission is the same message, and a reused id for another request is refused", async () => {
   const home = await createHome();
   const first = openDaemon(home, { running: true });
@@ -264,18 +351,28 @@ test("a retried admission is the same message, and a reused id for another reque
 test("a dispatch the crash interrupted is removed if history shows it and held, never replayed, if not", async () => {
   const home = await createHome();
   const crashed = openDaemon(home, { neverAnswers: true });
-  await queue(crashed.delivery, "seen", { recipientId: "received", activeTurnBehavior: "steer" });
-  await queue(crashed.delivery, "unseen", { recipientId: "lost", activeTurnBehavior: "steer" });
-  await crashed.settle();
+  const seenEnqueue = queue(crashed.delivery, "seen", {
+    recipientId: "received",
+    activeTurnBehavior: "steer",
+  });
+  const unseenEnqueue = queue(crashed.delivery, "unseen", {
+    recipientId: "lost",
+    activeTurnBehavior: "steer",
+  });
+  await waitForDispatchOrEnqueueFailure(crashed.waitForSent("seen", "unseen"), [
+    seenEnqueue,
+    unseenEnqueue,
+  ]);
   expect(await crashed.saved("received")).toMatchObject([{ id: "seen", state: "dispatching" }]);
   expect(await crashed.saved("lost")).toMatchObject([{ id: "unseen", state: "dispatching" }]);
 
   const received = crashed.sent.find((dispatch) => dispatch.ids[0] === "seen")!;
-  const restarted = openDaemon(home, {
-    history: {
-      received: projectAgentMessages({ type: "user_message", text: String(received.prompt) }),
-    },
-  });
+  const timeline = await recordHistory(
+    "received",
+    projectAgentMessages({ type: "user_message", text: String(received.prompt) }),
+  );
+  await timeline.create({ agentId: "lost" });
+  const restarted = openDaemon(home, { timeline });
   await restarted.delivery.start();
   await restarted.settle();
   await restarted.tick();
@@ -284,16 +381,23 @@ test("a dispatch the crash interrupted is removed if history shows it and held, 
   expect(await restarted.saved("received")).toEqual([]);
   expect(await restarted.saved("lost")).toEqual([{ id: "unseen", state: "queued", held: true }]);
   await restarted.delivery.close();
+  await crashed.tick();
+  await expect(seenEnqueue).resolves.toMatchObject({ status: "queued" });
+  await expect(unseenEnqueue).resolves.toMatchObject({ status: "queued" });
 });
+
+/** Reach the actual durable handoff before expiring only the simulated caller's deadline. */
+async function interruptDuringStartup(crashed: ReturnType<typeof openDaemon>, id: string) {
+  const pending = queue(crashed.delivery, id, { activeTurnBehavior: "steer" });
+  await waitForDispatchOrEnqueueFailure(crashed.waitForSent(id), [pending]);
+  await crashed.tick();
+  await expect(pending).resolves.toMatchObject({ status: "queued" });
+}
 
 test("an unreadable history holds an interrupted dispatch instead of replaying it", async () => {
   const home = await createHome();
   const crashed = openDaemon(home, { neverAnswers: true });
-  await queue(crashed.delivery, "uncertain", {
-    recipientId: "parent",
-    activeTurnBehavior: "steer",
-  });
-  await crashed.settle();
+  await interruptDuringStartup(crashed, "uncertain");
   expect(await crashed.savedDetailed("parent")).toMatchObject([
     { id: "uncertain", state: "dispatching" },
   ]);
@@ -315,11 +419,7 @@ test("an unreadable history holds an interrupted dispatch instead of replaying i
 test("uncertain dispatch stays fenced across a second restart, a fresh prompt and a new enqueue", async () => {
   const home = await createHome();
   const crashed = openDaemon(home, { neverAnswers: true });
-  await queue(crashed.delivery, "uncertain", {
-    recipientId: "parent",
-    activeTurnBehavior: "steer",
-  });
-  await crashed.settle();
+  await interruptDuringStartup(crashed, "uncertain");
   // The dispatch is still waiting on neverAnswers: opening the next daemon over the
   // same database is the crash. A graceful close would drain the intended fence.
 
@@ -334,7 +434,7 @@ test("uncertain dispatch stays fenced across a second restart, a fresh prompt an
 
   // Restart #2 must not replay merely because the history is readable this time:
   // the durable uncertainty fence, not the last observation, owns the decision.
-  const secondRestart = openDaemon(home, { history: { parent: [] } });
+  const secondRestart = openDaemon(home, { timeline: await recordHistory("parent", []) });
   await secondRestart.delivery.start();
   await secondRestart.settle();
   await secondRestart.tick();
@@ -384,8 +484,7 @@ test("uncertain dispatch stays fenced across a second restart, a fresh prompt an
 test("only an explicit withdrawal removes an uncertain dispatch without sending it", async () => {
   const home = await createHome();
   const crashed = openDaemon(home, { neverAnswers: true });
-  await queue(crashed.delivery, "uncertain", { activeTurnBehavior: "steer" });
-  await crashed.settle();
+  await interruptDuringStartup(crashed, "uncertain");
   // The dispatch is still waiting on neverAnswers: opening the next daemon over the
   // same database is the crash. A graceful close would drain the intended fence.
 
@@ -403,7 +502,7 @@ test("only an explicit withdrawal removes an uncertain dispatch without sending 
   await restarted.delivery.close();
 
   // A later restart cannot resurrect a row the explicit withdrawal removed.
-  const again = openDaemon(home, { history: { parent: [] } });
+  const again = openDaemon(home, { timeline: await recordHistory("parent", []) });
   await again.delivery.start();
   await again.settle();
   await again.tick();
@@ -412,23 +511,70 @@ test("only an explicit withdrawal removes an uncertain dispatch without sending 
   await again.delivery.close();
 });
 
-test("a person's lone prompt counts as received when the history ends with its exact text", async () => {
-  const home = await createHome();
-  const crashed = openDaemon(home, { neverAnswers: true });
-  await queue(crashed.delivery, "decision", { source: undefined, text: "Approve D4" });
-  await crashed.settle();
+const deliveredSources: Array<[string, AgentPromptSource | undefined]> = [
+  ["a person's prompt", undefined],
+  ["an agent's message", peer],
+  ["an agent's notice", { kind: "agent-notification", agentId: "worker", event: "finished" }],
+  ["a change request update", { kind: "change-request-update", url: "https://example.com/pull/1" }],
+];
 
-  const restarted = openDaemon(home, {
-    history: { parent: [{ type: "user_message", text: "Approve D4" }] },
-  });
-  await restarted.delivery.start();
-  await restarted.settle();
-  await restarted.tick();
+test.each(deliveredSources)(
+  "%s delivered before a provider switch is not sent again after a crash",
+  async (_, source) => {
+    const home = await createHome();
+    const crashed = openDaemon(home, { neverAnswers: true });
+    await queue(crashed.delivery, "seen", { source });
+    // A finish notice waits out its quiet window first.
+    await crashed.tick();
+    await crashed.waitForSent("seen");
+    // A person's prompt carries no marker; its provider echoes the id it was submitted under.
+    const echo = {
+      type: "user_message" as const,
+      text: String(crashed.sent[0]!.prompt),
+      ...(source ? {} : { clientMessageId: "seen" }),
+    };
+    const timeline = await recordHistory("parent", projectAgentMessages(echo));
+    await switchProvider(timeline, { agentId: "parent" });
+    await timeline.append({ agentId: "parent" }, [
+      { item: { type: "user_message", text: "Carry on", clientMessageId: "later" } },
+    ]);
 
-  expect(restarted.ids()).toEqual([]);
-  expect(await restarted.savedDetailed("parent")).toEqual([]);
-  await restarted.delivery.close();
-});
+    const restarted = openDaemon(home, { timeline });
+    await restarted.delivery.start();
+    await restarted.settle();
+    await restarted.tick();
+
+    expect(restarted.ids()).toEqual([]);
+    expect(await restarted.saved("parent")).toEqual([]);
+    await restarted.delivery.close();
+  },
+);
+
+test.each([{ prompts: ["Approve D4"] }, { prompts: ["Approve D4", "Something else"] }])(
+  "a prompt without its submitted id stays uncertain even when text matches $prompts",
+  async ({ prompts }) => {
+    const home = await createHome();
+    const crashed = openDaemon(home, { neverAnswers: true });
+    await queue(crashed.delivery, "decision", { source: undefined, text: "Approve D4" });
+    await crashed.settle();
+
+    const restarted = openDaemon(home, {
+      timeline: await recordHistory(
+        "parent",
+        prompts.map((text) => ({ type: "user_message" as const, text })),
+      ),
+    });
+    await restarted.delivery.start();
+    await restarted.settle();
+    await restarted.tick();
+
+    expect(restarted.ids()).toEqual([]);
+    expect(await restarted.savedDetailed("parent")).toEqual([
+      { id: "decision", state: "queued", held: true, uncertain: true },
+    ]);
+    await restarted.delivery.close();
+  },
+);
 
 test("a queued message survives a restart and waits for the recipient's restart resume", async () => {
   const home = await createHome();
@@ -564,8 +710,8 @@ test("a withdrawn message is never sent, in this daemon or after a restart", asy
 
 test("a message the provider is receiving can no longer be withdrawn or promoted", async () => {
   const daemon = openDaemon(await createHome(), { neverAnswers: true });
-  await queue(daemon.delivery, "going", { activeTurnBehavior: "steer" });
-  await daemon.settle();
+  const goingEnqueue = queue(daemon.delivery, "going", { activeTurnBehavior: "steer" });
+  await waitForDispatchOrEnqueueFailure(daemon.waitForSent("going"), [goingEnqueue]);
 
   await expect(daemon.delivery.withdraw("parent", "going")).resolves.toEqual({
     status: "already_dispatching",
@@ -574,6 +720,8 @@ test("a message the provider is receiving can no longer be withdrawn or promoted
     status: "already_dispatching",
   });
   expect(daemon.withdrawn).toEqual([]);
+  await daemon.tick();
+  await expect(goingEnqueue).resolves.toMatchObject({ status: "queued" });
 });
 
 test("clearing a recipient drops its queue, rejects waiters with AbortError, and reports the closure reason", async () => {
@@ -645,7 +793,7 @@ test("a provider that refuses to start the turn leaves the queue held, not retri
   await daemon.delivery.close();
 });
 
-test("a message that cannot be read is dropped instead of blocking the ones behind it", async () => {
+test("a missing upload preserves the affected row for recovery without blocking healthy siblings", async () => {
   const daemon = openDaemon(await createHome(), { running: true });
   const broken = await queue(daemon.delivery, "broken", {
     attachments: [
@@ -660,14 +808,25 @@ test("a message that cannot be read is dropped instead of blocking the ones behi
       },
     ],
   });
-  await queue(daemon.delivery, "fine");
+  const fine = await queue(daemon.delivery, "fine");
 
   await daemon.endTurn();
   await daemon.tick();
 
-  await expect(broken.dispatched).rejects.toThrow("Uploaded image");
+  // Reading the attachment is file I/O, which `settle` does not track.
+  await expect(fine.dispatched).resolves.toBe("turn_started");
+  await daemon.settle();
   expect(daemon.ids()).toEqual([["fine"]]);
-  expect(await daemon.savedDetailed("parent")).toEqual([]);
+  expect(daemon.errors).toContainEqual(
+    expect.objectContaining({ message: expect.stringContaining("Uploaded image") }),
+  );
+  expect(await daemon.savedDetailed("parent")).toEqual([
+    { id: "broken", state: "queued", held: true, uncertain: true },
+  ]);
+  await expect(daemon.delivery.withdraw("parent", "broken")).resolves.toMatchObject({
+    status: "withdrawn",
+  });
+  await expect(broken.dispatched).rejects.toMatchObject({ name: "AbortError" });
   await daemon.delivery.close();
 });
 
@@ -1100,11 +1259,7 @@ test("mocked startup store.remove failure preserves clearedMessageIds without re
 test("startup purges confirmed cancelled IDs while keeping an uncertain dispatch held across two restarts (mocked storage failure)", async () => {
   const home = await createHome();
   const crashed = openDaemon(home, { neverAnswers: true });
-  await queue(crashed.delivery, "uncertain-msg", {
-    recipientId: "parent",
-    activeTurnBehavior: "steer",
-  });
-  await crashed.settle();
+  await interruptDuringStartup(crashed, "uncertain-msg");
   expect(await crashed.savedDetailed("parent")).toMatchObject([
     { id: "uncertain-msg", state: "dispatching" },
   ]);

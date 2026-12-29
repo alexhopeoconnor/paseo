@@ -6,11 +6,13 @@ import {
   expectAttachmentPill,
   expectComposerVisible,
   submitMessage,
+  expectComposerText,
+  exposeComposerToPage,
 } from "../support/helpers/composer";
 import { clickNewChat, gotoWorkspace } from "../support/helpers/launcher";
 import { seedWorkspace } from "../support/helpers/seed-client";
 import {
-  openAgentRoute,
+  openAgentChat,
   seedMockAgentWorkspace,
   type MockAgentWorkspace,
 } from "../support/helpers/mock-agent";
@@ -105,6 +107,7 @@ const test = baseTest.extend<{ streamingAgent: MockAgentWorkspace }>({
 });
 
 async function recordTurnFrames(page: Page, prompt: string): Promise<void> {
+  await exposeComposerToPage(page);
   await page.evaluate((promptText) => {
     const state = { active: true, frames: [] as TurnFrame[] };
     const emptyElement = (): ElementFrame => ({
@@ -290,10 +293,7 @@ async function recordTurnFrames(page: Page, prompt: string): Promise<void> {
         composer: {
           ...snapshot(composerRoot ?? composer),
           recoveryNotice: visibleRecoveryNotice(composer),
-          value:
-            composer instanceof HTMLInputElement || composer instanceof HTMLTextAreaElement
-              ? composer.value
-              : null,
+          value: window.__readComposerText?.(composer) ?? null,
         },
         contentChildren,
         scroll: {
@@ -750,7 +750,7 @@ async function recordDelayedRunningTransition(
   releaseOrder: RunningReleaseOrder,
 ): Promise<{ frames: TurnFrame[]; checkpoints: ActivityCheckpoint[] }> {
   const gate = await installDaemonWebSocketGate(page);
-  await openAgentRoute(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
+  await openAgentChat(page, { workspaceId: agent.workspaceId, agentId: agent.agentId });
   await expectAgentIdle(page);
   await expect(page.getByRole("button", { name: "Copy turn" })).toHaveCount(1);
 
@@ -774,7 +774,7 @@ async function recordDelayedRunningTransition(
   let responseReleased = false;
   try {
     await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toBeVisible();
-    await expect(page.getByRole("textbox", { name: "Message agent..." }).first()).toHaveValue("");
+    await expectComposerText(page, "");
     await gate.waitForAgentStreamItem("user_message");
     await waitForActivityOracleArmed(page);
     const elapsedBeforeAuthoritative = await page.getByTestId("turn-working-elapsed").count();
@@ -884,7 +884,7 @@ test("keeps a submitted message height stable when its canonical echo arrives", 
   streamingAgent,
 }) => {
   const gate = await installDaemonWebSocketGate(page);
-  await openAgentRoute(page, {
+  await openAgentChat(page, {
     workspaceId: streamingAgent.workspaceId,
     agentId: streamingAgent.agentId,
   });

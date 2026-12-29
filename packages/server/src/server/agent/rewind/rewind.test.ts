@@ -14,9 +14,13 @@ import {
   type AgentSessionConfig,
   type FetchCatalogOptions,
 } from "../agent-sdk-types.js";
-import { AgentStorage } from "../agent-storage.js";
+import { TestAgentStorage as AgentStorage } from "../../test-utils/agent-storage.js";
 import { AgentTimeline, createStoredAgentTimeline } from "../timeline/index.js";
-import { DeferredTimelineBackend, openTestTimelineDatabase } from "../timeline/testing.js";
+import {
+  DeferredTimelineBackend,
+  openTestTimelineDatabase,
+  readAllAgentTimelineItems,
+} from "../timeline/testing.js";
 import { FakeRewindSession, REWIND_TEST_CAPABILITIES } from "./test-rewind-session.js";
 
 class FakeRewindClient implements AgentClient {
@@ -519,7 +523,7 @@ describe("AgentManager conversation rewind", () => {
       },
     ];
     expect(await reloadAgent(restarted, agentId)).toEqual({ kind: "appended" });
-    expect((await restarted.getTimeline(agentId)).slice(-2)).toMatchObject([
+    expect((await readAllAgentTimelineItems(restarted, agentId)).slice(-2)).toMatchObject([
       { type: "user_message", text: "C" },
       { type: "assistant_message", text: "continued outside Paseo" },
     ]);
@@ -759,6 +763,39 @@ describe("AgentManager conversation rewind", () => {
         cursor: { generation: expect.any(String), revision: expect.any(Number) },
       },
     ]);
+  });
+
+  test("a provider subagent that the rewound conversation still contains ends as the provider reports during the rewind", async () => {
+    const harness = await createConversationHarness();
+    const { manager, agentId, session } = harness;
+    session.subagentPrompts.add("A").add("B");
+    await harness.prompt("A");
+    await harness.prompt("B");
+    await manager.flush();
+    expect((await manager.listProviderSubagents(agentId)).map((child) => child.status)).toEqual([
+      "running",
+      "running",
+    ]);
+    // The provider replaces its process for the rewind, and the children it ran die with it.
+    session.emitDuringConversationRewind = [
+      {
+        type: "provider_subagent",
+        provider: "claude",
+        event: { type: "upsert", id: "child-of-A", status: "failed" },
+      },
+      {
+        type: "provider_subagent",
+        provider: "claude",
+        event: { type: "upsert", id: "child-of-B", status: "failed" },
+      },
+    ];
+
+    await manager.rewind(agentId, "B", "conversation");
+    await manager.flush();
+
+    expect(
+      (await manager.listProviderSubagents(agentId)).map((child) => [child.id, child.status]),
+    ).toEqual([["child-of-A", "failed"]]);
   });
 
   test("a provider subagent that the rewound conversation still contains ends as the provider reports during the rewind", async () => {

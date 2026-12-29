@@ -72,7 +72,6 @@ async function createSession() {
     logger: createTestLogger(),
     queryFactory: sdkQueryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   return client.createSession({
     provider: "claude",
@@ -244,7 +243,6 @@ test("allows launch env to disable inherited Bedrock transport for auto mode", a
     logger: createTestLogger(),
     queryFactory: sdkQueryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   const session = await client.createSession(
     {
@@ -274,7 +272,6 @@ test("switches an auto mode session to another mode when Claude Code uses Bedroc
     logger: createTestLogger(),
     queryFactory: sdkQueryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   const session = await client.createSession({
     provider: "claude",
@@ -378,7 +375,6 @@ test("logs redacted query summary and never leaks sentinel secrets", async () =>
       },
     },
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   const session = await client.createSession({
     provider: "claude",
@@ -912,7 +908,6 @@ test("captures Claude stderr in the turn failure diagnostic when stderr arrives 
     logger: loggerSpy.logger,
     queryFactory: sdkQueryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   const session = await client.createSession({
     provider: "claude",
@@ -2242,7 +2237,6 @@ async function runScriptedTurn(
   const client = new ClaudeAgentClient({
     logger: createTestLogger(),
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
     queryFactory: ({ prompt }) => {
       const readPromptUuid = createPromptUuidReader(prompt as AsyncIterable<unknown>);
       const iterator = (async function* (): AsyncGenerator<SDKMessage, void> {

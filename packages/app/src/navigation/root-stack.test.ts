@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { resolveCenterSlotPinnedWidth } from "@/shell-layout/region-slot";
 import {
-  COMPACT_SETTINGS_DETAIL_OPTIONS,
+  COMPACT_DETAIL_OPTIONS,
   AppRootStack,
   PROTECTED_ROOT_SCREENS,
   ROOT_STACK_SCREEN_OPTIONS,
@@ -51,7 +51,7 @@ describe("root stack startup route availability", () => {
   });
 });
 
-const SETTINGS_DETAIL_SCREENS = new Set([
+const DETAIL_SCREENS = new Set([
   "settings/[section]",
   "settings/hosts/index",
   "settings/device-hosts/[serverId]",
@@ -63,10 +63,15 @@ const SETTINGS_DETAIL_SCREENS = new Set([
   "settings/hosts/[serverId]/projects/index",
   "settings/hosts/[serverId]/projects/[projectId]",
   "settings/hosts/[serverId]/providers/[providerId]",
+  "settings/hosts/[serverId]/agent-profiles/[profileId]",
+  "settings/hosts/[serverId]/new-agent-profile",
+  "plugins/hosts/[serverId]/[pluginId]/index",
+  "plugins/hosts/[serverId]/[pluginId]/[screenId]",
+  "plugins/directory/[owner]/[slug]",
 ]);
 
-describe("root stack settings transitions", () => {
-  it("uses platform default animations on compact Settings drill-down screens only", () => {
+describe("root stack transitions", () => {
+  it("uses platform default animations on compact drill-down screens only", () => {
     expect(ROOT_STACK_SCREEN_OPTIONS).toEqual({
       headerShown: false,
       animation: "none",
@@ -74,11 +79,11 @@ describe("root stack settings transitions", () => {
 
     const allScreens = ["index", ...PROTECTED_ROOT_SCREENS, ...UNPROTECTED_ROOT_SCREENS];
     for (const screenName of allScreens) {
-      if (SETTINGS_DETAIL_SCREENS.has(screenName)) {
+      if (DETAIL_SCREENS.has(screenName)) {
         expect(resolveRootStackScreenOptions(screenName, true), screenName).toEqual(
-          COMPACT_SETTINGS_DETAIL_OPTIONS,
+          COMPACT_DETAIL_OPTIONS,
         );
-        expect(COMPACT_SETTINGS_DETAIL_OPTIONS).toEqual({ animation: "default" });
+        expect(COMPACT_DETAIL_OPTIONS).toEqual({ animation: "default" });
       } else {
         expect(resolveRootStackScreenOptions(screenName, true), screenName).toBeUndefined();
       }

@@ -1,6 +1,6 @@
 {
   "name": "paseo",
-  "version": "0.22.4",
+  "version": "0.23.0",
   "private": true,
   "description": "Paseo: voice-controlled development environment for local AI coding agents",
   "keywords": [
@@ -137,6 +137,7 @@
     "dev:gpui": "node scripts/gpui.mjs run"
   },
   "devDependencies": {
+    "@types/node": "22.19.21",
     "@types/ws": "8.18.1",
     "@typescript/native-preview": "7.0.0-dev.20260423.1",
     "@vercel/nft": "1.5.0",
@@ -147,7 +148,9 @@
     "electron-builder": "26.18.0",
     "expo-module-scripts": "5.0.8",
     "get-port-cli": "3.0.0",
+    "i18next": "26.3.4",
     "js-yaml": "4.3.2",
+    "katex": "0.19.0",
     "knip": "5.86.0",
     "lefthook": "2.1.6",
     "lockfile-lint": "5.1.1",

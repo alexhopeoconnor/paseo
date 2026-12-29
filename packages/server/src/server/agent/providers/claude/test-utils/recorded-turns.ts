@@ -1,13 +1,8 @@
-import { type AgentPermissionRequest, type AgentStreamEvent } from "../../../agent-sdk-types.js";
-
-// U keeps this predicate private in AgentManager; the harness needs no shared API change.
-export function isTurnTerminalEvent(event: AgentStreamEvent): boolean {
-  return (
-    event.type === "turn_completed" ||
-    event.type === "turn_failed" ||
-    event.type === "turn_canceled"
-  );
-}
+import {
+  isTurnTerminalEvent,
+  type AgentPermissionRequest,
+  type AgentStreamEvent,
+} from "../../../agent-sdk-types.js";
 
 export interface RecordedTurn {
   prompt?: string;

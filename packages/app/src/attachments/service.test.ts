@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { AttachmentMetadata, AttachmentStore, SaveAttachmentInput } from "@/attachments/types";
 import { __setAttachmentStoreForTests } from "./store";
+import { FileUploadTooLargeError, RELAY_UPLOAD_MAX_BYTES } from "./upload-limit";
 import {
   __setAttachmentReferenceCollectorForTests,
   deleteAttachments,
@@ -266,6 +267,7 @@ describe("attachment service", () => {
       return { promise, release };
     })();
     const client = {
+      isRelayed: false,
       uploadFile: async (input: { fileName: string; mimeType: string; bytes: Uint8Array }) => {
         events.push(`start:${input.fileName}`);
         if (input.fileName === "first.jpg") {
@@ -340,6 +342,7 @@ describe("attachment service", () => {
 
     const uploadCalls: string[] = [];
     const modernClient = {
+      isRelayed: false,
       getLastServerInfoMessage: () => ({ features: { uploadedImageAttachments: true } }),
       uploadFile: async (input: { fileName: string; mimeType: string; bytes: Uint8Array }) => {
         uploadCalls.push(input.fileName);
@@ -379,6 +382,7 @@ describe("attachment service", () => {
 
     const legacyUploadCalls: string[] = [];
     const legacyClient = {
+      isRelayed: false,
       getLastServerInfoMessage: () => ({ features: {} }),
       uploadFile: async (input: { fileName: string }) => {
         legacyUploadCalls.push(input.fileName);
@@ -409,6 +413,7 @@ describe("attachment service", () => {
 
     const result = await prepareImageAttachmentsForSend({
       client: {
+        isRelayed: false,
         getLastServerInfoMessage: () => ({ features: {} }),
         uploadFile: async () => {
           throw new Error("legacy daemon must not receive file uploads");
@@ -442,6 +447,7 @@ describe("attachment service", () => {
     await expect(
       uploadImageAttachments({
         client: {
+          isRelayed: false,
           uploadFile: async () => ({
             requestId: "upload",
             error: null,
@@ -458,5 +464,74 @@ describe("attachment service", () => {
         images,
       }),
     ).rejects.toThrow("missing.png");
+  });
+  it("refuses an image over the relay limit on a relayed client only", async () => {
+    const store = createRecordingStore();
+    __setAttachmentStoreForTests({
+      ...store,
+      readBytes: async () => new Uint8Array(RELAY_UPLOAD_MAX_BYTES + 1),
+    });
+    const images = [createAttachment({ id: "huge", fileName: "huge.png" })];
+    const uploaded: string[] = [];
+    const client = (isRelayed: boolean) => ({
+      isRelayed,
+      getLastServerInfoMessage: () => ({ features: { uploadedImageAttachments: true } }),
+      uploadFile: async (input: { fileName: string }) => {
+        uploaded.push(input.fileName);
+        return { requestId: "req", file: null, error: "stop after sending" };
+      },
+    });
+
+    await expect(prepareImageAttachmentsForSend({ client: client(true), images })).rejects.toThrow(
+      FileUploadTooLargeError,
+    );
+    expect(uploaded).toEqual([]);
+
+    await expect(prepareImageAttachmentsForSend({ client: client(false), images })).rejects.toThrow(
+      "stop after sending",
+    );
+    expect(uploaded).toEqual(["huge.png"]);
+  });
+
+  it("refuses an uploaded send when any source image is missing", async () => {
+    const store = createRecordingStore();
+    __setAttachmentStoreForTests({
+      ...store,
+      async readBytes(input) {
+        if (input.attachment.id === "img-gone") throw new Error("ENOENT");
+        return await store.readBytes(input);
+      },
+    });
+    const uploaded: string[] = [];
+    const client = {
+      isRelayed: false,
+      getLastServerInfoMessage: () => ({ features: { uploadedImageAttachments: true } }),
+      uploadFile: async (input: { fileName: string; mimeType: string; bytes: Uint8Array }) => {
+        uploaded.push(input.fileName);
+        return {
+          requestId: "req",
+          error: null,
+          file: {
+            type: "uploaded_file" as const,
+            id: input.fileName,
+            fileName: input.fileName,
+            mimeType: input.mimeType,
+            size: input.bytes.length,
+            path: `/uploads/${input.fileName}`,
+          },
+        };
+      },
+    };
+    await expect(
+      prepareImageAttachmentsForSend({
+        client,
+        images: [
+          createAttachment({ id: "img-1", fileName: "one.png" }),
+          createAttachment({ id: "img-gone", fileName: "gone.png" }),
+        ],
+      }),
+    ).rejects.toThrow("gone.png");
+    // Uploads that preceded the unreadable image may already exist; no prompt is submitted here.
+    expect(uploaded).toEqual(["one.png"]);
   });
 });

@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { AgentAttachment } from "@getpaseo/protocol/messages";
+import type { MeasuredWidthReader } from "@/hooks/use-measured-width";
 import { getAgentAttachmentPillContent } from "@/attachments/attachment-pill-content";
 import { getSentWorkspaceFileSubtitle } from "@/attachments/workspace-file";
 import { useDaemonUploadedImages } from "@/attachments/use-daemon-uploaded-image";
@@ -24,14 +25,14 @@ export function CompactMessageAttachments({
   attachments,
   client,
   serverId,
-  availableWidth,
+  room,
 }: {
   images: readonly UserMessageImageAttachment[];
   attachments: readonly AgentAttachment[];
   client?: DaemonClient | null;
   serverId?: string;
-  /** The room the line has inside the message's bubble; null until it is measured. */
-  availableWidth: number | null;
+  /** The room the line has inside the message's bubble. */
+  room: MeasuredWidthReader;
 }) {
   const { t } = useTranslation();
   const [textTarget, setTextTarget] = useState<ReadOnlyPastedTextInspectorTarget | null>(null);
@@ -67,7 +68,7 @@ export function CompactMessageAttachments({
   }, [attachments, downloaded, images, openText, t, uploads]);
   return (
     <>
-      <CompactAttachments entries={entries} availableWidth={availableWidth} />
+      <CompactAttachments entries={entries} room={room} />
       <PastedTextSheet
         target={textTarget}
         onClose={closeText}

@@ -1,51 +1,34 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { beforeEach, afterEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { startGitCommandMetrics, stopGitCommandMetrics } from "@server/utils/run-git-command.js";
 
+import { createGitFixture } from "../test-utils/git-fixture.js";
 import { getCheckoutDiff } from "./checkout-git.js";
 
-function initRepoWithTrackedChanges(tempDir: string, fileCount: number): { repoDir: string } {
-  const repoDir = join(tempDir, "repo");
-
-  mkdirSync(repoDir, { recursive: true });
-  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
-  execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: repoDir });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+async function createRepoWithTrackedChanges(fileCount: number): Promise<string> {
+  const repo = await createGitFixture();
+  const repoDir = repo.dir;
 
   for (let i = 0; i < fileCount; i += 1) {
     writeFileSync(join(repoDir, `file-${i}.txt`), `before-${i}\n`);
   }
-  execFileSync("git", ["add", "."], { cwd: repoDir });
-  execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "initial"], {
-    cwd: repoDir,
-  });
+  await repo.git(["add", "."]);
+  await repo.git(["commit", "-m", "add tracked files"]);
 
   for (let i = 0; i < fileCount; i += 1) {
     writeFileSync(join(repoDir, `file-${i}.txt`), `after-${i}\n`);
   }
 
-  return { repoDir };
+  return repoDir;
 }
 
 describe("checkout git diff batching", () => {
-  let tempDir: string | undefined;
   let repoDir: string;
 
-  beforeEach(() => {
-    const created = mkdtempSync(join(tmpdir(), "checkout-git-batch-test-"));
-    tempDir = created;
-    tempDir = realpathSync(created);
-    repoDir = initRepoWithTrackedChanges(tempDir, 20).repoDir;
-  });
-
-  afterEach(() => {
-    if (tempDir) {
-      rmSync(tempDir, { recursive: true, force: true });
-      tempDir = undefined;
-    }
+  beforeEach(async () => {
+    repoDir = await createRepoWithTrackedChanges(20);
   });
 
   it("collects ordinary tracked patches with one bounded Git command", async () => {

@@ -6,6 +6,7 @@ import {
   resolveComposerAttachmentSubmitFormat,
   type PreparedComposerSendPayload,
 } from "@/composer/attachments/submit";
+import { SubmitErrorShownByCaller } from "@/composer/submit";
 import {
   isActiveCreateFlowForDraft,
   useCreateFlowStore,
@@ -34,8 +35,9 @@ type DraftAgentMachineState<TDraftAgent> =
 
 type DraftAgentMachineEvent<TDraftAgent> =
   | { type: "DRAFT_SET_ERROR"; message: string }
+  | { type: "DISMISS_ERROR" }
   | { type: "SUBMIT"; attempt: CreateAttempt; draftAgent: TDraftAgent }
-  | { type: "CREATE_FAILED"; message: string };
+  | { type: "CREATE_FAILED" };
 
 function assertNever(value: never): never {
   throw new Error(`Unhandled state: ${JSON.stringify(value)}`);
@@ -52,6 +54,10 @@ function reducer<TDraftAgent>(
       }
       return { ...state, errorMessage: event.message };
     }
+    case "DISMISS_ERROR": {
+      // A remounted view can still be "creating" here while it shows the shared failure.
+      return { tag: "draft", errorMessage: "" };
+    }
     case "SUBMIT": {
       return { tag: "creating", attempt: event.attempt, draftAgent: event.draftAgent };
     }
@@ -59,7 +65,8 @@ function reducer<TDraftAgent>(
       if (state.tag !== "creating") {
         return state;
       }
-      return { tag: "draft", errorMessage: event.message };
+      // The shared attempt holds the request failure.
+      return { tag: "draft", errorMessage: "" };
     }
     default:
       return assertNever(event);
@@ -94,7 +101,7 @@ interface SubmitContext {
 
 function throwCreateInputError(message: string, setFormError: (message: string) => void): never {
   setFormError(message);
-  throw new Error(message);
+  throw new SubmitErrorShownByCaller(message);
 }
 
 function draftOccurrenceFields(draftOccurrenceKey: string | undefined): {
@@ -221,7 +228,9 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
   // arrive, and observe the original request's failure through shared state.
   const machine = useMemo<DraftAgentMachineState<TDraftAgent>>(() => {
     if (pending?.lifecycle === "abandoned") {
-      return { tag: "draft", errorMessage: pending.errorMessage ?? "" };
+      // Request failures live on the attempt; input errors raised since then are local.
+      const localError = localMachine.tag === "draft" ? localMachine.errorMessage : "";
+      return { tag: "draft", errorMessage: pending.errorMessage ?? localError };
     }
     if (pending?.lifecycle === "active" && localMachine.tag === "draft" && initialAttempt) {
       return prepareCreateAttempt(initialAttempt, buildDraftAgent);
@@ -239,31 +248,37 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
   // any payload preparation so direct consumers cannot start two creates while
   // pasted-text/image bytes are being prepared.
   const createInputReservationRef = useRef(false);
+  const dismissPendingCreateError = useCreateFlowStore((state) => state.dismissError);
   const formErrorMessage = machine.tag === "draft" ? machine.errorMessage : "";
   const isSubmitting =
     machine.tag === "creating" ||
     (pending?.lifecycle === "active" && pending.presentation !== undefined);
 
   const draftAgent = machine.tag === "creating" ? machine.draftAgent : null;
+  const rejectSubmission = useCallback((message: string): never => {
+    dispatch({ type: "DRAFT_SET_ERROR", message });
+    throw new SubmitErrorShownByCaller(message);
+  }, []);
+  const dismissFormError = useCallback(() => {
+    dispatch({ type: "DISMISS_ERROR" });
+    dismissPendingCreateError({ draftId });
+  }, [dismissPendingCreateError, draftId]);
   const startCreateAttempt = useCallback(
     (attempt: CreateAttempt) => {
       const prepared = prepareCreateAttempt(attempt, buildDraftAgent);
       if (prepared.tag === "draft") {
-        dispatch({ type: "DRAFT_SET_ERROR", message: prepared.errorMessage });
-        throw new Error(prepared.errorMessage);
+        return rejectSubmission(prepared.errorMessage);
       }
       dispatch({ type: "SUBMIT", attempt, draftAgent: prepared.draftAgent });
     },
-    [buildDraftAgent],
+    [buildDraftAgent, rejectSubmission],
   );
 
   const runCreateAttempt = useCallback(
     async ({ attempt, cwd }: { attempt: CreateAttempt; cwd: string }) => {
       const pendingServerId = getPendingServerId();
       if (!pendingServerId) {
-        const error = new Error(t("composer.errors.noHostSelected"));
-        dispatch({ type: "DRAFT_SET_ERROR", message: error.message });
-        throw error;
+        return rejectSubmission(t("composer.errors.noHostSelected"));
       }
 
       let didCommitAttempt = false;
@@ -336,7 +351,7 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
         // hand off a created agent into the newer attempt.
         const shouldPublishFailure = didCommitAttempt || ownsPresentationAttempt();
         if (shouldPublishFailure) {
-          dispatch({ type: "CREATE_FAILED", message: resolved.message });
+          dispatch({ type: "CREATE_FAILED" });
         }
         if (!didCommitAttempt && shouldPublishFailure) {
           markPendingCreateLifecycle({
@@ -349,6 +364,9 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
           });
         }
         if (shouldPublishFailure) onCreateError?.(resolved);
+        if (shouldPublishFailure) {
+          throw new SubmitErrorShownByCaller(resolved.message, { cause: error });
+        }
         throw error;
       }
     },
@@ -360,6 +378,7 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
       onBeforeSubmit,
       onCreateError,
       onCreateSuccess,
+      rejectSubmission,
       t,
       completePendingPresentation,
     ],
@@ -394,7 +413,7 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
       createInputReservationRef.current = true;
 
       try {
-        dispatch({ type: "DRAFT_SET_ERROR", message: "" });
+        dismissFormError();
         const { attempt, pendingServerId } = await prepareDraftCreateAttempt({
           submit: {
             text,
@@ -450,6 +469,7 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
     },
     [
       allowEmptyText,
+      dismissFormError,
       draftId,
       getPendingServerId,
       isSubmitting,
@@ -514,6 +534,7 @@ export function useDraftAgentCreateFlow<TDraftAgent, TCreateResult>({
   return {
     machine,
     formErrorMessage,
+    dismissFormError,
     isSubmitting,
     draftAgent,
     handleCreateFromInput,

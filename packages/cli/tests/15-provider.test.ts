@@ -112,7 +112,6 @@ const BASELINE_CLAUDE_MODELS = [
 const FABLE_MODEL_ORDER = ["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5"] as const;
 
 let claudeModelIdsFromJson: string[] = [];
-let claudeModelsFromJson: ProviderModel[] = [];
 
 const ctx = await createE2ETestContext({ timeout: 120000 });
 // list_provider_models has a 90 s client RPC deadline; the helper's 60 s default
@@ -148,6 +147,7 @@ async function runProviderModelsJson(provider: string): Promise<ProviderModel[]>
 function assertClaudeModels(data: ProviderModel[]): void {
   const byId = new Map(data.map((model) => [model.id, model]));
 
+  assert(data.length >= 1, "claude model list should not be empty");
   assert.strictEqual(byId.size, data.length, "claude model IDs should be unique");
   assert(
     data.every((model) => model.model && model.id && model.description),
@@ -381,13 +381,8 @@ try {
     console.log("Test 10: provider models --json outputs valid JSON");
     const data = await runProviderModelsJson("claude");
     assert(Array.isArray(data), "output should be an array");
-    assert(
-      data.every((m) => m.model && m.id),
-      "each model should have name and id",
-    );
     assertClaudeModels(data);
     claudeModelIdsFromJson = data.map((m) => m.id);
-    claudeModelsFromJson = data;
     console.log("✓ provider models --json outputs valid JSON\n");
   }
 

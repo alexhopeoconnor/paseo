@@ -120,6 +120,11 @@ export function ensureEmptyDraftRecordForSubmission(
   };
 }
 
+/** A sent or abandoned draft keeps its record, and its text must not come back. */
+export function activeDraftText(record: DraftRecord | undefined): string {
+  return record?.lifecycle === "active" ? record.input.text : "";
+}
+
 export function editDraftRecordText(
   record: DraftRecord | undefined,
   text: string,

@@ -6,29 +6,24 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { RetainedPanel } from "@/components/retained-panel";
-import { PaneProvider, type PaneContextValue } from "@/panels/pane-context";
+import { PaneProvider } from "@/panels/pane-context";
 import { usePanelTab } from "@/panels/panel-instance-attributes";
 import { useWorkspaceLayoutStore, type SheetTab } from "@/stores/workspace-layout-store";
+import { testPane } from "@/test/pane";
 import { usePanelVisibility } from "./visibility";
 
-const pane: PaneContextValue = {
+const target = {
+  kind: "plugin",
+  pluginId: "codium",
+  panelId: "editor",
+  context: "workspace",
+} as const;
+
+const pane = testPane({
   workspace: workspaceRef("server", "workspace"),
-  host: "main",
   tabId: "plugin_tab",
-  target: {
-    kind: "plugin",
-    pluginId: "codium",
-    panelId: "editor",
-    context: "workspace",
-  },
-  openTab: () => {},
-  openPreferredTarget: () => {},
-  closeCurrentTab: () => {},
-  retargetCurrentTab: () => {},
-  setCurrentTabState: () => {},
-  openFileInWorkspace: () => {},
-  openImportSheet: () => {},
-};
+  target,
+});
 
 function Probe({
   observed,
@@ -63,7 +58,7 @@ describe("plugin panel visibility", () => {
 
     const render = (active: boolean) => {
       root?.render(
-        <PaneProvider value={pane}>
+        <PaneProvider {...pane}>
           <RetainedPanel active={active}>
             <Probe observed={observed} includeUndefined />
           </RetainedPanel>
@@ -81,11 +76,11 @@ describe("plugin panel visibility", () => {
   it("hides a covered plugin sheet and restores visibility when the top sheet closes", () => {
     const workspaceKey = "server:workspace";
     const sheet = (tabId: string): SheetTab => ({
-      tab: { tabId, target: pane.target, createdAt: 1 },
+      tab: { tabId, target, createdAt: 1 },
       policy: { openAsTab: true },
       parentTabId: null,
     });
-    const lower = sheet(pane.tabId);
+    const lower = sheet(pane.value.tabId);
     const upper = sheet("top_plugin");
     const observed: (boolean | undefined)[] = [];
     act(() => {
@@ -97,7 +92,7 @@ describe("plugin panel visibility", () => {
 
     act(() =>
       root?.render(
-        <PaneProvider value={pane}>
+        <PaneProvider {...pane}>
           <Probe observed={observed} />
         </PaneProvider>,
       ),

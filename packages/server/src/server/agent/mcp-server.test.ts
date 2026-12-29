@@ -1,4 +1,5 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { readAllAgentTimelineItems } from "./timeline/testing.js";
 import { AgentRunState, ForegroundPromptStart } from "./agent-run-state.js";
 import {
   createAgentSubscriptions,
@@ -27,8 +28,11 @@ import { WorkspaceInspectPayloadSchema } from "./discovery-projections.js";
 import { PaseoToolInputError } from "./tools/types.js";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { ensureAgentLoaded } from "./agent-loading.js";
+import { createTestEnsureAgentInitialized } from "./test-utils/agent-loading.js";
 import { AgentManager, type ManagedAgent } from "./agent-manager.js";
-import { AgentStorage, type StoredAgentRecord } from "./agent-storage.js";
+import { AgentProjector } from "./agent-projections.js";
+import { type StoredAgentRecord } from "./agent-storage.js";
+import { TestAgentStorage as AgentStorage } from "../test-utils/agent-storage.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import { OmpAgentClient } from "./providers/omp/agent.js";
 import { FakeOmp } from "./providers/omp/test-utils/fake-omp.js";
@@ -90,6 +94,7 @@ import { MutableDaemonConfigSchema, type AgentProfile } from "@getpaseo/protocol
 import type { DaemonConfigStore } from "../daemon-config-store.js";
 import type { BrowserToolsBroker, BrowserToolsExecuteInput } from "../browser-tools/broker.js";
 import type { BrowserToolsResponsePayload } from "../browser-tools/errors.js";
+import { workspaceReadsFromListAll } from "../test-utils/workspace-reads.js";
 
 const REPO_CWD = resolvePath("/tmp/repo");
 const TARGET_CWD = resolvePath("/tmp/target");
@@ -254,6 +259,7 @@ interface TestDeps {
 }
 
 function buildAgentManagerSpies() {
+  const getAgent = vi.fn();
   return {
     createAgent: vi.fn(),
     waitForAgentEvent: vi.fn().mockResolvedValue({
@@ -261,11 +267,7 @@ function buildAgentManagerSpies() {
       permission: null,
       lastMessage: null,
     }),
-    assertSettingsMutationAllowedDuringSwitch: vi.fn(),
-    setAgentMode: vi.fn().mockResolvedValue(undefined),
-    setAgentModel: vi.fn().mockResolvedValue(undefined),
-    setAgentThinkingOption: vi.fn().mockResolvedValue(undefined),
-    setAgentOptions: vi.fn().mockResolvedValue(undefined),
+    applyAgentConfig: vi.fn().mockResolvedValue(null),
     setLabels: vi.fn().mockResolvedValue(undefined),
     setTitle: vi.fn().mockResolvedValue(undefined),
     updateAgentMetadata: vi.fn().mockResolvedValue(undefined),
@@ -273,20 +275,33 @@ function buildAgentManagerSpies() {
     getArchiveOperation: vi.fn().mockResolvedValue(null),
     getArchiveOperations: vi.fn().mockResolvedValue(new Map()),
     notifyAgentState: vi.fn(),
-    getAgent: vi.fn(),
+    getAgent,
+    getActiveCaller: vi.fn().mockReturnValue(null),
     getAgentBackgroundWorkSummary: vi.fn().mockReturnValue(undefined),
     listAgentBackgroundWork: vi.fn().mockReturnValue([]),
     getAgentWaitingOn: vi.fn().mockReturnValue(0),
     getAgentLocalWaitingOn: vi.fn().mockReturnValue(0),
     getLastAssistantMessage: vi.fn().mockResolvedValue(null),
     listAgents: vi.fn().mockReturnValue([]),
-    getTimeline: vi.fn().mockReturnValue([]),
-    resumeAgentFromPersistence: vi.fn(),
+    describeTimeline: vi.fn().mockResolvedValue({
+      epoch: "epoch-test",
+      seq: 0,
+      size: 0,
+      retirementCount: 0,
+      activeSegmentStartSeq: 0,
+      rewind: null,
+      providerSwitch: null,
+    }),
+    walkTimelineBack: vi.fn(async function* () {}),
+    loadAgentFromRecord: vi.fn(),
     hasStoredHistory: vi.fn().mockResolvedValue(false),
     appendTimelineItem: vi.fn().mockResolvedValue(undefined),
     emitLiveTimelineItem: vi.fn().mockResolvedValue(undefined),
     getPluginTools: () => [],
     effectiveOptionsFor: (_provider: string, own?: Record<string, unknown>) => own ?? {},
+    resolveCapabilitiesFor: () => null,
+    ensureAgentInitialized: createTestEnsureAgentInitialized(getAgent),
+    ensureInteractiveSession: vi.fn(async (agentId: string) => getAgent(agentId)),
     reloadStalePluginSession: async () => {},
     hasInFlightRun: vi.fn().mockReturnValue(false),
     hasPendingTurnWork: vi.fn().mockReturnValue(false),
@@ -300,6 +315,9 @@ function buildAgentManagerSpies() {
     tryRunOutOfBand: vi.fn().mockReturnValue(false),
     subscribe: vi.fn().mockReturnValue(() => {}),
     onStop: () => () => {},
+    supersedePendingResume: vi.fn().mockReturnValue(false),
+    hasPendingActivity: () => false,
+    stopPendingResume: async () => {},
     streamAgent: vi.fn(
       (agentId: string, _prompt: unknown, _options: unknown, start?: ForegroundPromptStart) => {
         const runs = new AgentRunState();
@@ -326,6 +344,8 @@ function buildAgentStorageSpies() {
     listActive: vi.fn().mockResolvedValue([]),
     listByWorkspace: vi.fn().mockResolvedValue([]),
     listByWorkspaces: vi.fn().mockResolvedValue([]),
+    listIdsByPrefix: async () => [],
+    listIdsByTitle: async () => [],
     lastUserMessageAtByWorkspace: async () => new Map<string, string>(),
     remove: vi.fn(),
   };
@@ -703,6 +723,9 @@ class BoundaryAgentStorageFake {
   async listByWorkspaces() {
     return [];
   }
+  async listIdsByPrefix() {
+    return [];
+  }
   async lastUserMessageAtByWorkspace() {
     return new Map<string, string>();
   }
@@ -714,6 +737,10 @@ class BoundaryAgentStorageFake {
 class BoundaryProviderSnapshotManagerFake {
   public listRegisteredProviderIds(): AgentProvider[] {
     return [];
+  }
+
+  public peek(): { modes: [] } {
+    return { modes: [] };
   }
 
   public hasProvider(): boolean {
@@ -837,8 +864,9 @@ function createPaseoWorktreeForMcpTest(options: {
   };
   const workspaceRegistry: WorkspaceRegistry = {
     initialize: async () => {},
-    existsOnDisk: async () => true,
+    hasPersistedState: async () => true,
     get: async (workspaceId: string) => workspaces.get(workspaceId) ?? null,
+    ...workspaceReadsFromListAll,
     listAll: async () => Array.from(workspaces.values()),
     listActive: async () => Array.from(workspaces.values()).filter((w) => !w.archivedAt),
     update: async (workspaceId, updater) => {
@@ -958,6 +986,10 @@ async function createAgentMcpServer(
       logger: options.logger,
       ...createSubscriptionObservation({
         ...options,
+        agentProjector: new AgentProjector({
+          agentManager: options.agentManager,
+          providerSnapshotManager: options.providerSnapshotManager,
+        }),
         waitForResume: async () => {},
         messages: () => messages,
         serverId: options.serverId ?? "self",
@@ -997,6 +1029,35 @@ async function createAgentMcpServer(
 }
 
 describe("bundled Paseo skill", () => {
+  it("keeps agent launch examples independent of provider models and modes", async () => {
+    const skill = await readFile(
+      new URL("../../../../../skills/paseo/SKILL.md", import.meta.url),
+      "utf8",
+    );
+    const lines = skill.split("\n");
+    const createAgent = lines.find((line) => line.startsWith("**`create_agent`**"));
+    expect(createAgent).toContain("<provider>/<model>");
+    expect(createAgent).not.toMatch(/[\w.-]+\/[\w.-]+/);
+    const commands = lines.filter((line) => line.startsWith("paseo run "));
+    const launches = commands.map((command) => {
+      expect(command).not.toMatch(/--(?:mode|model)(?:=|\s)/);
+      const providers = [...command.matchAll(/--provider(?:=|\s+)(\S+)/g)];
+      expect(providers).toHaveLength(1);
+      const provider = providers[0]?.[1];
+      expect(provider).toBeOneOf(["<provider>", "<provider>/<model>"]);
+      return { provider, command };
+    });
+    const existing = expect.stringContaining("--workspace <workspace-id>");
+    const worktree = expect.stringContaining("--new-workspace worktree");
+    expect(launches).toEqual(
+      expect.arrayContaining([
+        { provider: "<provider>/<model>", command: existing },
+        { provider: "<provider>/<model>", command: worktree },
+        { provider: "<provider>", command: existing },
+      ]),
+    );
+  });
+
   it("documents only advertised create_workspace input names", async () => {
     const server = await createAgentMcpServer({
       agentManager: new BoundaryAgentManagerFake() as AgentManager,
@@ -1726,6 +1787,54 @@ describe("create_agent MCP tool", () => {
   });
   const ensureWorkspaceForCreate = async () => "workspace-created";
 
+  it("advertises the provider/model format without recommending a fixed model", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      ensureWorkspaceForCreate,
+      logger,
+    });
+    const client = await connectInMemoryMcpClient(server);
+
+    try {
+      const { tools } = await client.listTools();
+      const createAgent = tools.find((tool) => tool.name === "create_agent");
+      expect(createAgent).toMatchObject({
+        description: expect.stringContaining("<provider>/<model>"),
+        inputSchema: {
+          properties: {
+            provider: { description: expect.stringContaining("<provider>/<model>") },
+          },
+          required: expect.arrayContaining(["provider"]),
+        },
+      });
+      expect(createAgent?.description).not.toContain("gpt-5.4");
+      expect(JSON.stringify(createAgent?.inputSchema.properties?.provider)).not.toContain(
+        "list_models",
+      );
+      expect(JSON.stringify(createAgent?.inputSchema.properties?.provider)).not.toContain(
+        "gpt-5.4",
+      );
+
+      for (const provider of ["codex", "codex/"]) {
+        const result = await client.callTool({
+          name: "create_agent",
+          arguments: { title: "Test worker", provider, initialPrompt: "Reply OK." },
+        });
+        expect(result.isError).toBe(true);
+        expect(result.content).toEqual([
+          { type: "text", text: expect.stringContaining("<provider>/<model>") },
+        ]);
+        expect(JSON.stringify(result.content)).not.toContain("gpt-5.4");
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("requires a concise title no longer than 60 characters", async () => {
     const { agentManager, agentStorage } = createTestDeps();
     const server = await createAgentMcpServer({
@@ -1826,7 +1935,7 @@ describe("create_agent MCP tool", () => {
     expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
       expect.objectContaining({ cwd: existingCwd }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -1969,7 +2078,7 @@ describe("create_agent MCP tool", () => {
         cwd: existingCwd,
       }),
       undefined,
-      { workspaceId: "wks_existing", background: false },
+      expect.objectContaining({ workspaceId: "wks_existing", background: false }),
     );
   });
 
@@ -2013,7 +2122,7 @@ describe("create_agent MCP tool", () => {
         providerOptions: { fast_mode: true },
       }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -2209,7 +2318,7 @@ describe("create_agent MCP tool", () => {
         title: "Fix auth bug",
       }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -2244,7 +2353,7 @@ describe("create_agent MCP tool", () => {
         title: "Fix auth",
       }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -2285,11 +2394,11 @@ describe("create_agent MCP tool", () => {
         thinkingOptionId: "think-hard",
       }),
       undefined,
-      {
+      expect.objectContaining({
         labels: { source: "mcp" },
         workspaceId: "workspace-created",
         background: false,
-      },
+      }),
     );
   });
 
@@ -2392,7 +2501,10 @@ describe("create_agent MCP tool", () => {
           title: "Directory agent",
         }),
         undefined,
-        { workspaceId: "workspace-directory-auto-title", background: false },
+        expect.objectContaining({
+          workspaceId: "workspace-directory-auto-title",
+          background: false,
+        }),
       );
       expect(workspaceRecords.get("workspace-directory-auto-title")).toMatchObject({
         title: "Directory Workspace Title",
@@ -2699,6 +2811,9 @@ describe("create_agent MCP tool", () => {
       expect(archiveWorkspaceRecord).toHaveBeenCalledWith(
         "ws-archive-tool-worktree",
         expect.any(String),
+        expect.objectContaining({
+          caller: expect.objectContaining({ account: expect.objectContaining({ id: "system" }) }),
+        }),
       );
       expect(markWorkspaceArchiving).toHaveBeenCalledWith(
         ["ws-archive-tool-worktree"],
@@ -3415,7 +3530,12 @@ describe("create_agent MCP tool", () => {
       background: true,
     });
     expect(created.structuredContent.workspaceId).toBe("ws-background");
-    expect(createCalls).toEqual([{ cwd: process.cwd(), context: { background: true } }]);
+    expect(createCalls).toEqual([
+      {
+        cwd: process.cwd(),
+        context: expect.objectContaining({ background: true }),
+      },
+    ]);
 
     const listed = await registeredTool(server, "list_workspaces").handler({});
     expect(listed.structuredContent.workspaces).toEqual([]);
@@ -3627,14 +3747,14 @@ describe("create_agent MCP tool", () => {
         cwd: subdir,
       }),
       undefined,
-      {
+      expect.objectContaining({
         labels: {
           [PARENT_AGENT_ID_LABEL]: "voice-agent",
           source: "voice",
         },
         workspaceId: "wks_voice",
         background: false,
-      },
+      }),
     );
     await rm(baseDir, { recursive: true, force: true });
   });
@@ -3838,8 +3958,7 @@ describe("create_agent MCP tool", () => {
         targetAgentId: "remote-agent",
         targetServerId: "srv_remote",
         boundToParent: false,
-        initiallyActive: false,
-        awaitingInitialRun: false,
+        initialState: { kind: "created" },
       });
 
       const response = await invokeToolWithParsedInput(
@@ -3953,13 +4072,13 @@ describe("create_agent MCP tool", () => {
         cwd: existingCwd,
       }),
       undefined,
-      {
+      expect.objectContaining({
         labels: {
           source: "handoff",
         },
         workspaceId: "wks_parent",
         background: false,
-      },
+      }),
     );
   });
 
@@ -4015,13 +4134,13 @@ describe("create_agent MCP tool", () => {
         providerOptions: { fast_mode: true },
       }),
       undefined,
-      {
+      expect.objectContaining({
         labels: {
           [PARENT_AGENT_ID_LABEL]: "parent-agent",
         },
         workspaceId: "wks_parent",
         background: false,
-      },
+      }),
     );
   });
 
@@ -4157,10 +4276,12 @@ describe("create_agent MCP tool", () => {
     });
     expect(configArg.mcpServers).toBeUndefined();
     expect(agentIdArg).toBeUndefined();
-    expect(optionsArg).toEqual({
-      workspaceId: "workspace-created",
-      background: false,
-    });
+    expect(optionsArg).toEqual(
+      expect.objectContaining({
+        workspaceId: "workspace-created",
+        background: false,
+      }),
+    );
   });
 
   it("rejects an explicit mode that is not valid for the target provider", async () => {
@@ -4237,7 +4358,7 @@ describe("create_agent MCP tool", () => {
     expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
       expect.objectContaining({ modeId: "dynamic" }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -4276,7 +4397,7 @@ describe("create_agent MCP tool", () => {
     expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
       expect.objectContaining({ modeId: "build", providerOptions: { auto_accept: true } }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -4697,7 +4818,8 @@ describe("send_agent_prompt MCP tool", () => {
       steering: "accepted",
       applied: "steer",
       outcome: "steered",
-      guidance: "Steering the running turn.",
+      expectedDisposition: "steered",
+      guidance: "Steered the running turn.",
     },
     {
       agentScoped: true,
@@ -4729,7 +4851,8 @@ describe("send_agent_prompt MCP tool", () => {
       steering: "accepted",
       applied: "steer",
       outcome: "steered",
-      guidance: "Steering the running turn.",
+      expectedDisposition: "steered",
+      guidance: "Steered the running turn.",
     },
     {
       agentScoped: true,
@@ -4740,14 +4863,14 @@ describe("send_agent_prompt MCP tool", () => {
       guidance: 'provider cannot steer, so "steer" also waits until the current turn ends',
     },
     // A provider that can steer may refuse one steer mid-turn; keep the message queued instead of
-    // replacing the running turn.
+    // replacing the running turn and tell the caller honestly that it queued.
     {
       agentScoped: true,
       behavior: "steer",
       steering: "unavailable",
-      applied: "steer",
+      applied: "queue",
       outcome: "queued",
-      guidance: "Steering the running turn.",
+      guidance: "could not be steered mid-turn",
     },
     {
       agentScoped: true,
@@ -4755,7 +4878,8 @@ describe("send_agent_prompt MCP tool", () => {
       steering: "accepted",
       applied: "interrupt",
       outcome: "replaced",
-      guidance: "Interrupting the running turn.",
+      expectedDisposition: "turn_started",
+      guidance: "Interrupted the running turn and started a new turn with your message.",
     },
     { agentScoped: false, behavior: undefined, steering: "accepted", outcome: "replaced" },
     { agentScoped: false, behavior: "steer", steering: "accepted", outcome: "steered" },
@@ -4813,11 +4937,21 @@ describe("send_agent_prompt MCP tool", () => {
           outcome !== "queued",
         );
         if ("applied" in scenario) {
-          expect(response.structuredContent).toMatchObject({
-            success: true,
-            deliveryStatus: "queued",
-            activeTurnBehavior: scenario.applied,
-          });
+          if ("expectedDisposition" in scenario) {
+            expect(response.structuredContent).toMatchObject({
+              success: true,
+              disposition: scenario.expectedDisposition,
+              activeTurnBehavior: scenario.applied,
+            });
+            expect(response.structuredContent).not.toHaveProperty("deliveryStatus");
+          } else {
+            expect(response.structuredContent).toMatchObject({
+              success: true,
+              deliveryStatus: "queued",
+              activeTurnBehavior: scenario.applied,
+            });
+            expect(response.structuredContent).not.toHaveProperty("disposition");
+          }
           expect(response.structuredContent.guidance).toContain(scenario.guidance);
         }
         if (outcome === "queued") {
@@ -4890,7 +5024,7 @@ describe("send_agent_prompt MCP tool", () => {
           restore = manager.unarchiveSnapshot(recipient.id);
           await closing.started;
         }
-        const response = await mcpClient.callTool({
+        const callPromise = mcpClient.callTool({
           name: "send_agent_prompt",
           arguments: {
             agentId: recipient.id,
@@ -4898,15 +5032,31 @@ describe("send_agent_prompt MCP tool", () => {
             activeTurnBehavior,
           },
         });
-        expect(response.structuredContent).toMatchObject({
-          success: true,
-          deliveryStatus: "queued",
-          activeTurnBehavior,
-        });
+        if (history === "restoring") {
+          await vi.waitFor(async () => {
+            expect((await serverDeliveries.get(server)!.list(recipient.id)).items).toHaveLength(1);
+          });
+          releaseHistoryClose?.();
+        }
+        const response = await callPromise;
+        if (activeTurnBehavior === "queue") {
+          expect(response.structuredContent).toMatchObject({
+            success: true,
+            deliveryStatus: "queued",
+            activeTurnBehavior,
+          });
+        } else {
+          expect(response.structuredContent).toMatchObject({
+            success: true,
+            disposition: "turn_started",
+            activeTurnBehavior,
+            status: "running",
+          });
+          expect(response.structuredContent).not.toHaveProperty("deliveryStatus");
+        }
         const dispatch = serverDeliveries
           .get(server)!
           .waitForDispatch(recipient.id, AbortSignal.timeout(5_000));
-        releaseHistoryClose?.();
         await Promise.all([restore, dispatch]);
         expect((await storage.get(recipient.id))?.archivedAt).toBeNull();
         expect(manager.getAgent(recipient.id)?.lifecycle).toBe("running");
@@ -4950,11 +5100,12 @@ describe("send_agent_prompt MCP tool", () => {
         },
       );
       expect(response.structuredContent).toMatchObject({
-        deliveryStatus: "queued",
+        disposition: "turn_started",
         activeTurnBehavior: "steer",
       });
+      expect(response.structuredContent).not.toHaveProperty("deliveryStatus");
       expect(response.structuredContent.guidance).toContain(
-        "The agent is idle, so your message starts a turn now.",
+        "Started a new turn with your message.",
       );
       expect(client.sessions[1]!.prompts).toHaveLength(1);
     } finally {
@@ -5162,7 +5313,7 @@ describe("send_agent_prompt MCP tool", () => {
 
     const unsubscribedResponse = await tool.handler(parsed.data as Record<string, unknown>);
     expect(unsubscribedResponse.structuredContent).toMatchObject({
-      deliveryStatus: "queued",
+      disposition: "turn_started",
       subscribed: false,
     });
     expect(unsubscribedResponse.structuredContent.guidance).toContain("subscribe_agent");
@@ -5173,7 +5324,7 @@ describe("send_agent_prompt MCP tool", () => {
     });
     const subscribedResponse = await tool.handler(parsed.data as Record<string, unknown>);
     expect(subscribedResponse.structuredContent).toMatchObject({
-      deliveryStatus: "queued",
+      disposition: "turn_started",
       subscribed: true,
     });
     expect(subscribedResponse.structuredContent.guidance).toContain(
@@ -5280,10 +5431,10 @@ describe("send_agent_prompt MCP tool", () => {
         unsubscribe();
         expect(response.structuredContent).toMatchObject({
           success: true,
-          deliveryStatus: "queued",
+          disposition: "turn_started",
         });
         if (!immediateFinish) {
-          expect(response.structuredContent.deliveryStatus).toBe("queued");
+          expect(response.structuredContent).not.toHaveProperty("deliveryStatus");
           if (failure) childClient.sessions[0]!.failTurn("Retry failed");
           else childClient.sessions[0]!.finishTurn("Retry done");
         }
@@ -5350,10 +5501,11 @@ describe("send_agent_prompt MCP tool", () => {
             },
             scenario !== "out_of_band",
           );
-          expect(response.structuredContent).toMatchObject({
-            success: true,
-            deliveryStatus: "queued",
-          });
+          expect(response.structuredContent).toMatchObject(
+            scenario === "out_of_band_interrupt"
+              ? { success: true, disposition: "out_of_band" }
+              : { success: true, deliveryStatus: "queued" },
+          );
           expect(childClient.sessions[0]!.prompts).toHaveLength(1);
           expect(parseAgentMessage(childClient.sessions[0]!.prompts[0])).toMatchObject({
             source: { kind: "agent-message", agentId: parent.id },
@@ -5445,7 +5597,7 @@ describe("send_agent_prompt MCP tool", () => {
       });
       const response = await pending;
       expect(response.structuredContent).toMatchObject({
-        deliveryStatus: "queued",
+        disposition: "turn_started",
         subscribed: true,
         guidance: expect.stringContaining("You are subscribed to this agent"),
       });
@@ -5506,7 +5658,7 @@ describe("send_agent_prompt MCP tool", () => {
       });
       expect(sent.structuredContent).toMatchObject({
         success: true,
-        deliveryStatus: "queued",
+        disposition: "turn_started",
       });
       const childSession = childClient.sessions[0]!;
       await vi.waitFor(() => expect(childSession.prompts).toHaveLength(2));
@@ -5582,7 +5734,11 @@ describe("send_agent_prompt MCP tool", () => {
       acknowledgeTurnStart();
       const response = await pending;
 
-      expect(response.structuredContent).toMatchObject({ success: true, deliveryStatus: "queued" });
+      expect(response.structuredContent).toMatchObject({
+        success: true,
+        disposition: "turn_started",
+        status: "running",
+      });
       expect(agentManager.getAgent(child.id)?.lifecycle).toBe("running");
 
       childSession.finishTurn();
@@ -5655,7 +5811,7 @@ describe("send_agent_prompt MCP tool", () => {
       unsubscribe();
       expect(response.structuredContent).toMatchObject({
         success: true,
-        deliveryStatus: "queued",
+        disposition: "turn_started",
       });
       await vi.waitFor(() => expect(agentManager.getAgent(child.id)?.lifecycle).toBe("idle"));
       await vi.waitFor(() => {
@@ -5782,6 +5938,8 @@ describe("message order for one recipient", () => {
       personPromptsAdmitted: () => personPromptsAdmitted,
       /** Stop reached the queue: what it holds waits for the recipient's next prompt. */
       queueIsHeld: () => !delivery.hasPending(recipient.id),
+      /** Messages currently in the recipient's queue. */
+      pendingCount: () => delivery.pendingMessageIds(recipient.id).length,
       stop: () =>
         invokeToolWithParsedInput(registeredTool(agentServer, "cancel_agent"), {
           agentId: recipient.id,
@@ -5852,7 +6010,7 @@ describe("message order for one recipient", () => {
 
       expect(recipient.session.prompts).toHaveLength(2);
       expect(recipient.session.prompts[1]).toBe("Pause the release");
-      const rows = await recipient.agentManager.getTimeline(recipient.recipientId);
+      const rows = await readAllAgentTimelineItems(recipient.agentManager, recipient.recipientId);
       expect(rows.flatMap((row) => (row.type === "user_message" ? [row.text] : []))).toEqual([
         "Pause the release",
       ]);
@@ -5955,10 +6113,15 @@ describe("message order for one recipient", () => {
       const person = recipient.personSends("Run the migration").catch(() => undefined);
       await vi.waitFor(() => expect(recipient.session.prompts).toHaveLength(2));
       // The interrupt waits for the starting turn before it can replace it.
-      await recipient.agentSends("Skip the backup", "interrupt", false);
+      const skipped = recipient.agentSends("Skip the backup", "interrupt", false);
+      await vi.waitFor(() => expect(recipient.pendingCount()).toBe(1));
 
       await recipient.stop();
       await person;
+      expect((await skipped).structuredContent).toMatchObject({
+        deliveryStatus: "queued",
+        activeTurnBehavior: "queue",
+      });
 
       // The next prompt is sent after the interrupt's dispatch has ended, so it runs alone and
       // reopens the held interrupt to run after this turn finishes.
@@ -5981,7 +6144,8 @@ describe("message order for one recipient", () => {
       recipient.session.holdTurnStart();
       const person = recipient.personSends("Run the migration").catch(() => undefined);
       await vi.waitFor(() => expect(recipient.session.prompts).toHaveLength(2));
-      await recipient.agentSends("Skip the backup", "interrupt", false);
+      const skipped = recipient.agentSends("Skip the backup", "interrupt", false);
+      await vi.waitFor(() => expect(recipient.pendingCount()).toBe(1));
 
       const providerStops = recipient.session.holdInterrupt();
       const stopping = recipient.stop();
@@ -5990,6 +6154,10 @@ describe("message order for one recipient", () => {
       providerStops();
       await stopping;
       await person;
+      expect((await skipped).structuredContent).toMatchObject({
+        deliveryStatus: "queued",
+        activeTurnBehavior: "queue",
+      });
       expect(recipient.session.prompts).toHaveLength(2);
 
       // The interrupt from before the Stop waits for the later steer's quiet window.
@@ -6012,17 +6180,20 @@ describe("message order for one recipient", () => {
       const person = recipient.personSends("Run the migration").catch(() => undefined);
       await vi.waitFor(() => expect(recipient.session.prompts).toHaveLength(2));
       // The interrupt waits for the starting turn, and the steer's closed window waits behind it.
-      await recipient.agentSends("Skip the backup", "interrupt", false);
+      const skipped = recipient.agentSends("Skip the backup", "interrupt", false);
+      await vi.waitFor(() => expect(recipient.pendingCount()).toBe(1));
       await recipient.agentSends("Use the staging database");
       recipient.advance(2000);
 
       const providerStops = recipient.session.holdInterrupt();
       const stopping = recipient.stop();
       await vi.waitFor(() => expect(recipient.queueIsHeld()).toBe(true));
-      await recipient.agentSends("Stop after the schema step", "interrupt", false);
+      const stopAfter = recipient.agentSends("Stop after the schema step", "interrupt", false);
+      await vi.waitFor(() => expect(recipient.pendingCount()).toBe(3));
       providerStops();
       await stopping;
       await person;
+      await Promise.all([skipped, stopAfter]);
       await recipient.settled();
 
       expect(recipient.session.prompts).toHaveLength(3);
@@ -6588,7 +6759,7 @@ describe("send_agent_prompt MCP tool to an OMP child", () => {
         expect(agentManager.getAgent(childId)?.activeTurnId).toBe(activeTurnId);
         expect(response.structuredContent).toMatchObject({
           success: true,
-          deliveryStatus: "queued",
+          disposition: "out_of_band",
           status: "running",
         });
         expect(ompSession.abortRequested).toBe(false);
@@ -6656,8 +6827,8 @@ describe("send_agent_prompt MCP tool to an OMP child", () => {
 
       expect(response.structuredContent).toMatchObject({
         success: true,
-        deliveryStatus: "queued",
-        status: "idle",
+        disposition: "out_of_band",
+        status: "running",
       });
       await vi.waitFor(() => {
         expect(ompSession.prompts).toEqual([
@@ -6718,10 +6889,13 @@ describe("update_agent MCP tool", () => {
 
     const response = await tool.handler(input);
 
-    expect(spies.agentManager.setAgentMode).toHaveBeenCalledWith("agent-1", "full-access");
-    expect(spies.agentManager.setAgentModel).toHaveBeenCalledWith("agent-1", "gpt-5.4");
-    expect(spies.agentManager.setAgentThinkingOption).toHaveBeenCalledWith("agent-1", "high");
-    expect(spies.agentManager.setAgentOptions).toHaveBeenCalledWith("agent-1", { fast_mode: true });
+    expect(spies.agentManager.applyAgentConfig).toHaveBeenCalledTimes(1);
+    expect(spies.agentManager.applyAgentConfig).toHaveBeenCalledWith("agent-1", {
+      modelId: "gpt-5.4",
+      modeId: "full-access",
+      thinkingOptionId: "high",
+      options: { fast_mode: true },
+    });
     expect(spies.agentManager.updateAgentMetadata).toHaveBeenCalledWith("agent-1", {
       title: "Updated agent",
       labels: { role: "worker" },
@@ -6743,45 +6917,13 @@ describe("update_agent MCP tool", () => {
 
     expect(response.structuredContent).toEqual({ success: true });
     expect(spies.agentManager.updateAgentMetadata).not.toHaveBeenCalled();
-    expect(spies.agentManager.setAgentMode).not.toHaveBeenCalled();
-    expect(spies.agentManager.setAgentModel).not.toHaveBeenCalled();
-    expect(spies.agentManager.setAgentThinkingOption).not.toHaveBeenCalled();
-    expect(spies.agentManager.setAgentOptions).not.toHaveBeenCalled();
-  });
-
-  it("rejects settings during a provider switch before resuming or applying them", async () => {
-    const { agentManager, agentStorage, spies } = createTestDeps();
-    spies.agentManager.assertSettingsMutationAllowedDuringSwitch.mockImplementation(() => {
-      throw new Error("Cannot update settings while agent agent-1 is switching providers");
-    });
-    const server = await createAgentMcpServer({
-      agentManager,
-      agentStorage,
-      providerSnapshotManager: createOpenCodeManager().manager,
-      logger,
-    });
-
-    await expect(
-      registeredTool(server, "update_agent").handler({
-        agentId: "agent-1",
-        settings: { modeId: "full-access" },
-      }),
-    ).rejects.toThrow("switching providers");
-    await expect(
-      registeredTool(server, "set_agent_mode").handler({
-        agentId: "agent-1",
-        modeId: "full-access",
-      }),
-    ).rejects.toThrow("switching providers");
-
-    expect(spies.agentManager.resumeAgentFromPersistence).not.toHaveBeenCalled();
-    expect(spies.agentManager.setAgentMode).not.toHaveBeenCalled();
+    expect(spies.agentManager.applyAgentConfig).not.toHaveBeenCalled();
   });
 
   it("does not update metadata when runtime settings fail", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     spies.agentManager.getAgent.mockReturnValue(createManagedAgent({ id: "agent-1" }));
-    spies.agentManager.setAgentOptions.mockRejectedValue(new Error("unsupported feature"));
+    spies.agentManager.applyAgentConfig.mockRejectedValue(new Error("unsupported feature"));
     const server = await createAgentMcpServer({
       agentManager,
       agentStorage,
@@ -7071,7 +7213,6 @@ describe("update_workspace MCP tool", () => {
       kind: "local_checkout",
       title: null,
       background: false,
-      parentWorkspaceId: null,
       metadata: {
         existing: "keep",
         issues: [
@@ -7651,6 +7792,33 @@ describe("update_schedule MCP tool", () => {
       inspect: vi.fn(async () => stored),
     } as unknown as ScheduleService;
   }
+
+  it("accepts 36 hours as an expiry but leaves the schedule unchanged for a 36-hour cadence", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const updates: UpdateScheduleInput[] = [];
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: scheduleServiceWithUpdate(async (input) => {
+        updates.push(input);
+        return makeStoredSchedule();
+      }),
+      logger,
+    });
+    const tool = registeredTool(server, "update_schedule");
+    const id = "schedule-1";
+    const before = Date.now();
+    await tool.handler({ id, expiresIn: "1d12h" });
+    const expiry = Date.parse(updates[0].expiresAt!);
+    expect(expiry).toBeGreaterThanOrEqual(before + 36 * 3_600_000);
+    expect(expiry).toBeLessThanOrEqual(Date.now() + 36 * 3_600_000);
+
+    await expect(tool.handler({ id, every: "1d12h" })).rejects.toThrow(
+      "cannot be represented faithfully by five-field cron",
+    );
+    expect(updates).toHaveLength(1);
+  });
 
   it("calls scheduleService.update with correct input", async () => {
     const { agentManager, agentStorage } = createTestDeps();
@@ -9263,6 +9431,41 @@ describe("agent snapshot MCP serialization", () => {
     ]);
   });
 
+  function stubActivityTimeline(
+    spies: ReturnType<typeof buildAgentManagerSpies>,
+    items: readonly Record<string, unknown>[],
+  ): { batchSizes: Array<number | undefined>; getYieldedCount: () => number } {
+    const rows = items.map((item, index) => ({
+      seq: index + 1,
+      seqStart: index + 1,
+      seqEnd: index + 1,
+      timestamp: "2026-04-11T00:00:00.000Z",
+      item,
+    }));
+    const batchSizes: Array<number | undefined> = [];
+    let yielded = 0;
+    spies.describeTimeline.mockResolvedValue({
+      epoch: "epoch-test",
+      seq: rows.length,
+      size: rows.length,
+      retirementCount: 0,
+      activeSegmentStartSeq: 0,
+      rewind: null,
+      providerSwitch: null,
+    });
+    spies.walkTimelineBack.mockImplementation(async function* (
+      _id: string,
+      options?: { batchSize?: number },
+    ) {
+      batchSizes.push(options?.batchSize);
+      for (let index = rows.length - 1; index >= 0; index -= 1) {
+        yielded += 1;
+        yield rows[index]!;
+      }
+    });
+    return { batchSizes, getYieldedCount: () => yielded };
+  }
+
   it("loads archived agents before reading get_agent_activity", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     const record = createStoredRecord({ id: "archived-activity-agent" });
@@ -9273,11 +9476,11 @@ describe("agent snapshot MCP serialization", () => {
     let resumed = false;
     spies.agentManager.getAgent.mockImplementation(() => (resumed ? snapshot : null));
     spies.agentStorage.get.mockResolvedValue(record);
-    spies.agentManager.resumeAgentFromPersistence.mockImplementation(async () => {
+    spies.agentManager.loadAgentFromRecord.mockImplementation(async () => {
       resumed = true;
       return snapshot;
     });
-    spies.agentManager.getTimeline.mockReturnValue([
+    stubActivityTimeline(spies.agentManager, [
       {
         kind: "status",
         timestamp: "2026-04-11T00:00:00.000Z",
@@ -9301,7 +9504,7 @@ describe("agent snapshot MCP serialization", () => {
         currentModeId: "default",
       }),
     );
-    expect(spies.agentManager.resumeAgentFromPersistence).toHaveBeenCalled();
+    expect(spies.agentManager.loadAgentFromRecord).toHaveBeenCalled();
   });
 
   it("reads get_agent_activity from stored history without resuming the provider", async () => {
@@ -9310,9 +9513,7 @@ describe("agent snapshot MCP serialization", () => {
     spies.agentManager.getAgent.mockReturnValue(null);
     spies.agentStorage.get.mockResolvedValue(record);
     spies.agentManager.hasStoredHistory.mockResolvedValue(true);
-    spies.agentManager.getTimeline.mockReturnValue([
-      { type: "assistant_message", text: "Stored reply" },
-    ]);
+    stubActivityTimeline(spies.agentManager, [{ type: "assistant_message", text: "Stored reply" }]);
 
     const server = await createAgentMcpServer({
       agentManager,
@@ -9330,21 +9531,16 @@ describe("agent snapshot MCP serialization", () => {
         currentModeId: "plan",
       }),
     );
-    expect(spies.agentManager.resumeAgentFromPersistence).not.toHaveBeenCalled();
+    expect(spies.agentManager.loadAgentFromRecord).not.toHaveBeenCalled();
   });
 
   it("get_agent_activity limit counts projected messages, not raw deltas", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     const snapshot = createManagedAgent({ id: "live-activity-agent", currentModeId: "default" });
     spies.agentManager.getAgent.mockReturnValue(snapshot);
-    spies.agentManager.getTimeline.mockReturnValue([
+    stubActivityTimeline(spies.agentManager, [
       { type: "user_message", text: "Say hi" },
-      { type: "assistant_message", text: "Hello " },
-      { type: "assistant_message", text: "world" },
-      { type: "assistant_message", text: "." },
-      { type: "assistant_message", text: " How" },
-      { type: "assistant_message", text: " are" },
-      { type: "assistant_message", text: " you?" },
+      { type: "assistant_message", text: "Hello world. How are you?" },
     ]);
 
     const server = await createAgentMcpServer({
@@ -9364,16 +9560,13 @@ describe("agent snapshot MCP serialization", () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     const snapshot = createManagedAgent({ id: "live-activity-agent-2", currentModeId: "default" });
     spies.agentManager.getAgent.mockReturnValue(snapshot);
-    spies.agentManager.getTimeline.mockReturnValue([
+    stubActivityTimeline(spies.agentManager, [
       { type: "user_message", text: "u1" },
-      { type: "assistant_message", text: "first " },
-      { type: "assistant_message", text: "answer" },
+      { type: "assistant_message", text: "first answer" },
       { type: "user_message", text: "u2" },
-      { type: "assistant_message", text: "second " },
-      { type: "assistant_message", text: "answer" },
+      { type: "assistant_message", text: "second answer" },
       { type: "user_message", text: "u3" },
-      { type: "assistant_message", text: "third " },
-      { type: "assistant_message", text: "answer" },
+      { type: "assistant_message", text: "third answer" },
     ]);
 
     const server = await createAgentMcpServer({
@@ -9391,6 +9584,63 @@ describe("agent snapshot MCP serialization", () => {
     expect(content).not.toContain("[User] u2");
     expect(content).not.toContain("second answer");
     expect(content).not.toContain("first answer");
+  });
+
+  it.each([
+    {
+      name: "get_agent_activity defaults to the newest 200 entries with Showing 200 of N via bounded backward batches",
+      agentId: "activity-default-200",
+      total: 250,
+      limit: undefined,
+      expectedCount: 200,
+    },
+    {
+      name: "get_agent_activity honors explicit limit > 200 via bounded backward batches",
+      agentId: "activity-explicit-250",
+      total: 350,
+      limit: 250,
+      expectedCount: 250,
+    },
+  ])("$name", async ({ agentId, total, limit, expectedCount }) => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const snapshot = createManagedAgent({ id: agentId, currentModeId: "default" });
+    spies.agentManager.getAgent.mockReturnValue(snapshot);
+
+    const { batchSizes, getYieldedCount } = stubActivityTimeline(
+      spies.agentManager,
+      Array.from({ length: total }, (_, index) => ({
+        type: "user_message" as const,
+        text: `entry-${index + 1}`,
+      })),
+    );
+
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      logger: createTestLogger(),
+      providerSnapshotManager: createClaudeOnlyManager(),
+    });
+    const tool = registeredTool(server, "get_agent_activity");
+    const response = await tool.handler(limit === undefined ? { agentId } : { agentId, limit });
+
+    expect(spies.agentManager.describeTimeline).toHaveBeenCalledWith(agentId);
+    expect(spies.agentManager.walkTimelineBack).toHaveBeenCalledTimes(1);
+    expect(batchSizes[0]).toBeLessThanOrEqual(200);
+    expect(getYieldedCount()).toBe(expectedCount);
+    expect(response.structuredContent.updateCount).toBe(total);
+
+    const firstIncluded = total - expectedCount + 1;
+    const content = String(response.structuredContent.content);
+    const lines = content.split("\n");
+    expect(lines[0]).toBe(
+      `Showing ${expectedCount} of ${total} activities (limited to ${expectedCount})`,
+    );
+    expect(lines.slice(2)).toEqual(
+      Array.from(
+        { length: expectedCount },
+        (_, offset) => `[User] entry-${firstIncluded + offset}`,
+      ),
+    );
   });
 });
 

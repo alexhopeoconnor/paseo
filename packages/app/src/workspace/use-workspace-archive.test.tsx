@@ -59,6 +59,10 @@ vi.mock("@/stores/navigation-active-workspace-store", async (importOriginal) => 
   ...(await importOriginal<typeof import("@/stores/navigation-active-workspace-store")>()),
   useActiveWorkspaceSelection: () => shortcut.route,
 }));
+vi.mock("@/navigation/route-location", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/navigation/route-location")>()),
+  useGetCurrentRouteLocation: () => () => ({ activeWorkspace: shortcut.route }),
+}));
 vi.mock("@/navigation/workspace-route-navigation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/navigation/workspace-route-navigation")>()),
   getFocusedWorkspaceSelection: () => shortcut.focused,
@@ -68,9 +72,12 @@ vi.mock("@/actions", async (importOriginal) => ({
   useActionHandler: (
     id: string,
     handle: NonNullable<typeof shortcut.handle>,
-    options: { enabled: boolean },
+    options: { enabled: boolean | (() => boolean) },
   ) => {
-    if (id === "paseo/workspace.archive") shortcut.handle = options.enabled ? handle : null;
+    if (id === "paseo.workspace.archive") {
+      const enabled = typeof options.enabled === "function" ? options.enabled() : options.enabled;
+      shortcut.handle = enabled ? handle : null;
+    }
   },
 }));
 vi.mock("@/utils/sidebar-workspace-archive-redirect", () => ({
@@ -183,7 +190,11 @@ describe("useWorkspaceArchive", () => {
       shortcut.workspace = workspace;
       shortcut.route = { serverId: "server", workspaceId: routeWorkspaceId };
       shortcut.focused = shortcut.route;
-      selectWorkspace.mockReturnValue(workspace);
+      selectWorkspace.mockImplementation((_state, serverId, id) => {
+        if (serverId === "other-server") return { ...workspace, id };
+        if (serverId === "server" && id === "other") return { ...workspace, id: "other" };
+        return shortcut.workspace;
+      });
       isWorkspaceListed.mockReturnValue(true);
       const routes: unknown[] = [];
       shortcut.redirect.mockImplementation((input) =>

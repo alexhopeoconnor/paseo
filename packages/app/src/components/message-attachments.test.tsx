@@ -4,6 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentAttachment } from "@getpaseo/protocol/messages";
 import type { AttachmentEntry } from "@/components/compact-attachments/types";
+import { createStaticMeasuredWidthReader } from "@/hooks/use-measured-width";
+
+const room = createStaticMeasuredWidthReader(240);
 
 const fixture = vi.hoisted(() => ({ entries: [] as AttachmentEntry[] }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
@@ -70,9 +73,7 @@ describe("compact sent text inspection", () => {
       title: "Pasted text",
     };
     await act(async () =>
-      root.render(
-        <CompactMessageAttachments images={[]} attachments={[attachment]} availableWidth={240} />,
-      ),
+      root.render(<CompactMessageAttachments images={[]} attachments={[attachment]} room={room} />),
     );
     const entry = fixture.entries[0];
     expect(entry.onRemove).toBeNull();
@@ -100,9 +101,7 @@ describe("compact sent text inspection", () => {
       contextKind: "chat_history",
     };
     await act(async () =>
-      root.render(
-        <CompactMessageAttachments images={[]} attachments={[attachment]} availableWidth={240} />,
-      ),
+      root.render(<CompactMessageAttachments images={[]} attachments={[attachment]} room={room} />),
     );
     expect(fixture.entries[0].detail).not.toContain("<conversation_history>");
     expect(fixture.entries[0].onRemove).toBeNull();

@@ -4,6 +4,12 @@ import { afterEach, expect, test, vi } from "vitest";
 import { createTempDir, removeTempDir } from "../../../../test-utils/temp-dir.js";
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import { openDaemonDatabase, type DaemonDatabase, type WriteSql } from "../../../database/index.js";
+import { MessageReceipts, messageReceiptsSchema } from "../../../message-receipts/index.js";
+import {
+  agentMessageQueueSchema,
+  createAgentMessageDelivery,
+  createSqliteAgentMessageQueueStore,
+} from "../../agent-messages/index.js";
 import { createAgentSubscriptions } from "../index.js";
 import {
   agentSubscriptionsSchema,
@@ -436,4 +442,147 @@ test("subscription startup exposes and resolves a preserved one-shot without obs
   expect(service.awaitedCount("caller")).toBe(0);
   expect(open).not.toHaveBeenCalled();
   expect(enqueue).not.toHaveBeenCalled();
+});
+
+test.each([false, true])(
+  "a delivered legacy notice cannot replay after a lost journal acknowledgement (v2 owner: %s)",
+  async (existing) => {
+    const h = await fixture([{ ...oneShot, undeliveredReason: "archived" }]);
+    const noticeId = "undelivered:child:original-message";
+    const sent: string[] = [];
+    const errors: unknown[] = [];
+    const open = async (crash: boolean) => {
+      const database = openDaemonDatabase({
+        path: join(h.dir, "delivery.db"),
+        modules: [messageReceiptsSchema, agentMessageQueueSchema],
+        logger,
+      });
+      const receipts = new MessageReceipts({
+        database,
+        legacyDirectory: join(h.dir, "receipts"),
+        logger,
+      });
+      await receipts.initialize();
+      const store = createSqliteAgentMessageQueueStore(database);
+      if (existing && crash) {
+        await store.enqueue({
+          id: noticeId,
+          recipientId: "caller",
+          enqueuedAt: oneShot.followingSince,
+          text: "The earlier daemon already queued this notice",
+          source: {
+            kind: "agent-notification",
+            event: "closed",
+            agentId: "child",
+            serverId: "local",
+          },
+          attachments: [],
+          unarchive: false,
+          clearPendingPermissions: false,
+          held: false,
+          urgency: "steer",
+        });
+      }
+      const timers = new Set<() => void>();
+      const delivery = createAgentMessageDelivery({
+        store,
+        schedule: (_delay, callback) => {
+          timers.add(callback);
+          return () => {
+            timers.delete(callback);
+          };
+        },
+        dispatch: async (batch) => {
+          if (!batch.admit()) throw new Error("Invalid notice admission");
+          sent.push(...batch.messageIds);
+          return "turn_started";
+        },
+        onDelivered: async ({ recipientId, id, fingerprint }) => {
+          if (!fingerprint) throw new Error("Missing notice fingerprint");
+          await receipts.complete({ agentId: recipientId, messageId: id, fingerprint });
+        },
+        onError: (error) => errors.push(error),
+      });
+      const service = createAgentSubscriptions({
+        store: crash
+          ? {
+              ...h.store,
+              legacyRecovery: {
+                ...h.store.legacyRecovery!,
+                acknowledgeNotice: async () => {
+                  throw new Error("lost journal acknowledgement");
+                },
+              },
+            }
+          : h.store,
+        receipts: () => receipts,
+        messages: () => delivery,
+        callerIsActive: async () => true,
+        paseoHome: h.dir,
+        serverId: "local",
+        logger,
+        open: vi.fn(),
+        hasLocalRootWork: () => false,
+        wasTurnTriggeredOnlyByNotificationFrom: () => false,
+        getLocalTargetInfo: async () => null,
+      });
+      try {
+        await delivery.start();
+        if (crash) await expect(service.start()).rejects.toThrow("lost journal acknowledgement");
+        else await service.start();
+        for (const callback of timers) callback();
+        await delivery.runInOrder("caller", async () => {});
+        expect(await store.listAll()).toEqual([]);
+        expect(await receipts.hasCompleted({ agentId: "caller", messageId: noticeId })).toBe(true);
+      } finally {
+        await service.close();
+        await delivery.close();
+        receipts.close();
+        database.close();
+      }
+    };
+    await open(true);
+    expect((await h.store.legacyRecovery!.list())[0].state).toBe("notice_pending");
+    await open(false);
+    expect((await h.store.legacyRecovery!.list())[0].state).toBe("resolved");
+    expect(sent).toEqual([noticeId]);
+    expect(errors).toEqual([]);
+  },
+);
+
+test("initialization imports both sources once without touching producers or observers", async () => {
+  const h = await fixture([ordinary, oneShot]);
+  const migrated = join(h.dir, "finish-subscriptions.json.migrated");
+  await writeFile(migrated, JSON.stringify([{ ...oneShot, undeliveredReason: "deleted" }]));
+  const unexpected = vi.fn((): never => {
+    throw new Error("producer accessed during import");
+  });
+  const service = createAgentSubscriptions({
+    store: h.store,
+    paseoHome: h.dir,
+    serverId: "local",
+    logger,
+    messages: unexpected,
+    receipts: unexpected,
+    callerIsActive: unexpected,
+    open: unexpected,
+    hasLocalRootWork: unexpected,
+    wasTurnTriggeredOnlyByNotificationFrom: unexpected,
+    getLocalTargetInfo: unexpected,
+  });
+  cleanup.push(() => service.close());
+  const importSource = vi.spyOn(h.store.legacyRecovery!, "importSource");
+  await Promise.all([service.initialize(), service.initialize()]);
+  await service.initialize();
+  expect(importSource).toHaveBeenCalledTimes(2);
+  expect((await h.store.legacyRecovery!.sources()).map((s) => s.sourceName).sort()).toEqual([
+    "finish-subscriptions.json",
+    "finish-subscriptions.json.migrated",
+  ]);
+  expect((await service.listLegacyFollows()).map((entry) => entry.state).sort()).toEqual([
+    "needs_review",
+    "notice_pending",
+    "subscription",
+  ]);
+  expect(unexpected).not.toHaveBeenCalled();
 });

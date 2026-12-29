@@ -1,6 +1,6 @@
 ---
 title: MCP tools
-description: Complete reference for all 71 built-in Paseo MCP tools, scopes, parameters, defaults, and browser error codes.
+description: Complete reference for all 75 built-in Paseo MCP tools, scopes, parameters, defaults, and browser error codes.
 nav: MCP tools
 order: 71
 category: References
@@ -8,9 +8,9 @@ category: References
 
 # MCP tools
 
-Complete reference for Paseo's built-in tools across two scopes:
+Complete reference for Paseo's 75 built-in tools across two scopes:
 
-- **`both` (40 tools)**: available to internal Paseo agents and external `/mcp` clients (subject to client access presets and daemon tool group settings).
+- **`both` (44 tools)**: available to internal Paseo agents and external `/mcp` clients (subject to client access presets and daemon tool group settings).
 - **`agent` (31 tools)**: available only to agents running inside Paseo (subscriptions, heartbeats, change-request watches, voice, and browser automation).
 
 See [MCP server](/docs/mcp) for setup, provider policies, Bearer tokens, and OAuth, and [Browser](/docs/browser) for enabling browser automation.
@@ -20,7 +20,7 @@ See [MCP server](/docs/mcp) for setup, provider policies, Bearer tokens, and OAu
 :::entry[`list_hosts` — Discover local and connected hosts {#list_hosts}]
 **Scope**: `both` · **Group**: `orchestration` · **Permission**: `daemon.read`
 
-Returns this host and all registered destination hosts with their `serverId` values for fleet-capable tools (`create_workspace`, `list_workspaces`, `inspect_workspace`, `update_workspace`, `create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`, `list_agents`, `subscribe_agent`, and `unsubscribe_agent`). Pass `serverId` for the destination host; omit it for the calling daemon.
+Returns this host and all registered destination hosts with their `serverId` values. Fleet-capable tools (`create_workspace`, `list_workspaces`, `inspect_workspace`, `update_workspace`, `create_agent`, `send_agent_prompt`, `get_agent_status`, `get_agent_activity`, `list_agents`, `list_profiles`, `list_projects`, `subscribe_agent`, and `unsubscribe_agent`) accept `serverId` for the destination host; omit it for the calling daemon. This tool takes no parameters.
 :::
 
 :::entry[`list_providers` — List configured agent providers {#list_providers}]
@@ -43,7 +43,7 @@ Lists available models and thinking options for a provider.
 :::entry[`list_profiles` — List saved agent profiles {#list_profiles}]
 **Scope**: `both` · **Group**: `orchestration` · **Permission**: `daemon.read`
 
-Returns the host's saved agent profiles (`profiles`) with notes and launch settings. When host usage reporting is enabled, includes a top-level `usage` map keyed by Report ID and attaches matching `usageReportIds` to each profile. Takes no parameters.
+Returns the host's saved agent profiles (`profiles`) with notes and launch settings. When host usage reporting is enabled, includes a top-level `usage` map keyed by Report ID and attaches matching `usageReportIds` to each profile. Pass `serverId` for the destination host; omit it for the calling daemon.
 
 `create_agent` has no `profile` parameter. Copy values from the selected profile into `create_agent` (call `list_models` first if the profile omits `model`):
 
@@ -256,13 +256,13 @@ Returns `{ status, snapshot }` containing lifecycle state, capabilities, backgro
 :::entry[`get_agent_activity` — Get curated agent timeline summary {#get_agent_activity}]
 **Scope**: `both` · **Group**: `orchestration` · **Permission**: `workspace.read`
 
-Returns recent timeline entries as a curated summary (`{ agentId, updateCount, currentModeId, content }`).
+Returns recent timeline entries as a curated summary (`{ agentId, updateCount?, currentModeId, content }`). Defaults to the newest 200 entries when `limit` is omitted. `updateCount` is omitted only when an older remote host returns a truncated window without reporting the total count.
 
-| Parameter  | Type     | Required | Description                                                           |
-| ---------- | -------- | -------- | --------------------------------------------------------------------- |
-| `agentId`  | `string` | Yes      | Full agent UUID or unique ID prefix.                                  |
-| `limit`    | `number` | No       | Optional maximum number of activities to include (most recent first). |
-| `serverId` | `string` | No       | Destination host ID from `list_hosts`. Omit for this host.            |
+| Parameter  | Type     | Required | Description                                                                                                       |
+| ---------- | -------- | -------- | ----------------------------------------------------------------------------------------------------------------- |
+| `agentId`  | `string` | Yes      | Full agent UUID or unique ID prefix.                                                                              |
+| `limit`    | `number` | No       | Maximum number of most recent activities to include. Defaults to 200 when omitted; pass a larger number for more. |
+| `serverId` | `string` | No       | Destination host ID from `list_hosts`. Omit for this host.                                                        |
 
 :::
 

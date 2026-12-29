@@ -1,6 +1,6 @@
 ---
 title: MCP 工具
-description: 全部内置 Paseo MCP 工具的作用域、参数、默认值与浏览器错误码的完整参考。
+description: 全部 75 个内置 Paseo MCP 工具的作用域、参数、默认值与浏览器错误码的完整参考。
 nav: MCP 工具
 order: 71
 category: References
@@ -8,9 +8,9 @@ category: References
 
 # MCP 工具
 
-Paseo 全部内置工具的完整参考，分为两个作用域：
+Paseo 全部 75 个内置工具的完整参考，分为两个作用域：
 
-- **`both`（40 个工具）**：对 Paseo 内部运行的 Agent 以及外部 `/mcp` 客户端均可用（受客户端访问权限预设和 daemon 工具组配置限制）。
+- **`both`（44 个工具）**：对 Paseo 内部运行的 Agent 以及外部 `/mcp` 客户端均可用（受客户端访问权限预设和 daemon 工具组配置限制）。
 - **`agent`（31 个工具）**：仅对 Paseo 内部运行的 Agent 可用（订阅、heartbeat、变更请求监听、语音和浏览器自动化）。
 
 关于配置、Provider 策略、Bearer Token 和 OAuth，请参阅 [MCP 服务器](/docs/mcp)；关于启用浏览器自动化，请参阅 [浏览器](/docs/browser)。
@@ -20,7 +20,7 @@ Paseo 全部内置工具的完整参考，分为两个作用域：
 :::entry[`list_hosts` — 发现本地与已连接主机 {#list_hosts}]
 **作用域**：`both` · **分组**：`orchestration` · **权限**：`daemon.read`
 
-返回当前主机及所有已注册目标主机及其 `serverId`，供跨主机工具使用（`create_workspace`、`list_workspaces`、`inspect_workspace`、`update_workspace`、`create_agent`、`send_agent_prompt`、`get_agent_status`、`get_agent_activity`、`list_agents`、`subscribe_agent` 和 `unsubscribe_agent`）。无参数。
+返回当前主机及所有已注册目标主机及其 `serverId`。跨主机工具（`create_workspace`、`list_workspaces`、`inspect_workspace`、`update_workspace`、`create_agent`、`send_agent_prompt`、`get_agent_status`、`get_agent_activity`、`list_agents`、`list_profiles`、`list_projects`、`subscribe_agent` 和 `unsubscribe_agent`）用 `serverId` 指定目标主机，省略时查询调用方所在的守护进程。`list_hosts` 本身不接受参数。
 :::
 
 :::entry[`list_providers` — 列出已配置的 Agent Provider {#list_providers}]
@@ -256,13 +256,13 @@ Paseo 全部内置工具的完整参考，分为两个作用域：
 :::entry[`get_agent_activity` — 获取整理后的 Agent 时间线摘要 {#get_agent_activity}]
 **作用域**：`both` · **分组**：`orchestration` · **权限**：`workspace.read`
 
-返回近期时间线条目的整理摘要（`{ agentId, updateCount, currentModeId, content }`）。
+返回近期时间线条目的整理摘要（`{ agentId, updateCount?, currentModeId, content }`）。省略 `limit` 时默认返回最新的 200 条。仅当旧版远程主机返回截断窗口且未报告总数时，会省略 `updateCount`。
 
-| 参数       | 类型     | 必填 | 说明                                                |
-| ---------- | -------- | ---- | --------------------------------------------------- |
-| `agentId`  | `string` | 是   | 完整 Agent UUID 或唯一 ID 前缀。                    |
-| `limit`    | `number` | 否   | 可选最多返回的活动条数（最近优先）。                |
-| `serverId` | `string` | 否   | 来自 `list_hosts` 的目标主机 ID；省略表示当前主机。 |
+| 参数       | 类型     | 必填 | 说明                                                                     |
+| ---------- | -------- | ---- | ------------------------------------------------------------------------ |
+| `agentId`  | `string` | 是   | 完整 Agent UUID 或唯一 ID 前缀。                                         |
+| `limit`    | `number` | 否   | 最多返回的近期活动条数。省略时默认为 200；传入更大的数字可获取更多条目。 |
+| `serverId` | `string` | 否   | 来自 `list_hosts` 的目标主机 ID；省略表示当前主机。                      |
 
 :::
 

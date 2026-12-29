@@ -64,8 +64,8 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     revertDispatching: (recipientId, ids) =>
       mutate(recipientId, (current) => revertDispatchingInQueue(current, ids)),
     markHeld: (recipientId) => mutate(recipientId, (current) => markHeldInQueue(current)),
-    markUncertain: (recipientId, ids) =>
-      mutate(recipientId, (current) => markUncertainInQueue(current, ids)),
+    markUncertain: (recipientId, ids, from) =>
+      mutate(recipientId, (current) => markUncertainInQueue(current, ids, from)),
     clearHeld: (recipientId) => mutate(recipientId, (current) => clearHeldInQueue(current)),
     clearUrgency: (recipientId, ids) =>
       mutate(recipientId, (current) => clearUrgencyInQueue(current, ids)),

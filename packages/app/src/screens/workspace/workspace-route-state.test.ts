@@ -386,7 +386,6 @@ describe("post-unarchive handoff state machine", () => {
       visibleAgentsTimelineSynced: true,
       visibleAgentsVisibilityStatus: "ready",
       visibleAgentsLoadingOlder: false,
-      isRevealHeld: false,
       routeState: { kind: "ready" },
     });
     expect(waitingTabs.displayedRouteState).toBe(unarchivingState);
@@ -406,7 +405,6 @@ describe("post-unarchive handoff state machine", () => {
       visibleAgentsTimelineSynced: false,
       visibleAgentsVisibilityStatus: "checking",
       visibleAgentsLoadingOlder: false,
-      isRevealHeld: false,
       routeState: { kind: "ready" },
     });
     expect(waitingTimeline.displayedRouteState).toBe(unarchivingState);
@@ -425,7 +423,6 @@ describe("post-unarchive handoff state machine", () => {
       visibleAgentsTimelineSynced: true,
       visibleAgentsVisibilityStatus: "checking",
       visibleAgentsLoadingOlder: false,
-      isRevealHeld: false,
       routeState: { kind: "ready" },
     });
     expect(waitingCatchUp.displayedRouteState).toBe(unarchivingState);
@@ -444,7 +441,6 @@ describe("post-unarchive handoff state machine", () => {
       visibleAgentsTimelineSynced: true,
       visibleAgentsVisibilityStatus: "ready",
       visibleAgentsLoadingOlder: true,
-      isRevealHeld: false,
       routeState: { kind: "ready" },
     });
     expect(waitingOlderFill.isHandoffReadyToMount).toBe(true);
@@ -462,7 +458,6 @@ describe("post-unarchive handoff state machine", () => {
       visibleAgentsTimelineSynced: true,
       visibleAgentsVisibilityStatus: "ready",
       visibleAgentsLoadingOlder: false,
-      isRevealHeld: false,
       routeState: { kind: "ready" },
     });
     expect(revealed.displayedRouteState).toBe(unarchivingState);
@@ -482,7 +477,6 @@ describe("post-unarchive handoff state machine", () => {
       visibleAgentsTimelineSynced: true,
       visibleAgentsVisibilityStatus: "ready",
       visibleAgentsLoadingOlder: false,
-      isRevealHeld: false,
       routeState: { kind: "ready" },
     });
     expect(cleared.displayedRouteState).toEqual({ kind: "ready" });
@@ -500,40 +494,9 @@ describe("post-unarchive handoff state machine", () => {
       visibleAgentsTimelineSynced: false,
       visibleAgentsVisibilityStatus: "error",
       visibleAgentsLoadingOlder: false,
-      isRevealHeld: false,
       routeState: { kind: "ready" },
     });
     expect(errored.isHandoffReadyToRelease).toBe(true);
-  });
-
-  it("keeps Unarchiving up while on-screen workspace chrome holds the reveal", () => {
-    const handoff = nextPostUnarchiveHandoff({
-      current: null,
-      scopeKey,
-      routeState: unarchivingState,
-    });
-    const settled = {
-      handoff,
-      scopeKey,
-      hasActiveWorkspace: true,
-      hasHydratedWorkspaceLayoutStore: true,
-      hasHydratedAgents: true,
-      hasReconciledAutoOpenAgentTabs: true,
-      visibleAgentCount: 1,
-      visibleAgentsTimelineSynced: true,
-      visibleAgentsVisibilityStatus: "ready" as const,
-      visibleAgentsLoadingOlder: false,
-      routeState: { kind: "ready" as const },
-    };
-
-    // A tab row mounted behind the gate has not measured its tabs yet.
-    const held = resolvePostUnarchiveDisplayedRouteState({ ...settled, isRevealHeld: true });
-    expect(held.displayedRouteState).toBe(unarchivingState);
-    expect(held.isHandoffReadyToMount).toBe(true);
-    expect(held.isHandoffReadyToRelease).toBe(false);
-
-    const released = resolvePostUnarchiveDisplayedRouteState({ ...settled, isRevealHeld: false });
-    expect(released.isHandoffReadyToRelease).toBe(true);
   });
 
   it("marks handoff ready to release immediately when the workspace only has non-auto-open agents", () => {
@@ -553,7 +516,6 @@ describe("post-unarchive handoff state machine", () => {
       visibleAgentsTimelineSynced: false,
       visibleAgentsVisibilityStatus: "ready",
       visibleAgentsLoadingOlder: false,
-      isRevealHeld: false,
       routeState: { kind: "ready" },
     });
     expect(resolved.isHandoffReadyToRelease).toBe(true);

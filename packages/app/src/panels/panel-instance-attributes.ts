@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useStableEvent } from "@/hooks/use-stable-event";
-import { usePaneContext } from "@/panels/pane-context";
+import { usePaneContext, usePaneTabState } from "@/panels/pane-context";
 import type { WorkspaceRef } from "@/workspace/ref";
 
 export interface PanelInstanceIdentity {
@@ -302,8 +302,9 @@ export function usePanelTab(options?: {
   suspendPendingSave?: () => () => void;
   visible?: boolean;
 }): PluginTab {
-  const { tabId, state, setCurrentTabState } = usePaneContext();
-  const setState = useStableEvent(setCurrentTabState);
+  const { tabId, commands } = usePaneContext();
+  const state = usePaneTabState();
+  const setState = useStableEvent(commands.setCurrentTabState);
   const [modified, setModifiedState] = useState(false);
   const [retained, setRetainedState] = useState(false);
   const [title, setTitleState] = useState<string | undefined>(undefined);

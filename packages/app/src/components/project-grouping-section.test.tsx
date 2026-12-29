@@ -127,6 +127,7 @@ const host = (groupId: string | null): ProjectHostEntry => ({
   serverName: "Host A",
   isOnline: true,
   repoRoot: "/scope/projects/alpha-nongit",
+  worktreeSupport: "unsupported",
   workspaceCount: 0,
   workspaces: [],
   logicalGroupId: groupId,

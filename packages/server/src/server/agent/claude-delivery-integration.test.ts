@@ -15,7 +15,8 @@ import {
   waitForQueuedRunStart,
 } from "./agent-prompt.js";
 import type { AgentStreamEvent } from "./agent-sdk-types.js";
-import { AgentStorage } from "./agent-storage.js";
+import { TestAgentStorage as AgentStorage } from "../test-utils/agent-storage.js";
+import { readAllAgentTimelineRows } from "./timeline/testing.js";
 import { ClaudeAgentClient } from "./providers/claude/agent.js";
 import { FakeClaude } from "./providers/claude/test-utils/fake-claude.js";
 import {
@@ -59,7 +60,7 @@ async function harness(slowBoot = true) {
       }),
     resolveBinary: async () => "/test/fake-claude",
     resolveVersion: async () => "2.1.354",
-    discoverModels: async () => [],
+    discoverModels: async () => ({ models: [] }),
   });
   // Availability normally probes the installed launch. This fixture supplies the SDK peer.
   vi.spyOn(client, "isAvailable").mockResolvedValue(true);
@@ -242,7 +243,7 @@ test("Claude Stop during initialization rejects the original client ID without d
   expect(await result).toMatchObject({ status: "rejected", error: expect.any(Error) });
   await h.settled();
   expect(h.claude.prompts).toEqual([]);
-  expect(await h.manager.getTimelineRows(h.agentId)).toContainEqual(
+  expect(await readAllAgentTimelineRows(h.manager, h.agentId)).toContainEqual(
     expect.objectContaining({
       rejected: true,
       item: expect.objectContaining({
@@ -278,7 +279,7 @@ test.each([
     await h.answer(replacement, "REPLACEMENT ANSWER");
     await h.settled();
     expect(h.claude.prompts.map((prompt) => prompt.text)).toEqual([replacement]);
-    const rows = await h.manager.getTimelineRows(h.agentId);
+    const rows = await readAllAgentTimelineRows(h.manager, h.agentId);
     const prompts = rows.filter((row) => row.item.type === "user_message");
     expect(prompts).toEqual([
       expect.objectContaining({
@@ -324,7 +325,7 @@ test("Claude slow startup queues both original IDs in order and publishes accept
   await h.answer("BETA", "SECOND ANSWER");
   await h.settled();
   expect(h.claude.prompts.map((prompt) => prompt.text)).toEqual(["ALPHA", "BETA"]);
-  const ids = (await h.manager.getTimelineRows(h.agentId)).flatMap((row) =>
+  const ids = (await readAllAgentTimelineRows(h.manager, h.agentId)).flatMap((row) =>
     row.item.type === "user_message" ? [row.item.clientMessageId] : [],
   );
   expect(ids).toEqual(["client-alpha", "client-beta"]);

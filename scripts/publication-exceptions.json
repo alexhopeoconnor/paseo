@@ -245,5 +245,23 @@
     "sha256": "477821f0bb21c3230149a04b4cd6bad3d4649857083d54ff606f506301c3c456",
     "rule": "generic-api-key",
     "reason": "Released v0.22.4 parsing tests use explicit gho_double_quoted_123 and gho_unquoted_789 placeholder strings with mocked fetch to assert header formatting; no real GitHub credential is present."
+  },
+  {
+    "path": "packages/app/src/mcp-server/mcp-server.browser.test.tsx",
+    "sha256": "deeae686dbfa0b158c3bb28a436917295b8e0aced273f4d7a394c404c91133bd",
+    "rule": "generic-api-key",
+    "reason": "Released v0.23.0 fake MCP client returns the unchanged fixed pmcp placeholder from createMcpServerToken for UI assertions. Flagged literal matches the reviewed v0.22.4 fixture; no real MCP credential is present."
+  },
+  {
+    "path": "packages/server/src/server/websocket-server.daemon-password.test.ts",
+    "sha256": "e98e22424cecc73cd7386d6df2f34e3dcabfaa511ecaa3820080870e9df2ba8a",
+    "rule": "generic-api-key",
+    "reason": "Released v0.23.0 isolated daemon/client identity fixture uses the unchanged fixed initial-secret-123 test password from the reviewed v0.22.4 fixture; no deployed daemon password is present."
+  },
+  {
+    "path": "plugins/copilot-usage-source/server/usage.test.ts",
+    "sha256": "d8d060a83193f6cbd2184944f588ceaff6d413199d7f5d3216a3189f8d156c2a",
+    "rule": "generic-api-key",
+    "reason": "Released v0.23.0 parsing tests retain the reviewed gho_double_quoted_123 and gho_unquoted_789 placeholders with mocked fetch to assert header formatting; no real GitHub credential is present."
   }
 ]

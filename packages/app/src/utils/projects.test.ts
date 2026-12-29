@@ -84,6 +84,30 @@ describe("buildProjects", () => {
     expect(result.projects[0]?.hosts.map((host) => host.logicalGroupRevision)).toEqual([3, 5]);
   });
 
+  test("keeps workspaces in input order per host when project IDs repeat across hosts", () => {
+    const { projects } = buildProjects({
+      hosts: ["a", "b"].map((serverId) => ({
+        serverId,
+        serverName: serverId,
+        isOnline: true,
+        projects: [descriptor("shared", "remote:github.com/acme/app", `/${serverId}`)],
+        workspaces: [
+          workspace(`${serverId}-z`, "shared", `/${serverId}`),
+          workspace(`${serverId}-a`, "shared", `/${serverId}`),
+        ],
+      })),
+    });
+
+    expect(projects).toMatchObject([
+      {
+        hosts: [
+          { serverId: "a", workspaces: [{ id: "a-z" }, { id: "a-a" }] },
+          { serverId: "b", workspaces: [{ id: "b-z" }, { id: "b-a" }] },
+        ],
+      },
+    ]);
+  });
+
   test("uses the grouped project list while retaining each host project id", () => {
     const key = "remote:github.com/acme/app";
     const result = buildProjects({

@@ -338,8 +338,7 @@ export interface LegacyUndeliveredNotice {
   reason: RecipientClosureReason;
 }
 
-/** Import atomically, retain source bytes, and retry only known notification admission, never tasks. */
-export async function migrateLegacyFinishSubscriptions(input: {
+interface LegacyFinishIntake {
   paseoHome: string;
   serverId: string;
   store: AgentSubscriptionStore;
@@ -347,7 +346,12 @@ export async function migrateLegacyFinishSubscriptions(input: {
   onLegacyUndelivered?: (
     notice: LegacyUndeliveredNotice,
   ) => Promise<"enqueued" | "caller_inactive">;
-}): Promise<number> {
+}
+
+/** Import both retained files without starting watches or accessing any message producer. */
+export async function importLegacyFinishSources(
+  input: Pick<LegacyFinishIntake, "paseoHome" | "serverId" | "store">,
+): Promise<number> {
   let imported = 0;
   for (const name of ["finish-subscriptions.json", "finish-subscriptions.json.migrated"]) {
     const file = join(input.paseoHome, name);
@@ -371,8 +375,15 @@ export async function migrateLegacyFinishSubscriptions(input: {
       input.serverId,
     );
   }
+  return imported;
+}
+
+/** Process only durable notices, including interrupted admissions whose source is no longer present. */
+export async function recoverLegacyFinishNotices(
+  input: Omit<LegacyFinishIntake, "paseoHome">,
+): Promise<void> {
   const recovery = input.store.legacyRecovery;
-  if (!recovery) return imported;
+  if (!recovery) return;
   const processedNotices = new Set<string>();
   for (const entry of await recovery.list()) {
     if (entry.state !== "notice_pending" || !input.onLegacyUndelivered) continue;
@@ -412,5 +423,11 @@ export async function migrateLegacyFinishSubscriptions(input: {
       },
       "Legacy finish watches preserved for explicit recovery; no tasks resent or one-shots made permanent",
     );
+}
+
+/** Compatibility entry point for callers that own both phases. */
+export async function migrateLegacyFinishSubscriptions(input: LegacyFinishIntake): Promise<number> {
+  const imported = await importLegacyFinishSources(input);
+  await recoverLegacyFinishNotices(input);
   return imported;
 }

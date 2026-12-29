@@ -3,7 +3,10 @@ export class DaemonConnectionError extends Error {
   readonly outcome?: "unknown" | "not-written";
   constructor(
     message: string,
-    readonly code: "DAEMON_CONNECTION_LOST" | "DAEMON_REQUEST_TIMEOUT" = "DAEMON_CONNECTION_LOST",
+    readonly code:
+      | "DAEMON_CONNECTION_LOST"
+      | "DAEMON_REQUEST_TIMEOUT"
+      | "DAEMON_IDENTITY_MISMATCH" = "DAEMON_CONNECTION_LOST",
     context?: { serverId?: string; outcome?: "unknown" | "not-written"; cause?: Error },
   ) {
     super(message, context?.cause ? { cause: context.cause } : undefined);

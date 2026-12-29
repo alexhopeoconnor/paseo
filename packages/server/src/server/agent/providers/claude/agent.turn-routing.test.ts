@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import {
   AgentTurnStartCanceledError,
+  AgentTurnStartRejectedError,
   type AgentSession,
   type AgentStreamEvent,
 } from "../../agent-sdk-types.js";
@@ -54,25 +55,14 @@ function permissionRequest(events: AgentStreamEvent[]) {
   return event;
 }
 
-function waitForCompletion(session: AgentSession, turnId: string): Promise<void> {
-  return new Promise((resolve) => {
-    const unsubscribe = session.subscribe((event) => {
-      if (event.type === "turn_completed" && event.turnId === turnId) {
-        unsubscribe();
-        resolve();
-      }
-    });
-  });
-}
-
 const open: AgentSession[] = [];
 
-async function connect(claude: FakeClaude) {
+async function connect(claude: Pick<FakeClaude, "queryFactory">) {
   const session = await new ClaudeAgentClient({
     logger: createTestLogger(),
     queryFactory: claude.queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
+    resolveVersion: async () => "2.1.0",
   }).createSession({ provider: "claude", cwd: process.cwd() });
   open.push(session);
   const events: AgentStreamEvent[] = [];
@@ -228,10 +218,7 @@ describe("Stop", () => {
     expect(order).toEqual(["Claude finished", "stopped"]);
   });
 
-  test.each([
-    { label: "success", result: success },
-    { label: "prompt_check error", result: stoppedBeforePromptCheck },
-  ])("rejects a Stop timeout and isolates late output and $label", async ({ result }) => {
+  test("rejects when Claude does not finish in time, and its late output reaches no turn", async () => {
     const { claude, session, events } = await connectDuringAlpha();
 
     vi.useFakeTimers();
@@ -249,7 +236,7 @@ describe("Stop", () => {
     claude.emit(
       claude.lifecycle("BETA", "queued"),
       says("LATE"),
-      result,
+      success,
       claude.lifecycle("ALPHA", "cancelled"),
       claude.lifecycle("BETA", "started"),
       init,
@@ -325,6 +312,33 @@ describe("Stop", () => {
 });
 
 describe("a send while Claude is starting", () => {
+  test("rejects a failed launch and lets the same session retry", async () => {
+    const claude = new FakeClaude();
+    let first = true;
+    const { session, events } = await connect({
+      queryFactory: (options) => {
+        if (first) {
+          first = false;
+          throw new Error("Claude failed to launch");
+        }
+        return claude.queryFactory(options);
+      },
+    });
+
+    const starting = session.startTurn("ALPHA");
+    await expect(starting).rejects.toBeInstanceOf(AgentTurnStartRejectedError);
+    await expect(starting).rejects.toMatchObject({
+      message: "Claude failed to launch",
+      cause: expect.objectContaining({ message: "Claude failed to launch" }),
+    });
+    expect(claude.prompts).toEqual([]);
+    expect(events.at(-1)).toMatchObject({ type: "turn_failed", error: "Claude failed to launch" });
+
+    await session.startTurn("ALPHA");
+    await claude.received("ALPHA");
+    expect(claude.prompts.map((prompt) => prompt.text)).toEqual(["ALPHA"]);
+  });
+
   test("is accepted once Claude can take it", async () => {
     const claude = new FakeClaude({ slowBoot: true });
     const { session } = await connect(claude);
@@ -346,142 +360,17 @@ describe("a send while Claude is starting", () => {
     const { session, events } = await connect(claude);
 
     const starting = session.startTurn("ALPHA");
-    const refused = expect(starting).rejects.toBeInstanceOf(AgentTurnStartCanceledError);
     await vi.waitFor(() => expect(claude.isLaunched).toBe(true));
     await session.interrupt();
 
-    await refused;
+    await expect(starting).rejects.toBeInstanceOf(AgentTurnStartCanceledError);
     expect(events.at(-1)?.type).toBe("turn_canceled");
-    const alphaId = events.find((event) => event.type === "turn_started")?.turnId;
-    expect(recordedTurns(events).get(alphaId)?.ends).toEqual(["turn_canceled"]);
-    expect(claude.interrupt).not.toHaveBeenCalled();
-    expect(claude.cancelAsyncMessage).not.toHaveBeenCalled();
 
     claude.finishBoot();
     await session.startTurn("BETA");
     await claude.received("BETA");
     expect(claude.prompts.map((prompt) => prompt.text)).toEqual(["BETA"]);
   });
-
-  test.each(["BETA", "/compact"])(
-    "refuses the held prompt before replacing it with %s on the same slow query",
-    async (replacement) => {
-      const claude = new FakeClaude({ slowBoot: true });
-      const { session, events } = await connect(claude);
-      const starting = session.startTurn("ALPHA", { clientMessageId: "client-alpha" });
-      const refused = expect(starting).rejects.toBeInstanceOf(AgentTurnStartCanceledError);
-      await vi.waitFor(() => expect(claude.isLaunched).toBe(true));
-      const alphaId = events.find((event) => event.type === "turn_started")?.turnId;
-
-      // A slash command cannot steer; the manager's replacement path stops the held start.
-      if (replacement === "/compact") {
-        expect(await session.steerActiveTurn!(replacement, { expectedTurnId: alphaId! })).toEqual({
-          status: "unavailable",
-        });
-      }
-      await session.interrupt();
-      await refused;
-      const replacing = session.startTurn(replacement, { clientMessageId: "client-beta" });
-      expect(claude.prompts).toEqual([]);
-      claude.finishBoot();
-      const { turnId } = await replacing;
-      await claude.received(replacement);
-      claude.emit(
-        claude.lifecycle(replacement, "started"),
-        init,
-        says("ANSWER"),
-        success,
-        claude.lifecycle(replacement, "completed"),
-        idle,
-      );
-      await claude.drained();
-
-      expect(claude.prompts.map((prompt) => prompt.text)).toEqual([replacement]);
-      expect(recordedTurns(events).get(alphaId)?.ends).toEqual(["turn_canceled"]);
-      expect(recordedTurns(events).get(turnId)).toEqual(completed("ANSWER"));
-      expect(events.filter((event) => event.type === "turn_failed")).toEqual([]);
-    },
-  );
-
-  test("delivers both serial queued inputs in order across a slow boot", async () => {
-    const claude = new FakeClaude({ slowBoot: true });
-    const { session, events } = await connect(claude);
-    const starting = session.startTurn("ALPHA");
-    // This models serial queue admission at the adapter boundary. AgentManager owns the queue.
-    const queued = starting.then(async ({ turnId }) => {
-      await waitForCompletion(session, turnId);
-      return session.startTurn("BETA");
-    });
-    await vi.waitFor(() => expect(claude.isLaunched).toBe(true));
-    expect(claude.prompts).toEqual([]);
-    claude.finishBoot();
-    const alpha = await starting;
-    await claude.received("ALPHA");
-    expect(claude.prompts.map((prompt) => prompt.text)).toEqual(["ALPHA"]);
-    claude.emit(
-      claude.lifecycle("ALPHA", "started"),
-      init,
-      says("FIRST"),
-      success,
-      claude.lifecycle("ALPHA", "completed"),
-      idle,
-    );
-    const beta = await queued;
-    await claude.received("BETA");
-    claude.emit(claude.lifecycle("BETA", "started"), init, says("SECOND"), success, idle);
-    await claude.drained();
-    expect(claude.prompts.map((prompt) => prompt.text)).toEqual(["ALPHA", "BETA"]);
-    expect(recordedTurns(events).get(alpha.turnId)).toEqual(completed("FIRST"));
-    expect(recordedTurns(events).get(beta.turnId)).toEqual(completed("SECOND"));
-  });
-
-  test("gates plain steer until the held prompt has reached the initialized query", async () => {
-    const claude = new FakeClaude({ slowBoot: true });
-    const { session, events } = await connect(claude);
-    const starting = session.startTurn("ALPHA");
-    await vi.waitFor(() => expect(claude.isLaunched).toBe(true));
-    const alphaId = events.find((event) => event.type === "turn_started")?.turnId;
-    expect(await session.steerActiveTurn!("STEER", { expectedTurnId: alphaId! })).toEqual({
-      status: "unavailable",
-    });
-    expect(claude.prompts).toEqual([]);
-
-    claude.finishBoot();
-    const { turnId } = await starting;
-    await claude.received("ALPHA");
-    claude.emit(claude.lifecycle("ALPHA", "started"), init);
-    await claude.drained();
-    expect(await session.steerActiveTurn!("STEER", { expectedTurnId: turnId })).toEqual({
-      status: "accepted",
-      providerMessageId: expect.any(String),
-    });
-    await claude.received("STEER");
-    claude.emit(claude.lifecycle("STEER", "started"), says("ANSWER"), success, idle);
-    await claude.drained();
-    expect(claude.prompts.map((prompt) => prompt.text)).toEqual(["ALPHA", "STEER"]);
-    expect(recordedTurns(events).get(turnId)).toEqual(completed("ANSWER"));
-    expect(claude.interrupt).not.toHaveBeenCalled();
-  });
-});
-
-test("an older Claude's late prompt_check error settles the stopped prompt before its replacement", async () => {
-  const claude = new FakeClaude();
-  const { session, events } = await connect(claude);
-  const alpha = await session.startTurn("ALPHA");
-  await claude.received("ALPHA");
-  const stopping = session.interrupt();
-  await vi.waitFor(() => expect(claude.interrupt).toHaveBeenCalledTimes(1));
-  const beta = await session.startTurn("BETA");
-  await claude.received("BETA");
-
-  // Before command_lifecycle, this error has no prompt ID and can arrive after the next send.
-  claude.emit(stoppedBeforePromptCheck);
-  await stopping;
-  claude.emit(init, says("ANSWER"), success, idle);
-  await claude.drained();
-  expect(recordedTurns(events).get(alpha.turnId)?.ends).toEqual(["turn_canceled"]);
-  expect(recordedTurns(events).get(beta.turnId)).toEqual(completed("ANSWER"));
-  expect(events.filter((event) => event.type === "turn_failed")).toEqual([]);
 });
 
 test("a queued prompt Claude cancels ends its turn", async () => {

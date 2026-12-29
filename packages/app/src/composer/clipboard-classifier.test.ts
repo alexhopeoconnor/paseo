@@ -86,7 +86,9 @@ describe("clipboard paste classification", () => {
 
     expect(paste.imageFiles).toEqual([{ file: image, mimeType: "image/png" }]);
     expect(paste.uploadFiles).toEqual([]);
-    expect(await clipboardFileToSelectedFile(image).readBytes()).toEqual(new Uint8Array([1, 2]));
+    expect(await clipboardFileToSelectedFile(image).readBytes(null)).toEqual(
+      new Uint8Array([1, 2]),
+    );
   });
 
   it("does not mistake path or URI strings for remote file bytes", () => {

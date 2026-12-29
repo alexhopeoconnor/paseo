@@ -2,12 +2,12 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import { ClaudeAgentClient } from "./agent.js";
-import { isTurnTerminalEvent } from "./test-utils/recorded-turns.js";
 import { FakeClaude } from "./test-utils/fake-claude.js";
 import { createAbortedResult } from "./test-utils/query-factory.js";
 import { streamSession } from "../test-utils/session-stream-adapter.js";
 import {
   getAgentStreamEventTurnId,
+  isTurnTerminalEvent,
   type AgentSession,
   type AgentStreamEvent,
 } from "../../agent-sdk-types.js";
@@ -316,7 +316,6 @@ test("interrupt only calls query.interrupt and leaves the query open", async () 
     logger,
     queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   const session = await client.createSession({
     provider: "claude",
@@ -359,7 +358,6 @@ async function startSteeredTurn(sessionId: string): Promise<{
     logger: createTestLogger(),
     queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   }).createSession({ provider: "claude", cwd: process.cwd() });
 
   const turn = streamSession(session, "original running prompt");
@@ -491,7 +489,6 @@ async function startInterruptedToolTurn(sessionId: string, windDown: unknown[]) 
     logger: createTestLogger(),
     queryFactory: claude.queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   }).createSession({ provider: "claude", cwd: process.cwd() });
   const observed: AgentStreamEvent[] = [];
   session.subscribe((event) => observed.push(event));
@@ -628,7 +625,6 @@ test("reuses the existing query after interrupt before starting the next prompt"
     logger,
     queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   const session = await client.createSession({
     provider: "claude",
@@ -684,7 +680,6 @@ test("emits an assistant system notice when Claude changes session id mid-turn",
     logger,
     queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   const session = await client.createSession({
     provider: "claude",
@@ -780,7 +775,6 @@ test("recovers when the query pump sees a single interrupt abort before the next
     logger,
     queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   const session = await client.createSession({
     provider: "claude",
@@ -830,7 +824,6 @@ test("creates an autonomous live turn when Claude starts a turn without a foregr
     logger,
     queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   });
   const session = await client.createSession({
     provider: "claude",
@@ -905,7 +898,6 @@ test("steers an autonomous turn through its existing query without restarting it
     logger,
     queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   }).createSession({ provider: "claude", cwd: process.cwd() });
 
   await collectUntilTerminal(streamSession(session, "seed prompt"));
@@ -964,7 +956,6 @@ test("auto-completes an open autonomous turn when a foreground prompt starts", a
     logger: createTestLogger(),
     queryFactory: claude.queryFactory,
     resolveBinary: async () => "/test/claude/bin",
-    resolveVersion: async () => "2.1.354",
   }).createSession({ provider: "claude", cwd: process.cwd() });
   const observed: AgentStreamEvent[] = [];
   session.subscribe((event) => observed.push(event));

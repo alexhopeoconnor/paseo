@@ -14,7 +14,7 @@ import { gateNextAgentMessage } from "../support/helpers/agent-message-gate";
 import {
   attachImageFromMenu,
   dropFileOnComposer,
-  expectComposerDraft,
+  expectComposerText,
   expectComposerEditable,
   expectAttachmentPill,
   expectComposerVisible,
@@ -26,8 +26,13 @@ import {
   sendDraftToQueue,
   startRunningMockAgent,
   submitMessage,
+  exposeComposerToPage,
 } from "../support/helpers/composer";
-import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
+import {
+  openAgentRoute,
+  seedMockAgentWorkspace,
+  waitForMockAgentRunning,
+} from "../support/helpers/mock-agent";
 import { seedWorkspace, type SeedDaemonClient } from "../support/helpers/seed-client";
 import {
   createAgentTabFromMenu,
@@ -189,6 +194,7 @@ async function submitMessageWithImage(
   await expectAttachmentPill(page, "composer-image-attachment-pill");
   const composer = page.getByRole("textbox", { name: "Message agent..." }).first();
   await composer.fill(prompt);
+  await exposeComposerToPage(page);
   const monitorActivity =
     options?.allowDurablePreparation && options.expectWorkingOnNextFrame !== false;
   if (monitorActivity) {
@@ -236,7 +242,6 @@ async function submitMessageWithImage(
         }>((resolve) => {
           requestAnimationFrame(() => {
             const rows = Array.from(document.querySelectorAll('[data-testid="user-message"]'));
-            const composerInput = composerElement as HTMLInputElement | HTMLTextAreaElement;
             const isVisible = (element: Element | null) => Boolean(element?.checkVisibility());
             const working = document.querySelector('[data-testid="turn-working-indicator"]');
             resolve({
@@ -246,12 +251,12 @@ async function submitMessageWithImage(
                 (row) => row.textContent?.includes(submittedPrompt) && isVisible(row),
               ),
               visibleWorking: isVisible(working),
-              composerValue: composerInput.value,
+              composerValue: window.__readComposerText?.(composerElement) ?? null,
               attachmentPresent: Boolean(
                 document.querySelector('[data-testid="composer-image-attachment-pill"]'),
               ),
               preparing:
-                composerInput.readOnly &&
+                composerElement.getAttribute("aria-readonly") === "true" &&
                 isVisible(
                   composerElement
                     .closest('[data-testid="composer-root"]')
@@ -399,7 +404,7 @@ async function assertMixedAttachmentGeometry(input: {
 async function expectPendingSubmission(page: Page, userMessage: Locator): Promise<void> {
   await expect(userMessage).toBeVisible();
   await expect(page.getByTestId("turn-working-indicator")).toBeVisible();
-  await expect(page.getByRole("textbox", { name: "Message agent..." }).first()).toHaveValue("");
+  await expectComposerText(page, "");
   await expect(page.getByTestId("composer-image-attachment-pill")).toHaveCount(0);
   await expect(userMessage.getByTestId("user-message-timestamp")).toBeAttached();
   await expect(userMessage.getByTestId("user-message-trailing-row")).toHaveCSS("opacity", "0");
@@ -481,7 +486,7 @@ async function expectRejectedSubmissionRestored(
   await expect(page.getByRole("alert").filter({ hasText: input.errorMessage })).toBeVisible({
     timeout: 30_000,
   });
-  await expectComposerDraft(page, input.prompt);
+  await expectComposerText(page, input.prompt);
   await expectComposerEditable(page);
   await expectAttachmentPill(page, "composer-image-attachment-pill");
   if (input.preservesActiveTurn) {
@@ -599,12 +604,12 @@ async function expectUncertainQueuedSubmissionRetained(page: Page, prompt: strin
   // An unknown enqueue outcome may already be held by the host. Keep the
   // composer cleared and the exact checkpoint inspectable rather than
   // replaying the text into a possible duplicate send.
-  await expectComposerDraft(page, "");
+  await expectComposerText(page, "");
   await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toHaveCount(0);
 }
 
 async function expectFailedSubmissionRestored(page: Page, prompt: string): Promise<void> {
-  await expectComposerDraft(page, prompt);
+  await expectComposerText(page, prompt);
   await expectComposerEditable(page);
   await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toHaveCount(0);
 }
@@ -1022,11 +1027,12 @@ async function expectOldHostSubmissionBehavior(
     await expectAgentIdle(page);
     gate.holdNextClientRequest("send_agent_message_request");
     const composer = page.getByRole("textbox", { name: "Message agent..." }).first();
+    await exposeComposerToPage(page);
     const readFrame = () =>
       composer.evaluate(
         (input, submittedPrompt) =>
           new Promise<{
-            text: string;
+            text: string | null;
             rows: (string | null)[];
             working: boolean;
             preparing: boolean;
@@ -1039,7 +1045,7 @@ async function expectOldHostSubmissionBehavior(
                 .map((row) => row.getAttribute("aria-busy"));
               const root = input.closest('[data-testid="composer-root"]');
               resolve({
-                text: (input as HTMLTextAreaElement).value,
+                text: window.__readComposerText?.(input) ?? null,
                 rows,
                 working: Boolean(document.querySelector('[data-testid="turn-working-indicator"]')),
                 preparing: Boolean(root?.querySelector('[role="progressbar"]')?.checkVisibility()),
@@ -1432,6 +1438,7 @@ test.describe("Agent message submission", () => {
       await expectComposerVisible(page);
       await submitMessage(page, "Interrupt this submitted turn.");
       await expectRunningAgentChrome(page, title);
+      await waitForMockAgentRunning(agent);
 
       await cancelAgent(page);
 
@@ -1442,6 +1449,7 @@ test.describe("Agent message submission", () => {
   });
 
   test("reconciles every agent surface when interrupt completion is missed", async ({ page }) => {
+    const subscriptions = observeTimelineSubscriptions(page);
     const gate = await installDaemonWebSocketGate(page);
     const title = "Missed interrupt completion";
     const agent = await seedMockAgentWorkspace({
@@ -1452,8 +1460,12 @@ test.describe("Agent message submission", () => {
     try {
       await openAgentRoute(page, agent);
       await expectComposerVisible(page);
+      // The daemon sends turn_canceled only to a subscribed client, and the composer accepts
+      // input before the app subscribes.
+      await subscriptions.waitForSubscribedAgents([agent.agentId], { match: "includes" });
       await submitMessage(page, "Interrupt without delivering the terminal event.");
       await expectRunningAgentChrome(page, title);
+      await waitForMockAgentRunning(agent);
       gate.setAgentStreamEventSuppressed("turn_canceled", true);
 
       await cancelAgent(page);
@@ -1474,7 +1486,7 @@ test.describe("Agent message submission", () => {
     const prompt = "Hold this submission.";
     const composer = page.getByRole("textbox", { name: "Message agent..." }).first();
     await composer.fill(prompt);
-    await expect(composer).toHaveValue(prompt);
+    await expectComposerText(page, prompt);
     await expect(
       page.getByTestId("user-message").filter({ hasText: submissionScenario.existingPrompt }),
     ).toBeVisible();
@@ -1524,7 +1536,7 @@ test.describe("Agent message submission", () => {
       }
       await expectAttachmentPill(page, "composer-image-attachment-pill");
       await page.reload();
-      await expect(composer).toHaveValue(text);
+      await expectComposerText(composer, text);
       await expectAttachmentPill(page, "composer-image-attachment-pill");
     } finally {
       await agent.cleanup();
@@ -1614,20 +1626,20 @@ test.describe("Agent message submission", () => {
       const firstMessage = page.getByTestId("user-message").filter({ hasText: prompt });
       await expect(firstMessage).toHaveCount(1);
       await expect(firstMessage).toHaveAttribute("aria-busy", "false", { timeout: 30_000 });
-      await expectComposerDraft(page, "");
+      await expectComposerText(page, "");
       await expectAgentIdle(page);
 
       const composer = composerLocator(page);
       await composer.fill(prompt);
-      await expect(composer).toHaveValue(prompt);
+      await expectComposerText(composer, prompt);
       await expectNoSubmissionRecoveryPill(page);
       await expect(firstMessage).toHaveCount(1);
 
       await composer.fill(`${prompt} edited`);
-      await expect(composer).toHaveValue(`${prompt} edited`);
+      await expectComposerText(composer, `${prompt} edited`);
       await expectNoSubmissionRecoveryPill(page);
       await composer.fill(prompt);
-      await expect(composer).toHaveValue(prompt);
+      await expectComposerText(composer, prompt);
       await expectNoSubmissionRecoveryPill(page);
       await expect(firstMessage).toHaveCount(1);
 
@@ -1637,7 +1649,7 @@ test.describe("Agent message submission", () => {
       await expect(repeatedMessages.last()).toHaveAttribute("aria-busy", "false", {
         timeout: 30_000,
       });
-      await expectComposerDraft(page, "");
+      await expectComposerText(page, "");
       await expectAgentIdle(page);
 
       const timelineClient = agent.client as TimelineClient;
@@ -1707,9 +1719,9 @@ test.describe("Agent message submission", () => {
 
     const composer = composerLocator(page);
     await composer.fill(`${prompt} `);
-    await expect(composer).toHaveValue(`${prompt} `);
+    await expectComposerText(composer, `${prompt} `);
     await composer.fill(prompt);
-    await expectComposerDraft(page, prompt);
+    await expectComposerText(page, prompt);
 
     await retryRestoredSubmission(page, prompt);
 
@@ -1749,7 +1761,7 @@ test.describe("Agent message submission", () => {
       await expect(
         page.getByRole("alert").filter({ hasText: "Requested mock prompt rejection" }),
       ).toBeVisible();
-      await expectComposerDraft(page, "Keep this follow-up.");
+      await expectComposerText(page, "Keep this follow-up.");
     } finally {
       await agent.cleanup();
     }
@@ -1876,7 +1888,7 @@ test.describe("Agent message submission", () => {
         expect((await gate.waitForRequest()).activeTurnBehavior).toBe("queue");
         gate.accept();
         await expectQueuedMessageButton(page);
-        await expectComposerDraft(page, "");
+        await expectComposerText(page, "");
         await expectAgentReadyToInterrupt(page);
         await expect(
           page.getByTestId("user-message").filter({ hasText: queuedPrompt }),
@@ -1969,7 +1981,7 @@ test.describe("Agent message submission", () => {
       await expect(sheet.getByTestId("composer-submission-recovery-preview")).toHaveText(prompt);
       await sheet.getByRole("button", { name: "Start a fresh draft" }).click();
       await expect(sheet).toHaveCount(0);
-      await expectComposerDraft(page, "");
+      await expectComposerText(page, "");
       await expectComposerEditable(page);
       // The large reminder is gone, but the exact attempt remains discoverable.
       await expect(page.getByTestId("composer-submission-needs-review")).toHaveCount(0);
@@ -1982,7 +1994,7 @@ test.describe("Agent message submission", () => {
       });
 
       await page.reload();
-      await expectComposerDraft(page, "");
+      await expectComposerText(page, "");
       await expect(page.getByTestId("composer-submission-needs-review")).toHaveCount(0);
       await expect(page.getByTestId("user-message").filter({ hasText: prompt })).toHaveCount(0);
       const reloadedHistory = page.getByTestId("composer-submission-history");

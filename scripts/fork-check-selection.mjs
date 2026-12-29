@@ -145,26 +145,23 @@ const workflowInput = (file) =>
   workflowToolingPaths.has(file) || file.startsWith(".github/workflows/");
 const publicationPolicyInput = (file) => publicationPolicyPaths.has(file);
 const appUnitTest = (file) =>
-  /^packages\/app\/(?:src|modules)\/.*\.(?:test|spec)\.(?:ts|tsx)$/.test(file) &&
+  /^packages\/app\/(?:src|modules|bundler)\/.*\.(?:test|spec)\.(?:ts|tsx)$/.test(file) &&
   !file.includes(".browser.");
 const appBrowserSpec = (file) => /^packages\/app\/e2e\/browser\/.*\.spec\.ts$/.test(file);
 // The plugin SDK skill is routed as an SDK input by ci-paths.yml, so its
 // Markdown examples must not collapse the plan to documentation-only.
 const pluginSkillInput = (file) => file.startsWith("skills/paseo-plugin/");
 const docsChange = (file) => file.endsWith(".md") && !pluginSkillInput(file);
+// The upstream streaming-smoothness spec and its opt-in script were removed in
+// v0.23.0. Pacing coverage now lives in text-reveal.test.ts and
+// stream-tick.bench.ts; mounted-row stability and burst auto-scroll live in
+// agent-stream-live-turn.browser.test.tsx and agent-stream-ui.spec.ts.
 const focusedSpecialBrowserChecks = new Map([
   [
     "e2e/browser/diff-performance.spec.ts",
     [
       "app-browser-diff-performance",
       ["npm", "run", "test:e2e:diff-performance", "--workspace=@getpaseo/app"],
-    ],
-  ],
-  [
-    "e2e/browser/agent-stream-smoothness.spec.ts",
-    [
-      "app-browser-stream-smoothness",
-      ["npm", "run", "test:e2e:stream-smoothness", "--workspace=@getpaseo/app"],
     ],
   ],
   [
@@ -266,17 +263,26 @@ export function selectChecks(options, changed) {
     add("workflow-contracts", [
       "node",
       "--test",
+      "packages/react-native-enriched-markdown/vendor-grammars.test.mjs",
+      "packages/react-native-enriched-markdown/cpp/highlight/resolve-highlight-config.test.mjs",
       "scripts/ci-workflow.test.mjs",
       "scripts/daemon-launch-contract.test.mjs",
       "scripts/changelog-utils.test.mjs",
       "scripts/release-version-utils.test.mjs",
+      "scripts/nightly-release.test.mjs",
+      "scripts/nightly-publish.test.mjs",
+      "scripts/run-workflow-and-wait.test.mjs",
+      "scripts/release-triggers.test.mjs",
       "scripts/publish-release-packages.test.mjs",
       "scripts/push-current-release-tag.test.mjs",
       "scripts/reconcile-release.test.mjs",
       "scripts/sync-fdroid-changelogs.test.mjs",
       "scripts/sync-release-notes-from-changelog.test.mjs",
       "scripts/upload-release-assets.test.mjs",
+      "scripts/release-checksums.test.mjs",
       "scripts/precompress-assets.test.mjs",
+      "scripts/check-web-export-size.test.mjs",
+      "scripts/lib/minisign.test.mjs",
     ]);
   }
   if (full || changed.includes("scripts/runtime-dependencies.test.mjs")) {
@@ -500,11 +506,6 @@ const preparationRequirements = {
     "build-server",
     "install-browser-binaries",
   ],
-  "app-browser-stream-smoothness": [
-    "build-app-dependencies",
-    "build-server",
-    "install-browser-binaries",
-  ],
   "app-browser-relay-deployment": [
     "build-app-dependencies",
     "build-server",
@@ -573,7 +574,6 @@ const reportFormats = new Map([
   ["app-browser-focused", "playwright"],
   ["app-browser-real", "playwright"],
   ["app-browser-relay-deployment", "playwright"],
-  ["app-browser-stream-smoothness", "playwright"],
   ["app-tests", "vitest"],
   ["app-unit-tests", "vitest"],
   ["builtin-plugin-tests", "vitest"],

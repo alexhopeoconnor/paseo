@@ -7,6 +7,7 @@ import {
 } from "@getpaseo/plugin/client";
 import type { NavigationContainerRefWithCurrent } from "expo-router/react-navigation";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { registerWorkspaceRouteNavigationRef } from "@/navigation/workspace-route-navigation";
 import { setPanelInstanceAttributes } from "@/panels/panel-instance-attributes";
 import { usePanelStore } from "@/stores/panel-store";
@@ -31,6 +32,7 @@ import { buildPluginCommandCenterContributions } from "../command-center/contrib
 import { pluginExecutionApprovals } from "../execution-approval";
 import { pluginRegistry } from "../registry";
 import { pluginWorkspaceLayoutSource } from "./index";
+import { catalogFixture } from "@/plugins/catalog-fixture";
 
 const SERVER_ID = "server-layout";
 const WORKSPACE_ID = "workspace-1";
@@ -90,7 +92,7 @@ function createFakeDaemon() {
 
 /** A plugin as the daemon catalog delivers it, registering panels the way an author does. */
 function bundle(id: string, register: string) {
-  return {
+  return catalogFixture({
     id,
     requirements: { paseo: ">=0.8.0" },
     clientBundle: `(function(require) { return { default: function(plugin) {
@@ -98,7 +100,7 @@ function bundle(id: string, register: string) {
       ${register}
       return function() {};
     } }; })`,
-  };
+  });
 }
 
 function workspacePanel(id: string, locations?: readonly string[]): string {
@@ -181,6 +183,7 @@ function seedAgent(id: string, title: string, workspaceId?: string): void {
     archivedAt: null,
     turn: { phase: "idle", cancellationRequestId: null },
   };
+  getHostRuntimeStore().acceptAgentSnapshot(SERVER_ID, agent);
   useSessionStore.getState().setAgents(SERVER_ID, (current) => new Map(current).set(id, agent));
 }
 
@@ -270,11 +273,13 @@ function showScreen(workspaceId: string | null, serverId = SERVER_ID): void {
     isReady: () => true,
     getCurrentRoute: () => route,
     getRootState: () => rootState,
+    getState: () => rootState,
+    addListener: () => () => {},
   };
   leaveScreen();
   leaveScreen = registerWorkspaceRouteNavigationRef({
     current: container,
-    addListener: () => () => {},
+    addListener: container.addListener,
   } as unknown as NavigationContainerRefWithCurrent<ReactNavigation.RootParamList>);
 }
 
@@ -920,8 +925,10 @@ describe("focusing and closing", () => {
 
     layout.close(tabId);
 
-    await vi.waitFor(() => expect(daemon.archived).toEqual(["a1"]));
-    expect(tabIds(layout)).not.toContain(tabId);
+    await vi.waitFor(() => {
+      expect(daemon.archived).toEqual(["a1"]);
+      expect(tabIds(layout)).not.toContain(tabId);
+    });
   });
 
   it("closes a pane with its tabs once the user agrees, as the pane's close does", async () => {

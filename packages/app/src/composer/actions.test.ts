@@ -7,11 +7,13 @@ import { garbageCollectAttachments, persistAttachmentFromBytes } from "@/attachm
 import { __setAttachmentStoreForTests } from "@/attachments/store";
 import { ComposerSubmissionBlockedError } from "@/composer/submission/admission";
 import { createTestAttachmentFileSystem } from "@/attachments/test-attachment-file-system";
+import { FileUploadTooLargeError, RELAY_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
 import type {
   AgentAttachment,
   ForgeSearchItem,
   UploadedFileAttachment,
 } from "@getpaseo/protocol/messages";
+import type { StagedProviderSwitch } from "@/composer/provider-switch";
 import type {
   AttachmentMetadata,
   AttachmentStore,
@@ -197,6 +199,7 @@ interface FakeSendCall {
   options: {
     messageId: string;
     activeTurnBehavior?: "interrupt" | "steer" | "queue";
+    providerSwitch?: StagedProviderSwitch;
     images?: Array<{ data: string; mimeType: string }>;
     attachments: AgentAttachment[];
   };
@@ -217,9 +220,13 @@ function createFakeSendClient(
   return {
     calls,
     uploadCalls,
+    isRelayed: false,
     getLastServerInfoMessage: () => ({
       features: { uploadedImageAttachments: options.uploadedImageAttachments ?? true },
     }),
+    switchAgentProvider: () => Promise.reject(new Error("Unexpected provider switch")),
+    switchAgentProviderAndSendLegacy: () => Promise.reject(new Error("Unexpected provider switch")),
+    listAgentQueue: async () => ({ items: [] }),
     sendAgentMessage: async (agentId, text, opts) => {
       const call = { agentId, text, options: opts };
       calls.push(call);
@@ -1117,27 +1124,21 @@ describe("enqueueComposerAgentMessage", () => {
 
   it("queues a staged provider switch with the message so the host runs it on that provider", async () => {
     const client = createFakeSendClient();
-    const switches: unknown[] = [];
     let queuedSwitches = 0;
+    const stagedProviderSwitch = {
+      provider: "codex",
+      model: "gpt-5.4",
+      modeId: "auto",
+      thinkingOptionId: null,
+      providerOptions: { fast_mode: true },
+    };
 
     const input: Parameters<typeof enqueueComposerAgentMessage>[0] = {
-      client: {
-        ...client,
-        switchAgentProvider: async (agentId, options) => {
-          switches.push({ agentId, options });
-          return {};
-        },
-      },
+      client,
       agentId: "agent",
       text: "do Z",
       attachments: [],
-      stagedProviderSwitch: {
-        provider: "codex",
-        model: "gpt-5.4",
-        modeId: "auto",
-        thinkingOptionId: null,
-        providerOptions: { fast_mode: true },
-      },
+      stagedProviderSwitch,
       onProviderSwitchQueued: () => {
         queuedSwitches += 1;
       },
@@ -1147,19 +1148,14 @@ describe("enqueueComposerAgentMessage", () => {
     await enqueueComposerAgentMessage({ ...input, text: " " });
 
     expect(queuedSwitches).toBe(1);
-    expect(client.calls).toEqual([]);
-    expect(switches).toEqual([
+    expect(client.calls).toEqual([
       {
         agentId: "agent",
+        text: "do Z",
         options: {
-          provider: "codex",
-          model: "gpt-5.4",
-          modeId: "auto",
-          thinkingOptionId: null,
-          providerOptions: { fast_mode: true },
-          text: "do Z",
           messageId: expect.any(String),
           activeTurnBehavior: "queue",
+          providerSwitch: stagedProviderSwitch,
           attachments: [],
         },
       },
@@ -1369,10 +1365,7 @@ describe("attachments restored from a queued message", () => {
 
   it("clears the optimistic timeline bubble and settles staged switch via queued callback when a direct provider switch is queued", async () => {
     const client = createFakeSendClient();
-    client.switchAgentProvider = async () => ({
-      deliveryStatus: "queued",
-      agent: undefined,
-    });
+    client.switchAgentProviderAndSendLegacy = async () => ({ deliveryStatus: "queued" });
     const stream = createFakeStream();
     let committed = 0;
     let queued = 0;
@@ -1630,6 +1623,7 @@ describe("file upload preparation", () => {
     const sent: string[] = [];
     const upload = uploadFileAttachments({
       client: {
+        isRelayed: false,
         uploadFile: async (file) => {
           sent.push(file.fileName);
           expect(file.bytes).toEqual(new Uint8Array([1, 2]));
@@ -1669,6 +1663,7 @@ describe("file upload preparation", () => {
       await expect(
         uploadFileAttachments({
           client: {
+            isRelayed: true,
             uploadFile: async () => {
               sends++;
               throw new Error("unexpected send");
@@ -1684,13 +1679,13 @@ describe("file upload preparation", () => {
               fileName: "missing.bin",
               mimeType: "application/octet-stream",
               readBytes: async () => {
-                if (failure === "oversized") return new Uint8Array(50 * 1024 * 1024 + 1);
+                if (failure === "oversized") return new Uint8Array(RELAY_UPLOAD_MAX_BYTES + 1);
                 throw new Error("read failed");
               },
             },
           ],
         }),
-      ).rejects.toThrow(failure === "unreadable" ? "read failed" : "too large");
+      ).rejects.toThrow(failure === "unreadable" ? "read failed" : FileUploadTooLargeError);
       expect(sends).toBe(0);
     },
   );
@@ -1711,7 +1706,7 @@ describe("file upload preparation", () => {
     const uploadFile = vi.fn();
 
     const result = await uploadFileAttachmentBatch({
-      client: { uploadFile },
+      client: { uploadFile, isRelayed: false },
       files: [valid, invalid],
     });
 
@@ -1748,8 +1743,8 @@ describe("final composer admission", () => {
       const release = Promise.withResolvers<void>();
       const base = createFakeSendClient();
       const sendAgentMessage = vi.fn(base.sendAgentMessage);
-      const switchAgentProvider = vi.fn(async () => ({}));
-      const client = { ...base, sendAgentMessage, switchAgentProvider };
+      const switchAgentProviderAndSendLegacy = vi.fn(async () => ({}));
+      const client = { ...base, sendAgentMessage, switchAgentProviderAndSendLegacy };
       const submission = createFakeStream();
       let isBlocked = false;
       const input = {
@@ -1790,20 +1785,52 @@ describe("final composer admission", () => {
       ).catch((error: unknown) => error);
       await entered.promise;
       expect(sendAgentMessage).not.toHaveBeenCalled();
-      expect(switchAgentProvider).not.toHaveBeenCalled();
+      expect(switchAgentProviderAndSendLegacy).not.toHaveBeenCalled();
       isBlocked = blocked;
       release.resolve();
       const result = await outcome;
       if (blocked) {
         expect(result).toBeInstanceOf(ComposerSubmissionBlockedError);
         expect(sendAgentMessage).not.toHaveBeenCalled();
-        expect(switchAgentProvider).not.toHaveBeenCalled();
+        expect(switchAgentProviderAndSendLegacy).not.toHaveBeenCalled();
         expect(submission.tail.get("agent") ?? []).toEqual([]);
       } else {
         expect(result).toBeUndefined();
-        expect(sendAgentMessage).toHaveBeenCalledTimes(providerSwitch ? 0 : 1);
-        expect(switchAgentProvider).toHaveBeenCalledTimes(providerSwitch ? 1 : 0);
+        expect(sendAgentMessage).toHaveBeenCalledTimes(kind === "queue" || !providerSwitch ? 1 : 0);
+        expect(switchAgentProviderAndSendLegacy).toHaveBeenCalledTimes(
+          kind === "direct" && providerSwitch ? 1 : 0,
+        );
       }
     },
   );
+});
+
+describe("file uploads over the relay limit", () => {
+  it("uploads a file over the relay limit when the client is not relayed", async () => {
+    const client = createFakeSendClient();
+
+    const uploaded = await uploadFileAttachments({
+      client,
+      files: [
+        {
+          fileName: "large.bin",
+          mimeType: "application/octet-stream",
+          readBytes: async () => new Uint8Array(RELAY_UPLOAD_MAX_BYTES + 1),
+        },
+      ],
+    });
+
+    expect(uploaded).toEqual([
+      {
+        kind: "file",
+        attachment: expect.objectContaining({
+          fileName: "large.bin",
+          size: RELAY_UPLOAD_MAX_BYTES + 1,
+        }),
+      },
+    ]);
+    expect(client.uploadCalls.map((call) => call.bytes.byteLength)).toEqual([
+      RELAY_UPLOAD_MAX_BYTES + 1,
+    ]);
+  });
 });

@@ -1,11 +1,11 @@
 import { ARCHIVE_STOP_PENDING_METADATA_KEY } from "./persistence-metadata.js";
-import { promises as fs, type Dirent } from "node:fs";
-import path from "node:path";
+import type { AgentLifecycleStatus } from "@getpaseo/protocol/agent-lifecycle";
 import { z } from "zod";
 import type { Logger } from "pino";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 
-import { writeJsonFileAtomic } from "../atomic-file.js";
+import { DatabaseClosedError, type DaemonDatabase } from "../database/index.js";
+import { exists, findBackups, moveToBackup } from "../file-backup.js";
 import {
   AgentFeatureSchema,
   AgentMetricSchema,
@@ -13,24 +13,33 @@ import {
   AgentStatusSchema,
 } from "../messages.js";
 import { toStoredAgentRecord } from "./agent-projections.js";
-import type { ManagedAgent } from "./agent-manager.js";
-import type {
-  AgentMetric,
-  AgentOptionControl,
-  AgentPersistenceHandle,
-  AgentRuntimeInfo,
-  AgentSessionConfig,
-} from "./agent-sdk-types.js";
+import { importLegacyAgentRecords } from "./agent-storage-legacy.js";
 import {
-  AgentOwnerSchema,
-  daemonExecutionKey,
-  type AgentOwner,
-  type DaemonAgentOwner,
-} from "./agent-owner.js";
-import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
+  AgentStorageTable,
+  agentStorageSchema,
+  encodeAgentRecord,
+  isMidTurn,
+  type ImportHoldings,
+  providerSessionHandles,
+  type AgentHead,
+  type AgentOrderBatch,
+  type AgentOrderQuery,
+} from "./agent-storage-table.js";
+import type { ManagedAgent } from "./agent-manager.js";
+import {
+  type AgentMetric,
+  type AgentOptionControl,
+  type AgentPersistenceHandle,
+  type AgentRuntimeInfo,
+  type AgentCapabilityFlags,
+  type AgentMode,
+  type AgentSessionConfig,
+  type AgentSlashCommand,
+} from "./agent-sdk-types.js";
+import { AGENT_MODE_OBJECT_SCHEMA } from "./provider-catalog-cache.js";
+import { AgentOwnerSchema, type AgentOwner, type DaemonAgentOwner } from "./agent-owner.js";
 import { controlsFromFeatures } from "@getpaseo/protocol/option-controls";
 import { foldFeatureValues } from "./option-controls.js";
-import type { AgentLifecycleStatus } from "@getpaseo/protocol/agent-lifecycle";
 
 export const ARCHIVE_STOP_INTENT_RECORD_KEY = "paseoArchiveStopIntent" as const;
 
@@ -78,8 +87,6 @@ const SERIALIZABLE_CONFIG_SCHEMA = z
     systemPrompt: z.string().nullable().optional(),
     mcpServers: z.record(z.string(), z.any()).nullable().optional(),
   })
-  // Newer daemons may persist config fields this binary does not understand.
-  // Keep those bytes while normalizing only the legacy fields we own below.
   .passthrough()
   .nullable()
   .optional();
@@ -92,6 +99,33 @@ const PERSISTENCE_HANDLE_OBJECT_SCHEMA = z
     metadata: z.record(z.string(), z.any()).optional(),
   })
   .passthrough();
+
+const STORED_CAPABILITY_FLAGS_SCHEMA: z.ZodType<AgentCapabilityFlags> = z
+  .object({
+    supportsStreaming: z.boolean(),
+    supportsSessionPersistence: z.boolean(),
+    supportsSessionListing: z.boolean().optional(),
+    supportsDynamicModes: z.boolean(),
+    supportsMcpServers: z.boolean(),
+    supportsHttpMcpServers: z.boolean().optional(),
+    supportsNativePaseoTools: z.boolean().optional(),
+    supportsAppendSystemPrompt: z.boolean().optional(),
+    supportsReasoningStream: z.boolean(),
+    supportsToolInvocations: z.boolean(),
+    supportsRewindConversation: z.boolean().optional(),
+    supportsRewindFiles: z.boolean().optional(),
+    supportsRewindBoth: z.boolean().optional(),
+  })
+  .catchall(z.boolean().optional());
+
+const STORED_AGENT_MODE_SCHEMA: z.ZodType<AgentMode> = AGENT_MODE_OBJECT_SCHEMA;
+
+const STORED_AGENT_SLASH_COMMAND_SCHEMA: z.ZodType<AgentSlashCommand> = z.object({
+  name: z.string(),
+  description: z.string(),
+  argumentHint: z.string(),
+  kind: z.enum(["command", "skill"]).optional().catch("command"),
+});
 
 const PERSISTENCE_HANDLE_SCHEMA = PERSISTENCE_HANDLE_OBJECT_SCHEMA.nullable().optional();
 
@@ -127,6 +161,9 @@ const RAW_STORED_AGENT_SCHEMA = z
     controls: z.array(AgentOptionControlSchema).optional(),
     // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. Read-only; becomes controls.
     features: z.array(AgentFeatureSchema).optional(),
+    lastCapabilities: STORED_CAPABILITY_FLAGS_SCHEMA.optional().catch(undefined),
+    lastAvailableModes: z.array(STORED_AGENT_MODE_SCHEMA).optional().catch(undefined),
+    lastCommands: z.array(STORED_AGENT_SLASH_COMMAND_SCHEMA).nullable().optional().catch(undefined),
     persistence: PERSISTENCE_HANDLE_SCHEMA,
     previousSessions: z.array(PERSISTENCE_HANDLE_OBJECT_SCHEMA).optional(),
     sessionMetrics: z.array(AgentMetricSchema).optional(),
@@ -199,6 +236,9 @@ interface KnownStoredAgentRecord {
   launchEnv?: Record<string, string>;
   runtimeInfo?: StoredRuntimeInfo;
   controls?: AgentOptionControl[];
+  lastCapabilities?: AgentCapabilityFlags;
+  lastAvailableModes?: AgentMode[];
+  lastCommands?: AgentSlashCommand[] | null;
   persistence?: StoredPersistenceHandle | null;
   /** Provider-switch handoff targets retain their prior resumable identities. */
   previousSessions?: StoredPersistenceHandle[];
@@ -264,6 +304,10 @@ const STORED_RECORD_KEYS = new Set([
   "lastStatus",
   "resumeOnStartup",
   "lastModeId",
+  "lastCapabilities",
+  "lastAvailableModes",
+  "lastCommands",
+  "lastSettledTurnId",
   "config",
   "launchEnv",
   "runtimeInfo",
@@ -434,61 +478,14 @@ export function withoutArchiveStopIntent(record: StoredAgentRecord): StoredAgent
   return next;
 }
 
-interface LoadedStoredAgentRecord {
-  record: StoredAgentRecord;
-  filePath: string;
-}
-
-function archiveGuardRank(record: StoredAgentRecord): number {
-  // A native pending marker is more specific than the no-handle intent, but
-  // either must win over an ordinary duplicate. A record with both retains
-  // both pieces of fail-closed evidence.
-  return (hasArchiveStopPending(record) ? 2 : 0) + (hasArchiveStopIntent(record) ? 1 : 0);
-}
-
-function compareCanonicalStoredRecord(
-  left: LoadedStoredAgentRecord,
-  right: LoadedStoredAgentRecord,
-): number {
-  const guardOrder = archiveGuardRank(right.record) - archiveGuardRank(left.record);
-  if (guardOrder !== 0) return guardOrder;
-
-  // Do not let filesystem enumeration order choose between ordinary copies.
-  // ISO timestamps compare lexically, and the path is an explicit stable
-  // final tie-breaker for malformed/equal timestamps.
-  const updatedOrder = right.record.updatedAt.localeCompare(left.record.updatedAt);
-  if (updatedOrder !== 0) return updatedOrder;
-  const createdOrder = right.record.createdAt.localeCompare(left.record.createdAt);
-  if (createdOrder !== 0) return createdOrder;
-  return left.filePath.localeCompare(right.filePath);
-}
-
-/**
- * An interrupted cwd move may leave more than one file for an agent id. A
- * guarded copy is canonical even when an unguarded copy is newer: copying a
- * pending marker onto another persistence handle would make a different
- * native session appear retryable. Keep the guarded copy's exact raw identity
- * instead. When separate copies carry a record-level intent and a native
- * pending marker, retain both guards so recovery remains fail-closed.
- */
-function chooseCanonicalStoredRecord(
-  candidates: readonly LoadedStoredAgentRecord[],
-): LoadedStoredAgentRecord {
-  const ordered = [...candidates].sort(compareCanonicalStoredRecord);
-  const canonical = ordered[0];
-  if (!canonical) throw new Error("Expected at least one stored agent record");
-
-  if (hasArchiveStopIntent(canonical.record)) return canonical;
-  const intentCarrier = ordered.find((candidate) => hasArchiveStopIntent(candidate.record));
-  if (!intentCarrier) return canonical;
-  return {
-    ...canonical,
-    record: {
-      ...canonical.record,
-      [ARCHIVE_STOP_INTENT_RECORD_KEY]: intentCarrier.record[ARCHIVE_STOP_INTENT_RECORD_KEY],
-    },
-  };
-}
+export { agentStorageSchema, isMidTurn, providerSessionHandles };
+export type {
+  AgentHead,
+  AgentListRow,
+  AgentOrderKey,
+  AgentOrderPosition,
+  AgentOrderQuery,
+} from "./agent-storage-table.js";
 
 /** Appends a prior persistence handle to `previousSessions`, deduplicating by provider + id. */
 export function appendUniquePreviousSession(
@@ -523,6 +520,33 @@ function resolveSnapshotFields(
     ? overrides.options?.internal
     : (agent.internal ?? existing?.internal);
   return { title, createdAt: existing?.createdAt, internal };
+}
+
+/** Drops persisted session truth (`lastCapabilities`, `lastAvailableModes`, `lastCommands`). */
+export function clearPersistedSessionTruth(record: StoredAgentRecord): StoredAgentRecord {
+  const {
+    lastCapabilities: _lastCapabilities,
+    lastAvailableModes: _lastAvailableModes,
+    lastCommands: _lastCommands,
+    ...rest
+  } = record;
+  return rest;
+}
+
+function preserveSameProviderSessionTruth(
+  record: StoredAgentRecord,
+  existing: StoredAgentRecord | null | undefined,
+): void {
+  if (!existing || existing.provider !== record.provider) return;
+  if (record.lastCapabilities === undefined && existing.lastCapabilities !== undefined) {
+    record.lastCapabilities = existing.lastCapabilities;
+  }
+  if (record.lastAvailableModes === undefined && existing.lastAvailableModes !== undefined) {
+    record.lastAvailableModes = existing.lastAvailableModes;
+  }
+  if (record.lastCommands === undefined && existing.lastCommands !== undefined) {
+    record.lastCommands = existing.lastCommands;
+  }
 }
 
 function preserveStoredLifecycleFields(
@@ -561,6 +585,7 @@ function mergeStoredAgentSnapshot(
   record = preserveOpaqueRecordFields(existing ?? null, record);
   record = preserveArchiveStopPending(existing ?? null, record, overrides.options);
   preserveStoredLifecycleFields(record, existing);
+  preserveSameProviderSessionTruth(record, existing);
   const previousSessions = overrides.hasPreviousSessionsOverride
     ? overrides.options?.previousSessions
     : existing?.previousSessions;
@@ -568,8 +593,20 @@ function mergeStoredAgentSnapshot(
     record.previousSessions = previousSessions;
   }
   record.resumeOnStartup =
-    Boolean(existing?.resumeOnStartup) && agent.lifecycle !== "idle" && agent.lifecycle !== "error";
+    hasArchiveStopIntent(existing) || hasArchiveStopPending(existing)
+      ? Boolean(existing?.resumeOnStartup)
+      : stillOwesResume(existing, agent.lifecycle);
   return record;
+}
+
+/** A turn that ends owes no resume. Opening a stored agent also reaches idle, without a turn. */
+function stillOwesResume(
+  existing: StoredAgentRecord | null | undefined,
+  lifecycle: ManagedAgent["lifecycle"],
+): boolean {
+  const turnEnded =
+    existing?.lastStatus === "running" && (lifecycle === "idle" || lifecycle === "error");
+  return Boolean(existing?.resumeOnStartup) && !turnEnded;
 }
 
 export interface AgentRecordChange {
@@ -582,44 +619,34 @@ export interface AgentRecordChange {
 export type AgentRecordChangeListener = (change: AgentRecordChange) => void;
 
 export interface AgentStorageOptions {
-  /**
-   * Persists one record to disk. Defaults to the atomic JSON writer; tests
-   * inject a writer that signals when a write starts and can reject on
-   * demand, so queue-timing regressions are controlled deterministically
-   * instead of through private promise maps.
-   */
-  writeRecord?: (filePath: string, record: StoredAgentRecord) => Promise<void>;
+  /** Opened with `agentStorageSchema`. The caller closes it. */
+  database: DaemonDatabase;
 }
 
+/**
+ * Agent records in SQLite. Only unarchived records are held in memory; archived ones are read when
+ * asked for, so memory and boot time do not grow with the history.
+ */
 export class AgentStorage {
-  private cache: Map<string, StoredAgentRecord> = new Map();
   private readonly recordChangeListeners = new Set<AgentRecordChangeListener>();
-  private pathById: Map<string, string> = new Map();
-  private pathsById: Map<string, Set<string>> = new Map();
-  private pendingWrites: Map<string, Promise<void>> = new Map();
-  private deleting: Set<string> = new Set();
-  private daemonAgentIdsByExecution: Map<string, string> = new Map();
-  private daemonExecutionKeysByAgentId: Map<string, string> = new Map();
-  private readonly idsByWorkspace = new Map<string, Set<string>>();
-  private readonly workspaceById = new Map<string, string>();
-  private readonly childrenByParent = new Map<string, Set<string>>();
-  private readonly parentById = new Map<string, string>();
-  private readonly activeIds = new Set<string>();
-  private readonly promptTimeByAgent = new Map<string, string>();
-  private readonly promptTimes = new Map<string, string>();
-  private loaded = false;
-  private baseDir: string;
-  private loadPromise: Promise<void> | null = null;
-  private logger: Logger;
-  private readonly writeRecordToDisk: (
-    filePath: string,
-    record: StoredAgentRecord,
-  ) => Promise<void>;
+  private readonly pendingWrites = new Map<string, Promise<void>>();
+  private readonly deleting = new Set<string>();
+  /** Unarchived records. */
+  private readonly active = new Map<string, StoredAgentRecord>();
+  private readonly activeIdsByWorkspace = new Map<string, Set<string>>();
+  private readonly database: DaemonDatabase;
+  private table: AgentStorageTable | null = null;
+  private loadPromise: Promise<AgentStorageTable> | null = null;
+  private readonly logger: Logger;
 
-  constructor(baseDir: string, logger: Logger, options?: AgentStorageOptions) {
-    this.baseDir = baseDir;
+  /** `baseDir` holds the JSON records that are imported on the first start with SQLite. */
+  constructor(
+    private readonly baseDir: string,
+    logger: Logger,
+    options: AgentStorageOptions,
+  ) {
     this.logger = logger.child({ module: "agent", component: "agent-storage" });
-    this.writeRecordToDisk = options?.writeRecord ?? writeJsonFileAtomic;
+    this.database = options.database;
   }
 
   async initialize(): Promise<void> {
@@ -649,141 +676,88 @@ export class AgentStorage {
     }
   }
 
+  /** Reads every archived record. Prefer a narrower query. */
   async listAll(): Promise<StoredAgentRecord[]> {
-    await this.load();
-    return Array.from(this.cache.values());
+    const table = await this.load();
+    return this.preferCached(table.readAll());
   }
 
   async listActive(options?: { includeArchived?: boolean }): Promise<StoredAgentRecord[]> {
+    if (options?.includeArchived) return this.listAll();
     await this.load();
-    return Array.from(
-      options?.includeArchived ? this.cache.keys() : this.activeIds,
-      (id) => this.cache.get(id)!,
-    );
+    return Array.from(this.active.values());
+  }
+
+  /** A batch of agents in order, without reading their records. `get` reads one. */
+  async listOrdered(query: AgentOrderQuery): Promise<AgentOrderBatch> {
+    const table = await this.load();
+    return table.readOrdered(query);
+  }
+
+  /** Archived records that still say a turn was under way, for startup to close. */
+  async listArchivedMidTurn(): Promise<StoredAgentRecord[]> {
+    const table = await this.load();
+    return this.preferCached(table.readArchivedMidTurn());
+  }
+
+  async countAll(): Promise<number> {
+    const table = await this.load();
+    return table.count();
   }
 
   async listByWorkspaces(
     workspaceIds: Iterable<string>,
     options?: { includeArchived?: boolean },
   ): Promise<StoredAgentRecord[]> {
-    await this.load();
-    const records: StoredAgentRecord[] = [];
-    for (const workspaceId of new Set(workspaceIds)) {
-      for (const id of this.idsByWorkspace.get(workspaceId) ?? []) {
-        const record = this.cache.get(id)!;
-        if (options?.includeArchived || !record.archivedAt) records.push(record);
-      }
-    }
-    return records;
+    const table = await this.load();
+    const selected = Array.from(new Set(workspaceIds));
+    if (options?.includeArchived) return this.preferCached(table.readByWorkspaces(selected));
+    return selected.flatMap((workspaceId) =>
+      Array.from(this.activeIdsByWorkspace.get(workspaceId) ?? [], (id) => this.active.get(id)!),
+    );
+  }
+
+  /** The agents of `workspaceIds`, archived too, without reading their records. */
+  async listHeadsByWorkspaces(workspaceIds: Iterable<string>): Promise<AgentHead[]> {
+    const table = await this.load();
+    return table.readHeadsByWorkspaces(Array.from(new Set(workspaceIds)));
+  }
+
+  async listByWorkspace(workspaceId: string): Promise<StoredAgentRecord[]> {
+    return this.listByWorkspaces([workspaceId], { includeArchived: true });
+  }
+
+  /** Includes archived records, to give them a workspace. */
+  async listWithoutWorkspaceId(): Promise<StoredAgentRecord[]> {
+    const table = await this.load();
+    return this.preferCached(table.readWithoutWorkspaceId());
   }
 
   async lastUserMessageAtByWorkspace(
     workspaceIds?: Iterable<string>,
     options?: { excludeAgentIds?: Iterable<string> },
   ): Promise<ReadonlyMap<string, string>> {
-    await this.load();
-    const times = new Map<string, string>();
-    const excluded = new Set(options?.excludeAgentIds);
-    const affected = new Set(Array.from(excluded, (id) => this.workspaceById.get(id)));
-    for (const id of workspaceIds ?? this.promptTimes.keys()) {
-      let at = this.promptTimes.get(id);
-      if (affected.has(id)) {
-        at = undefined;
-        for (const agentId of this.idsByWorkspace.get(id) ?? []) {
-          const record = this.cache.get(agentId)!;
-          if (
-            !excluded.has(agentId) &&
-            !record.internal &&
-            !record.background &&
-            record.lastUserMessageAt &&
-            record.lastUserMessageAt > (at ?? "")
-          ) {
-            at = record.lastUserMessageAt;
-          }
-        }
-      }
-      if (at) times.set(id, at);
-    }
-    return times;
-  }
-
-  private indexWorkspace(record: StoredAgentRecord): void {
-    const previous = this.workspaceById.get(record.id);
-    if (previous) this.unindexWorkspaceMember(previous, record.id);
-    this.workspaceById.delete(record.id);
-    this.activeIds.delete(record.id);
-    if (!record.archivedAt) this.activeIds.add(record.id);
-    if (record.workspaceId) {
-      const ids = this.idsByWorkspace.get(record.workspaceId) ?? new Set<string>();
-      ids.add(record.id);
-      this.idsByWorkspace.set(record.workspaceId, ids);
-      this.workspaceById.set(record.id, record.workspaceId);
-    }
-    this.indexPromptTime(record, previous);
-    this.indexParent(record);
-  }
-
-  private indexParent(record: StoredAgentRecord): void {
-    const nextParentAgentId = getParentAgentIdFromLabels(record.labels);
-    if ((this.parentById.get(record.id) ?? null) === nextParentAgentId) return;
-    this.removeParentIndex(record.id);
-    if (!nextParentAgentId) return;
-    const children = this.childrenByParent.get(nextParentAgentId) ?? new Set<string>();
-    children.add(record.id);
-    this.childrenByParent.set(nextParentAgentId, children);
-    this.parentById.set(record.id, nextParentAgentId);
-  }
-
-  private unindexWorkspaceMember(workspaceId: string, agentId: string): void {
-    const ids = this.idsByWorkspace.get(workspaceId);
-    if (!ids) return;
-    ids.delete(agentId);
-    if (ids.size === 0) this.idsByWorkspace.delete(workspaceId);
-  }
-
-  private indexPromptTime(record: StoredAgentRecord, previous: string | undefined): void {
-    const previousTime = this.promptTimeByAgent.get(record.id);
-    const nextTime =
-      !record.internal && !record.background ? (record.lastUserMessageAt ?? undefined) : undefined;
-    if (nextTime) this.promptTimeByAgent.set(record.id, nextTime);
-    else this.promptTimeByAgent.delete(record.id);
-    if (previous === record.workspaceId && previousTime === nextTime) return;
-    if (
-      previous &&
-      previousTime &&
-      this.promptTimes.get(previous) === previousTime &&
-      (previous !== record.workspaceId || !nextTime || nextTime < previousTime)
-    ) {
-      this.refreshPromptTime(previous);
-    }
-    if (
-      record.workspaceId &&
-      nextTime &&
-      nextTime > (this.promptTimes.get(record.workspaceId) ?? "")
-    ) {
-      this.promptTimes.set(record.workspaceId, nextTime);
-    }
-  }
-
-  private refreshPromptTime(workspaceId: string): void {
-    this.promptTimes.delete(workspaceId);
-    let latest = "";
-    for (const id of this.idsByWorkspace.get(workspaceId) ?? []) {
-      const record = this.cache.get(id)!;
-      if (
-        !record.internal &&
-        !record.background &&
-        record.lastUserMessageAt &&
-        record.lastUserMessageAt > latest
-      )
-        latest = record.lastUserMessageAt;
-    }
-    if (latest) this.promptTimes.set(workspaceId, latest);
+    const table = await this.load();
+    return table.readLastUserMessageTimes({
+      workspaceIds: workspaceIds && Array.from(workspaceIds),
+      excludeAgentIds: Array.from(options?.excludeAgentIds ?? []),
+    });
   }
 
   async get(agentId: string): Promise<StoredAgentRecord | null> {
-    await this.load();
-    return this.cache.get(agentId) ?? null;
+    const table = await this.load();
+    return this.read(table, agentId);
+  }
+
+  /** A synchronous read, or undefined when the database is not loaded or has closed. */
+  peekSync(agentId: string): StoredAgentRecord | null | undefined {
+    if (!this.table) return undefined;
+    try {
+      return this.read(this.table, agentId);
+    } catch (error) {
+      if (error instanceof DatabaseClosedError) return undefined;
+      throw error;
+    }
   }
 
   async listByProviderSession(
@@ -791,42 +765,48 @@ export class AgentStorage {
     providerHandleId: string,
     options?: { includePreviousSessions?: boolean },
   ): Promise<StoredAgentRecord[]> {
-    await this.load();
-    const includePrevious = options?.includePreviousSessions === true;
-    const matchesHandle = (handle: StoredPersistenceHandle | null | undefined) =>
-      !!handle &&
-      (handle.sessionId === providerHandleId || handle.nativeHandle === providerHandleId) &&
-      (typeof provider === "string"
-        ? handle.provider === provider
-        : provider.includes(handle.provider));
-    return Array.from(this.cache.values()).filter(
-      (record) =>
-        matchesHandle(record.persistence) ||
-        (includePrevious && (record.previousSessions?.some(matchesHandle) ?? false)),
+    const table = await this.load();
+    return this.preferCached(
+      table.readByProviderSession({
+        providers: typeof provider === "string" ? [provider] : provider,
+        sessionId: providerHandleId,
+        includePreviousSessions: options?.includePreviousSessions === true,
+      }),
     );
   }
 
-  async listByWorkspace(workspaceId: string): Promise<StoredAgentRecord[]> {
-    return this.listByWorkspaces([workspaceId], { includeArchived: true });
+  /**
+   * The provider sessions stored agents keep out of the import picker, and which of `agentIds` it
+   * offers again.
+   */
+  async readImportHoldings(agentIds: readonly string[]): Promise<ImportHoldings> {
+    const table = await this.load();
+    return table.readImportHoldings(agentIds);
   }
 
-  /** Whether one stored record has a direct child, from the index maintained with the cache. */
-  async hasChildren(parentAgentId: string): Promise<boolean> {
-    await this.load();
-    return (this.childrenByParent.get(parentAgentId)?.size ?? 0) > 0;
+  /** Ids of agents that are not internal and start with `prefix`. */
+  async listIdsByPrefix(prefix: string, options?: { ignoreCase?: boolean }): Promise<string[]> {
+    const table = await this.load();
+    return table.readIdsByPrefix(prefix, { ignoreCase: options?.ignoreCase === true });
+  }
+
+  /** Ids of agents that are not internal and titled exactly `title`. */
+  async listIdsByTitle(title: string): Promise<string[]> {
+    const table = await this.load();
+    return table.readIdsByTitle(title);
   }
 
   async findByDaemonExecution(owner: DaemonAgentOwner): Promise<StoredAgentRecord | null> {
-    await this.load();
-    const agentId = this.daemonAgentIdsByExecution.get(daemonExecutionKey(owner));
-    return agentId ? (this.cache.get(agentId) ?? null) : null;
+    const table = await this.load();
+    const record = table.readByDaemonExecution(owner);
+    return record && (this.active.get(record.id) ?? record);
   }
 
-  /**
-   * Ordinary writes must not erase a durable archive-intent guard from an
-   * older snapshot. Only the manager's verified terminal release/commit is
-   * allowed to opt into clearing it.
-   */
+  /** Includes archived children, using the persistent parent index. */
+  async hasChildren(parentAgentId: string): Promise<boolean> {
+    return (await this.load()).hasChildren(parentAgentId);
+  }
+
   async upsert(record: StoredAgentRecord, options?: AgentStorageUpsertOptions): Promise<void> {
     await this.load();
     await this.queueRecordMutation(record.id, (existing) => {
@@ -879,11 +859,15 @@ export class AgentStorage {
    * missing, already consumed, deleting, or guarded (including malformed but
    * present markers), and therefore must never start a provider session.
    */
-  async consumeResumeOnStartupIfUnguarded(agentId: string): Promise<StoredAgentRecord | null> {
+  async consumeResumeOnStartupIfUnguarded(
+    agentId: string,
+    options?: { isValid?: () => boolean },
+  ): Promise<StoredAgentRecord | null> {
     await this.load();
     let consumed: StoredAgentRecord | null = null;
     await this.queueRecordMutation(agentId, (existing) => {
       if (
+        options?.isValid?.() === false ||
         !existing?.resumeOnStartup ||
         hasArchiveStopIntent(existing) ||
         hasArchiveStopPending(existing)
@@ -906,11 +890,10 @@ export class AgentStorage {
         return undefined;
       }
 
-      const record = mutate(this.cache.get(agentId) ?? null);
-      if (!record) {
-        return undefined;
-      }
-      await this.writeRecord(record);
+      const table = await this.load();
+      const existing = this.read(table, agentId);
+      const record = mutate(existing);
+      if (record) this.writeRecord(table, record, existing);
       return undefined;
     });
 
@@ -924,36 +907,16 @@ export class AgentStorage {
     return tracked;
   }
 
-  private async writeRecord(record: StoredAgentRecord): Promise<void> {
-    const agentId = record.id;
-    const nextPath = this.buildRecordPath(record);
-    const previousPath = this.pathById.get(agentId);
-
-    await this.writeRecordToDisk(nextPath, record);
-    this.addIndexedPath(agentId, nextPath);
-
-    if (previousPath && previousPath !== nextPath) {
-      try {
-        // Compare the entries after the atomic replacement. On a case-insensitive
-        // volume both spellings can now address the file we just wrote.
-        const [previous, next] = await Promise.all([
-          fs.lstat(previousPath, { bigint: true }),
-          fs.lstat(nextPath, { bigint: true }),
-        ]);
-        if (previous.dev !== next.dev || previous.ino !== next.ino) {
-          await fs.unlink(previousPath);
-        }
-      } catch {
-        // ignore cleanup errors
-      }
-      this.removeIndexedPath(agentId, previousPath);
-    }
-
-    const previousRecord = this.cache.get(agentId) ?? null;
-    this.cache.set(agentId, record);
-    this.indexOwner(record);
-    this.pathById.set(agentId, nextPath);
-    this.emitRecordChange({ previous: previousRecord, next: record });
+  private writeRecord(
+    table: AgentStorageTable,
+    record: StoredAgentRecord,
+    previous: StoredAgentRecord | null,
+  ): void {
+    // Reject invalid writes before they can make a later lookup appear deleted.
+    const next = parseStoredAgentRecord(JSON.parse(encodeAgentRecord(record)));
+    if (!table.writeIfChanged(next)) return;
+    this.cacheRecord(next);
+    this.emitRecordChange({ previous, next });
   }
 
   beginDelete(agentId: string): void {
@@ -966,40 +929,12 @@ export class AgentStorage {
   }
 
   async remove(agentId: string): Promise<void> {
-    await this.load();
+    const table = await this.load();
     this.beginDelete(agentId);
     await this.waitForPendingWrite(agentId);
-    const paths = Array.from(this.pathsById.get(agentId) ?? []);
-    await Promise.all(
-      paths.map(async (filePath) => {
-        try {
-          await fs.unlink(filePath);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code && code !== "ENOENT") {
-            this.logger.warn(
-              { err: error, agentId, filePath },
-              "Failed to remove agent record file",
-            );
-          }
-        }
-      }),
-    );
-
-    const workspaceId = this.workspaceById.get(agentId);
-    this.workspaceById.delete(agentId);
-    this.promptTimeByAgent.delete(agentId);
-    this.activeIds.delete(agentId);
-    if (workspaceId) {
-      this.unindexWorkspaceMember(workspaceId, agentId);
-      this.refreshPromptTime(workspaceId);
-    }
-    this.removeParentIndex(agentId);
-    const removed = this.cache.get(agentId) ?? null;
-    this.cache.delete(agentId);
-    this.removeOwnerIndex(agentId);
-    this.pathById.delete(agentId);
-    this.pathsById.delete(agentId);
+    const removed = this.read(table, agentId);
+    table.delete(agentId);
+    this.evictRecord(agentId);
     if (removed) this.emitRecordChange({ previous: removed, next: null });
   }
 
@@ -1059,14 +994,23 @@ export class AgentStorage {
     });
   }
 
+  async clearResumeOnStartup(agentId: string): Promise<void> {
+    await this.load();
+    await this.queueRecordMutation(agentId, (existing) =>
+      existing?.resumeOnStartup &&
+      !hasArchiveStopIntent(existing) &&
+      !hasArchiveStopPending(existing)
+        ? { ...existing, resumeOnStartup: false }
+        : null,
+    );
+  }
+
   async setTitle(agentId: string, title: string): Promise<void> {
     await this.load();
-    await this.waitForPendingWrite(agentId);
-    const record = await this.get(agentId);
-    if (!record) {
-      throw new Error(`Agent ${agentId} not found`);
-    }
-    await this.upsert({ ...record, title });
+    await this.queueRecordMutation(agentId, (existing) => {
+      if (!existing) throw new Error(`Agent ${agentId} not found`);
+      return { ...existing, title };
+    });
   }
 
   async flush(): Promise<void> {
@@ -1075,172 +1019,89 @@ export class AgentStorage {
     await Promise.allSettled(writes);
   }
 
-  private async load(): Promise<void> {
-    if (this.loaded) {
-      return;
-    }
-
-    if (!this.loadPromise) {
-      this.loadPromise = this.doLoad();
-    }
-
+  private load(): Promise<AgentStorageTable> {
+    if (this.table) return Promise.resolve(this.table);
+    // A failed load is retried by the next caller.
+    this.loadPromise ??= this.doLoad().finally(() => {
+      this.loadPromise = null;
+    });
     return this.loadPromise;
   }
 
-  private async doLoad(): Promise<void> {
-    this.cache.clear();
-    this.pathById.clear();
-    this.pathsById.clear();
-    this.childrenByParent.clear();
-    this.parentById.clear();
-    this.daemonAgentIdsByExecution.clear();
-    this.daemonExecutionKeysByAgentId.clear();
-
-    try {
-      await this.scanDisk();
-      this.loaded = true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        this.loaded = true;
-        return;
-      }
-      this.logger.error({ err: error }, "Failed to load agents");
-      this.loaded = true;
-    }
-  }
-
-  private async scanDisk(): Promise<void> {
-    let entries: Dirent[] = [];
-    try {
-      entries = await fs.readdir(this.baseDir, { withFileTypes: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return;
-      }
-      throw error;
-    }
-
-    const rootRecordPaths = entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
-      .map((entry) => path.join(this.baseDir, entry.name));
-
-    const projectDirs = entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => path.join(this.baseDir, entry.name));
-
-    const projectFileLists = await Promise.all(
-      projectDirs.map(async (projectDir) => {
-        try {
-          const files = await fs.readdir(projectDir, { withFileTypes: true });
-          return files
-            .filter((file) => file.isFile() && file.name.endsWith(".json"))
-            .map((file) => path.join(projectDir, file.name));
-        } catch {
-          return [];
-        }
-      }),
+  private async doLoad(): Promise<AgentStorageTable> {
+    const table = new AgentStorageTable(this.database, (json, agentId) =>
+      this.decodeRecord(json, agentId),
     );
-
-    const allFilePaths = [...rootRecordPaths, ...projectFileLists.flat()].sort();
-    const loaded = await Promise.all(
-      allFilePaths.map(async (filePath) => {
-        const record = await this.readRecordFile(filePath);
-        return record ? { record, filePath } : null;
-      }),
-    );
-
-    const candidatesById = new Map<string, LoadedStoredAgentRecord[]>();
-    for (const item of loaded) {
-      if (!item) continue;
-      const candidates = candidatesById.get(item.record.id) ?? [];
-      candidates.push(item);
-      candidatesById.set(item.record.id, candidates);
+    let imported = table.readLegacyImport();
+    const present = await exists(this.baseDir);
+    if (!imported && !present && (await findBackups(this.baseDir)).latest !== null) {
+      throw new Error(
+        "Agent backup exists without its database import marker; restore the matching whole-state backup",
+      );
     }
-
-    for (const [agentId, candidates] of candidatesById) {
-      const canonical = chooseCanonicalStoredRecord(candidates);
-      if (candidates.length > 1) {
-        this.logger.warn(
-          {
-            agentId,
-            canonicalPath: canonical.filePath,
-            duplicatePaths: candidates.map((candidate) => candidate.filePath),
-          },
-          "Found duplicate agent records; retaining fail-closed canonical record",
-        );
-      }
-      this.cache.set(agentId, canonical.record);
-      this.indexOwner(canonical.record);
-      this.pathById.set(agentId, canonical.filePath);
-      for (const candidate of candidates) {
-        this.addIndexedPath(agentId, candidate.filePath);
-      }
+    if (imported?.skippedCount) {
+      throw new Error(
+        "Agent migration omitted identities; restore complete evidence before starting delivery",
+      );
     }
+    if (imported?.legacyDir === "retired" && present) {
+      throw new Error(
+        "Legacy agents reappeared after migration; restore coherent whole-state evidence",
+      );
+    }
+    if (!imported || (imported.legacyDir === "pending" && present)) {
+      imported = await importLegacyAgentRecords({
+        directory: this.baseDir,
+        table,
+        parse: parseStoredAgentRecord,
+        logger: this.logger,
+      });
+    }
+    if (imported.legacyDir === "pending") {
+      // Do not serve producers while an old binary could still mutate the legacy directory.
+      await moveToBackup(this.baseDir);
+      table.markLegacyImport({ ...imported, legacyDir: "retired" });
+    }
+    for (const record of table.readActive()) this.cacheRecord(record);
+    this.table = table;
+    return table;
   }
 
-  private async readRecordFile(filePath: string): Promise<StoredAgentRecord | null> {
+  private decodeRecord(json: string, agentId: string): StoredAgentRecord | null {
     try {
-      const content = await fs.readFile(filePath, "utf8");
-      const parsed = JSON.parse(content);
-      return parseStoredAgentRecord(parsed);
+      return parseStoredAgentRecord(JSON.parse(json));
     } catch (error) {
-      this.logger.error({ err: error, filePath }, "Skipping invalid agent record");
-      return null;
+      throw new Error(`Cannot decode stored agent ${agentId}; delivery remains blocked`, {
+        cause: error,
+      });
     }
   }
 
-  private buildRecordPath(record: StoredAgentRecord): string {
-    const projectDir = projectDirNameFromCwd(record.cwd);
-    return path.join(this.baseDir, projectDir, `${record.id}.json`);
+  private read(table: AgentStorageTable, agentId: string): StoredAgentRecord | null {
+    return this.active.get(agentId) ?? table.get(agentId);
   }
 
-  private addIndexedPath(agentId: string, filePath: string): void {
-    const paths = this.pathsById.get(agentId) ?? new Set<string>();
-    paths.add(filePath);
-    this.pathsById.set(agentId, paths);
+  private preferCached(records: StoredAgentRecord[]): StoredAgentRecord[] {
+    return records.map((record) => this.active.get(record.id) ?? record);
   }
 
-  private removeIndexedPath(agentId: string, filePath: string): void {
-    const paths = this.pathsById.get(agentId);
-    if (!paths) {
-      return;
-    }
-    paths.delete(filePath);
-    if (paths.size === 0) {
-      this.pathsById.delete(agentId);
-    }
+  private cacheRecord(record: StoredAgentRecord): void {
+    this.evictRecord(record.id);
+    if (record.archivedAt) return;
+    this.active.set(record.id, record);
+    if (!record.workspaceId) return;
+    const ids = this.activeIdsByWorkspace.get(record.workspaceId) ?? new Set<string>();
+    ids.add(record.id);
+    this.activeIdsByWorkspace.set(record.workspaceId, ids);
   }
 
-  private indexOwner(record: StoredAgentRecord): void {
-    this.indexWorkspace(record);
-    this.removeOwnerIndex(record.id);
-    if (record.owner?.kind === "daemon") {
-      const key = daemonExecutionKey(record.owner);
-      const previousAgentId = this.daemonAgentIdsByExecution.get(key);
-      if (previousAgentId && previousAgentId !== record.id) {
-        this.daemonExecutionKeysByAgentId.delete(previousAgentId);
-      }
-      this.daemonAgentIdsByExecution.set(key, record.id);
-      this.daemonExecutionKeysByAgentId.set(record.id, key);
-    }
-  }
-
-  private removeParentIndex(agentId: string): void {
-    const parentAgentId = this.parentById.get(agentId);
-    if (!parentAgentId) return;
-    this.parentById.delete(agentId);
-    const children = this.childrenByParent.get(parentAgentId);
-    children?.delete(agentId);
-    if (children?.size === 0) this.childrenByParent.delete(parentAgentId);
-  }
-
-  private removeOwnerIndex(agentId: string): void {
-    const key = this.daemonExecutionKeysByAgentId.get(agentId);
-    if (!key) return;
-    if (this.daemonAgentIdsByExecution.get(key) === agentId) {
-      this.daemonAgentIdsByExecution.delete(key);
-    }
-    this.daemonExecutionKeysByAgentId.delete(agentId);
+  private evictRecord(agentId: string): void {
+    const workspaceId = this.active.get(agentId)?.workspaceId;
+    this.active.delete(agentId);
+    if (!workspaceId) return;
+    const ids = this.activeIdsByWorkspace.get(workspaceId);
+    ids?.delete(agentId);
+    if (ids?.size === 0) this.activeIdsByWorkspace.delete(workspaceId);
   }
 
   /**
@@ -1252,17 +1113,4 @@ export class AgentStorage {
   private waitForPendingWrite(agentId: string): Promise<void> {
     return (this.pendingWrites.get(agentId) ?? Promise.resolve()).catch(() => undefined);
   }
-}
-
-function projectDirNameFromCwd(cwd: string): string {
-  // path.win32.parse handles drive letters, UNC roots, and Unix roots on all platforms
-  const { root } = path.win32.parse(cwd);
-  const withoutRoot = cwd.slice(root.length).replace(/[\\/]+$/, "");
-  // Sanitize root: strip colons and separators, keep letters (e.g. "C:\" → "C", "\\server\share\" → "server-share")
-  const sanitizedRoot = root.replace(/[:\\/]+/g, "-").replace(/^-+|-+$/g, "");
-  const prefix = sanitizedRoot ? sanitizedRoot + "-" : "";
-  if (!withoutRoot) {
-    return sanitizedRoot || "root";
-  }
-  return prefix + withoutRoot.replace(/[\\/]+/g, "-");
 }

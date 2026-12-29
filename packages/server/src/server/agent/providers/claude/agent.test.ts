@@ -36,7 +36,7 @@ import {
 } from "./agent.js";
 import { AgentManager } from "../../agent-manager.js";
 import { ensureAgentLoaded } from "../../agent-loading.js";
-import { AgentStorage } from "../../agent-storage.js";
+import { TestAgentStorage as AgentStorage } from "../../../test-utils/agent-storage.js";
 import { listImportableProviderSessions } from "../../import-sessions.js";
 import { createImportDescriptorScheduler } from "./import-descriptor-scheduler.js";
 import { claudeProjectDirSync } from "./project-dir.js";
@@ -448,19 +448,12 @@ describe("convertClaudeHistoryEntry", () => {
 describe("ClaudeAgentClient.fetchCatalog", () => {
   const logger = createTestLogger();
 
-  test("returns hardcoded claude models", async () => {
+  test("returns manifest fallback claude models when discovery returns empty", async () => {
     const emptyConfigDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-claude-models-empty-"));
     try {
       const client = new ClaudeAgentClient({
         logger,
-        discoverModels: async () => [
-          {
-            value: "mythos",
-            resolvedModel: "claude-mythos-5-1",
-            displayName: "Mythos",
-            description: "",
-          },
-        ],
+        discoverModels: async () => ({ models: [] }),
         resolveBinary: async () => "/test/claude/bin",
         resolveVersion: async () => "2.1.219",
         runtimeSettings: { env: { CLAUDE_CONFIG_DIR: emptyConfigDir } },
@@ -473,7 +466,6 @@ describe("ClaudeAgentClient.fetchCatalog", () => {
 
       expect(models.map((m) => m.id)).toEqual([
         "claude-opus-5",
-        "claude-mythos-5-1",
         "claude-fable-5-1",
         "claude-fable-5",
         "claude-fable-5[1m]",
@@ -508,14 +500,7 @@ describe("ClaudeAgentClient.fetchCatalog", () => {
     try {
       const client = new ClaudeAgentClient({
         logger,
-        discoverModels: async () => [
-          {
-            value: "mythos",
-            resolvedModel: "claude-mythos-5-1",
-            displayName: "Mythos",
-            description: "",
-          },
-        ],
+        discoverModels: async () => ({ models: [] }),
         resolveVersion: async () => {
           throw new Error("unrecognized version output");
         },
@@ -534,19 +519,12 @@ describe("ClaudeAgentClient.fetchCatalog", () => {
     }
   });
 
-  test("exposes Ultra Code on xhigh-capable Claude models", async () => {
+  test("exposes independent Ultracode on xhigh-capable Claude models", async () => {
     const emptyConfigDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-claude-models-empty-"));
     try {
       const client = new ClaudeAgentClient({
         logger,
-        discoverModels: async () => [
-          {
-            value: "mythos",
-            resolvedModel: "claude-mythos-5-1",
-            displayName: "Mythos",
-            description: "",
-          },
-        ],
+        discoverModels: async () => ({ models: [] }),
         resolveBinary: async () => "/test/claude/bin",
         resolveVersion: async () => "2.1.293",
         runtimeSettings: { env: { CLAUDE_CONFIG_DIR: emptyConfigDir } },
@@ -561,27 +539,13 @@ describe("ClaudeAgentClient.fetchCatalog", () => {
       };
 
       expect(getThinkingIds("claude-opus-5")).not.toContain("ultracode");
-      expect(getThinkingIds("claude-mythos-5-1")).toEqual([
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-      ]);
       expect(getThinkingIds("claude-fable-5-1")).not.toContain("ultracode");
       expect(getThinkingIds("claude-fable-5")).not.toContain("ultracode");
       expect(getThinkingIds("claude-opus-4-8[1m]")).not.toContain("ultracode");
       expect(getThinkingIds("claude-opus-4-8")).not.toContain("ultracode");
       expect(getThinkingIds("claude-sonnet-5")).toContain("xhigh");
       expect(getThinkingIds("claude-sonnet-5")).not.toContain("ultracode");
-      expect(getThinkingIds("claude-haiku-5-5")).toEqual([
-        "off",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-      ]);
+      expect(getThinkingIds("claude-haiku-5-5")).toEqual(["low", "medium", "high", "xhigh", "max"]);
       expect(getThinkingIds("claude-sonnet-5-5")).toContain("xhigh");
       expect(getThinkingIds("claude-sonnet-5-5")).not.toContain("off");
       expect(getThinkingIds("claude-opus-4-7[1m]")).not.toContain("ultracode");
@@ -732,6 +696,7 @@ describe("ClaudeAgentSession features", () => {
       applyFlagSettings: vi.fn(async () => undefined),
       setModel: vi.fn(async () => undefined),
       getContextUsage: vi.fn(async () => undefined),
+      supportedCommands: vi.fn(async () => []),
       [Symbol.asyncIterator](): AsyncIterator<SDKMessage, void> {
         return {
           next: async () => {
@@ -792,7 +757,6 @@ describe("ClaudeAgentSession features", () => {
       logger,
       queryFactory: mock.queryFactory,
       resolveBinary: async () => "/test/claude/bin",
-      resolveVersion: async () => "2.1.354",
     }).createSession({ provider: "claude", cwd: process.cwd(), modeId: "default" });
     const events: AgentStreamEvent[] = [];
     let toolStarted!: () => void;
@@ -984,7 +948,6 @@ describe("ClaudeAgentSession features", () => {
       logger,
       queryFactory,
       resolveBinary: async () => "/test/claude/bin",
-      resolveVersion: async () => "2.1.354",
     }).createSession({ provider: "claude", cwd: process.cwd(), modeId: "default" });
     const events: AgentStreamEvent[] = [];
     const unsubscribe = session.subscribe((event) => events.push(event));
@@ -1254,6 +1217,112 @@ describe("ClaudeAgentSession features", () => {
       }
     } finally {
       await fs.rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("setModel waits for in-flight launch flags, ignores rejected launches, updates active foreground turns, and keeps thinking unchanged on failure", async () => {
+    const order: string[] = [];
+    const { queryFactory, queryMock } = createQueryMock();
+    let releaseFlags!: () => void;
+    let enteredFlags!: () => void;
+    const flagsEntered = new Promise<void>((resolve) => {
+      enteredFlags = resolve;
+    });
+    const flagsGate = new Promise<void>((resolve) => {
+      releaseFlags = resolve;
+    });
+    queryMock.applyFlagSettings.mockImplementation(async () => {
+      enteredFlags();
+      await flagsGate;
+      order.push("flags:done");
+    });
+    queryMock.setModel.mockImplementation(async (model?: string) => {
+      order.push(`setModel:${model ?? "null"}`);
+    });
+
+    const client = new ClaudeAgentClient({
+      logger,
+      queryFactory,
+      resolveBinary: async () => "/test/claude/bin",
+    });
+    const orderedSession = await client.createSession({
+      provider: "claude",
+      cwd: process.cwd(),
+      model: "claude-opus-4-6",
+      providerOptions: { fast_mode: true },
+    });
+    try {
+      const pendingCommands = orderedSession.listCommands!();
+      await flagsEntered;
+      const pendingSetModel = orderedSession.setModel!("claude-sonnet-4-6");
+      releaseFlags();
+      await Promise.all([pendingCommands, pendingSetModel]);
+      expect(order).toEqual(["flags:done", "setModel:claude-sonnet-4-6", "flags:done"]);
+    } finally {
+      await orderedSession.close();
+    }
+
+    // Rejected flag setup must never receive a setModel call.
+    const rejectedMock = createQueryMock();
+    rejectedMock.queryMock.applyFlagSettings.mockRejectedValue(new Error("flag launch failed"));
+    const rejectedClient = new ClaudeAgentClient({
+      logger,
+      queryFactory: rejectedMock.queryFactory,
+      resolveBinary: async () => "/test/claude/bin",
+    });
+    const rejectedSession = await rejectedClient.createSession({
+      provider: "claude",
+      cwd: process.cwd(),
+      model: "claude-opus-4-6",
+      thinkingOptionId: "off",
+      providerOptions: { fast_mode: true },
+    });
+    const rejectedEvents: AgentStreamEvent[] = [];
+    rejectedSession.subscribe((event) => rejectedEvents.push(event));
+    try {
+      await expect(rejectedSession.setModel!("claude-fable-5-2")).rejects.toThrow(
+        "flag launch failed",
+      );
+      expect(rejectedMock.queryMock.setModel).not.toHaveBeenCalled();
+      expect(rejectedEvents.filter((event) => event.type === "thinking_option_changed")).toEqual(
+        [],
+      );
+      expect((await rejectedSession.getRuntimeInfo()).model).toBe("claude-opus-4-6");
+      rejectedMock.queryMock.applyFlagSettings.mockResolvedValue(undefined);
+      await rejectedSession.listCommands!();
+      expect(rejectedMock.launches.at(-1)?.options.model).toBe("claude-opus-4-6");
+      expect(rejectedMock.launches.at(-1)?.options.thinking).toEqual({ type: "disabled" });
+    } finally {
+      await rejectedSession.close();
+    }
+
+    // Active foreground turn with a pending restart must still receive setModel.
+    const streaming = createStreamingQueryMock();
+    const fgClient = new ClaudeAgentClient({
+      logger,
+      queryFactory: streaming.queryFactory,
+      resolveBinary: async () => "/test/claude/bin",
+    });
+    const fgSession = await fgClient.createSession({
+      provider: "claude",
+      cwd: process.cwd(),
+      model: "claude-opus-4-6",
+    });
+    try {
+      const runningTurn = fgSession.run("hold turn");
+      streaming.push(createInitMessage("claude-fg-1") as SDKMessage);
+      await vi.waitFor(() => expect(streaming.launches).toHaveLength(1));
+
+      await fgSession.setThinkingOption!("high");
+      await fgSession.setModel!("claude-sonnet-4-6");
+      expect(streaming.queryMock.setModel).toHaveBeenCalledWith("claude-sonnet-4-6");
+
+      streaming.push(
+        createSuccessResult({ session_id: "claude-fg-1", result: "ok" }) as SDKMessage,
+      );
+      await runningTurn;
+    } finally {
+      await fgSession.close();
     }
   });
 
@@ -2195,7 +2264,6 @@ describe("ClaudeAgentSession features", () => {
       logger,
       queryFactory: claude.queryFactory,
       resolveBinary: async () => "/test/claude/bin",
-      resolveVersion: async () => "2.1.354",
     }).createSession({ provider: "claude", cwd: process.cwd() });
 
     try {
@@ -2268,10 +2336,8 @@ describe("ClaudeAgentSession features", () => {
     ["supported model", "claude-opus-4-8", { type: "disabled" }, undefined],
     ["Opus 5.6", "claude-opus-5-6", { type: "adaptive", display: "summarized" }, "medium"],
     ["Sonnet 5.6", "claude-sonnet-5-6", { type: "adaptive", display: "summarized" }, "medium"],
-    ["Mythos 5.1", "claude-mythos-5-1", { type: "adaptive", display: "summarized" }, "high"],
     ["Fable 5.2", "claude-fable-5-2", { type: "adaptive", display: "summarized" }, "medium"],
-    ["Mythos 5.2", "claude-mythos-5-2", { type: "adaptive", display: "summarized" }, "medium"],
-    ["Haiku 5.5", "claude-haiku-5-5", { type: "disabled" }, undefined],
+    ["Haiku 5.5", "claude-haiku-5-5", { type: "adaptive", display: "summarized" }, "medium"],
     ["unsupported model", "claude-fable-5", { type: "adaptive", display: "summarized" }, "high"],
     ["custom model", "openrouter/anthropic/claude-opus-4-8", undefined, undefined],
     ["provider default", null, undefined, undefined],
@@ -2318,7 +2384,7 @@ describe("ClaudeAgentSession features", () => {
     await session.close();
   });
 
-  test.each(["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5"])(
+  test.each(["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"])(
     "rejects disabled thinking on %s, which only runs with adaptive thinking",
     async (model) => {
       const { queryFactory } = createQueryMock();
@@ -2341,7 +2407,39 @@ describe("ClaudeAgentSession features", () => {
     },
   );
 
-  test("rejects an initial disabled-thinking config for an unsupported model", async () => {
+  test.each(["claude-opus-5-7", "my-gateway/coder"])(
+    "sends Off and Extra High for the unknown model %s to Claude Code",
+    async (model) => {
+      const { queryFactory, launches } = createQueryMock();
+      const client = new ClaudeAgentClient({
+        logger,
+        queryFactory,
+        resolveBinary: async () => "/test/claude/bin",
+        resolveVersion: async () => "2.1.354",
+      });
+      const session = await client.createSession({ provider: "claude", cwd: process.cwd(), model });
+
+      expect(session.controls?.map((control) => control.key)).toEqual(["ultracode"]);
+      await session.setThinkingOption?.("off");
+      await session.startTurn("hello");
+      expect(launches.at(-1)?.options.thinking).toEqual({ type: "disabled" });
+
+      await session.close();
+
+      const xhigh = await client.createSession({
+        provider: "claude",
+        cwd: process.cwd(),
+        model,
+        thinkingOptionId: "xhigh",
+      });
+      await xhigh.startTurn("hello");
+      expect(launches.at(-1)?.options.effort).toBe("xhigh");
+
+      await xhigh.close();
+    },
+  );
+
+  test("opens an incompatible disabled-thinking config without wedging and rejects it on prompt send", async () => {
     const { queryFactory } = createQueryMock();
     const client = new ClaudeAgentClient({
       logger,
@@ -2349,14 +2447,29 @@ describe("ClaudeAgentSession features", () => {
       resolveBinary: async () => "/test/claude/bin",
     });
 
-    await expect(
-      client.createSession({
-        provider: "claude",
-        cwd: process.cwd(),
-        model: "claude-fable-5",
-        thinkingOptionId: "off",
-      }),
-    ).rejects.toThrow("Thinking option 'off' is not available for model 'claude-fable-5'");
+    const session = await client.createSession({
+      provider: "claude",
+      cwd: process.cwd(),
+      model: "claude-fable-5",
+      thinkingOptionId: "off",
+    });
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    try {
+      await expect(session.startTurn("hello")).rejects.toThrow(
+        "Thinking option 'off' is not available for model 'claude-fable-5'",
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "turn_failed",
+          error: expect.stringContaining(
+            "Thinking option 'off' is not available for model 'claude-fable-5'",
+          ),
+        }),
+      );
+    } finally {
+      await session.close();
+    }
   });
 
   test("returns a next-turn notice when changing Claude thinking during an active turn", async () => {
@@ -2617,7 +2730,7 @@ describe("ClaudeAgentSession features", () => {
         agentId,
         { workspaceId: undefined },
       );
-      await manager.setAgentOptions(agentId, { fast_mode: true });
+      await manager.applyAgentConfig(agentId, { options: { fast_mode: true } });
       await manager.closeAgent(agentId);
       await manager.flush();
       await storage.flush();
@@ -3708,8 +3821,7 @@ describe("ClaudeAgentClient.listImportableSessions", () => {
           nativeHandle: parentId,
           metadata: { provider: "claude", cwd },
         },
-        lifecycle: "closed",
-        runtimeInfo: null,
+        lastStatus: "closed",
       });
 
       const client = new ClaudeAgentClient({
@@ -3952,11 +4064,7 @@ describe("ClaudeAgentSession context window usage", () => {
   const logger = createTestLogger();
 
   async function createSessionForTest(): Promise<TestClaudeSession> {
-    const client = new ClaudeAgentClient({
-      logger,
-      resolveBinary: async () => "/test/claude/bin",
-      resolveVersion: async () => "2.1.354",
-    });
+    const client = new ClaudeAgentClient({ logger, resolveBinary: async () => "/test/claude/bin" });
     const session = await client.createSession({
       provider: "claude",
       cwd: process.cwd(),
@@ -3972,7 +4080,6 @@ describe("ClaudeAgentSession context window usage", () => {
       logger,
       queryFactory: createQueryFactoryForTurns(turns, options),
       resolveBinary: async () => "/test/claude/bin",
-      resolveVersion: async () => "2.1.354",
     });
     return await client.createSession({
       provider: "claude",

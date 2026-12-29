@@ -1,7 +1,7 @@
 import { requestPanelClose } from "@/panels/close-protection";
 import { WorkspaceFileDispatchContext } from "@/workspace/file-open/hook";
 import { confirmDialog } from "@/utils/confirm-dialog";
-import { usePaneContext } from "@/panels/pane-context";
+import { usePaneContext, usePaneTarget } from "@/panels/pane-context";
 import { useCallback, useContext, useEffect, useMemo } from "react";
 import { Text, View } from "react-native";
 import Download from "lucide-react-native/icons/download";
@@ -153,7 +153,8 @@ export function FilePane({
       });
     },
   });
-  const { target: tabTarget, retargetCurrentTab } = identity;
+  const tabTarget = usePaneTarget();
+  const retargetCurrentTab = identity.commands.retargetCurrentTab;
   useEffect(() => {
     const nextTarget = filePanelRetarget(confirmedPanelId, tabTarget);
     if (nextTarget) retargetCurrentTab(nextTarget);

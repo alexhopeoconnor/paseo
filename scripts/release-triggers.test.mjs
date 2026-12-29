@@ -12,6 +12,9 @@ import { nightlyReleaseTag } from "./nightly-release.mjs";
 
 const repoRoot = new URL("../", import.meta.url);
 const WORKFLOW_DIRECTORIES = [".github/workflows", "packages/app/.eas/workflows"];
+const UPSTREAM_REPOSITORY = "getpaseo/paseo";
+const FORK_REPOSITORY = "alexhopeoconnor/paseo";
+const GITHUB_WORKFLOW_PREFIX = ".github/workflows/";
 
 function loadWorkflows() {
   const paths = WORKFLOW_DIRECTORIES.flatMap((directory) =>
@@ -173,39 +176,65 @@ test("publishing or editing a Nightly prerelease deploys nothing", () => {
   }
 });
 
-test("only the Nightly workflow runs on a schedule, and it stays off until enabled", () => {
-  assert.deepEqual(startedWorkflows({ name: "schedule" }), [".github/workflows/nightly.yml"]);
-  assert.deepEqual(triggersOf(workflows.get(".github/workflows/nightly.yml")).schedule, [
-    { cron: "0 22 * * *" },
-  ]);
-  const github = { event_name: "schedule", ref: "refs/heads/main" };
-  assert.deepEqual(
-    runningJobs(".github/workflows/nightly.yml", { github }).includes("plan"),
-    false,
-  );
-  assert.ok(
+test("no workflow runs on a schedule and every GitHub Actions workflow stays manual-dispatch-only", () => {
+  assert.deepEqual(startedWorkflows({ name: "schedule" }), []);
+  for (const [path, workflow] of workflows) {
+    if (!path.startsWith(GITHUB_WORKFLOW_PREFIX)) continue;
+    const keys = Object.keys(triggersOf(workflow));
+    assert.ok(keys.length > 0, `${path}: missing trigger`);
+    for (const key of keys) {
+      assert.ok(
+        key === "workflow_dispatch" || key === "workflow_call",
+        `${path}: automatic trigger ${key} must stay disabled`,
+      );
+    }
+  }
+  const nightly = workflows.get(".github/workflows/nightly.yml");
+  assert.equal("schedule" in triggersOf(nightly), false);
+  assert.ok("workflow_dispatch" in triggersOf(nightly));
+
+  const github = {
+    event_name: "workflow_dispatch",
+    ref: "refs/heads/main",
+    repository: UPSTREAM_REPOSITORY,
+  };
+  assert.ok(runningJobs(".github/workflows/nightly.yml", { github }).includes("plan"));
+  assert.equal(
     runningJobs(".github/workflows/nightly.yml", {
-      github,
-      vars: { NIGHTLY_PUBLISH: "true" },
-    }).includes("plan"),
-  );
-  assert.deepEqual(
-    runningJobs(".github/workflows/nightly.yml", {
-      github: { event_name: "workflow_dispatch", ref: "refs/heads/feature" },
+      github: { ...github, ref: "refs/heads/feature" },
     }).includes("plan"),
     false,
     "a dispatch from another branch never plans a Nightly",
   );
+  assert.equal(
+    runningJobs(".github/workflows/nightly.yml", {
+      github: { ...github, repository: FORK_REPOSITORY },
+    }).includes("plan"),
+    false,
+    "the upstream repository guard blocks accidental fork publication",
+  );
+});
+
+test("a manual Nightly defaults dry_run to false", () => {
+  const { inputs } = triggersOf(workflows.get(".github/workflows/nightly.yml")).workflow_dispatch;
+  assert.equal(inputs.dry_run.default, false);
 });
 
 test("Nightly runs desktop, GPUI, npm, and mobile lanes in parallel and isolates GPUI retries from Electron desktop", () => {
-  const github = { event_name: "workflow_dispatch", ref: "refs/heads/main" };
-  const jobsFor = (platforms, publish = "true") =>
+  const github = {
+    event_name: "workflow_dispatch",
+    ref: "refs/heads/main",
+    repository: UPSTREAM_REPOSITORY,
+  };
+  const jobsFor = (platforms, publish = "true", repository = UPSTREAM_REPOSITORY) =>
     runningJobs(".github/workflows/nightly.yml", {
-      github,
+      github: { ...github, repository },
       needs: { plan: { outputs: { action: "build", publish, platforms } } },
     }).filter((job) => job !== "plan");
 
+  assert.deepEqual(startedWorkflows({ name: "workflow_dispatch", workflow: "nightly.yml" }), [
+    ".github/workflows/nightly.yml",
+  ]);
   assert.deepEqual(jobsFor("macos windows linux npm android ios gpui-macos gpui-linux"), [
     "desktop",
     "gpui-macos",
@@ -215,6 +244,10 @@ test("Nightly runs desktop, GPUI, npm, and mobile lanes in parallel and isolates
     "ios",
     "publish",
   ]);
+  assert.deepEqual(
+    jobsFor("macos windows linux npm android ios gpui-macos gpui-linux", "true", FORK_REPOSITORY),
+    [],
+  );
   assert.deepEqual(jobsFor("macos windows linux npm"), ["desktop", "npm", "publish"]);
   assert.deepEqual(jobsFor("windows"), ["desktop", "publish"]);
   assert.deepEqual(jobsFor("gpui-macos"), ["gpui-macos", "publish"]);
@@ -362,6 +395,7 @@ test("a Nightly Android APK dispatch skips ensure-release and builds only the AP
     event_name: "workflow_dispatch",
     ref: "refs/heads/main",
     ref_name: "main",
+    repository: UPSTREAM_REPOSITORY,
     event: { inputs },
   };
   const needs = { "ensure-release": { result: "skipped" } };
@@ -370,20 +404,36 @@ test("a Nightly Android APK dispatch skips ensure-release and builds only the AP
     [path],
   );
   assert.deepEqual(runningJobs(path, { github, inputs, needs }), ["publish-android-apk"]);
+  assert.deepEqual(
+    runningJobs(path, { github: { ...github, repository: FORK_REPOSITORY }, inputs, needs }),
+    [],
+  );
+  assert.equal(startedWorkflows({ name: "push", tag: "v0.21.4" }).includes(path), false);
 
-  // Tag-triggered Stable Android APK still runs both ensure-release and publish-android-apk.
+  // A manual Stable APK dispatch on the upstream repository still runs ensure-release and publish-android-apk.
+  const stableInputs = { tag: "v0.21.4", checkout_ref: "", nightly_version: "" };
   const stableGithub = {
-    event_name: "push",
-    ref: "refs/tags/v0.21.4",
-    ref_name: "v0.21.4",
-    event: {},
+    event_name: "workflow_dispatch",
+    ref: "refs/heads/main",
+    ref_name: "main",
+    repository: UPSTREAM_REPOSITORY,
+    event: { inputs: stableInputs },
   };
   assert.deepEqual(
     runningJobs(path, {
       github: stableGithub,
+      inputs: stableInputs,
       needs: { "ensure-release": { result: "success" } },
     }),
     ["ensure-release", "publish-android-apk"],
+  );
+  assert.deepEqual(
+    runningJobs(path, {
+      github: { ...stableGithub, repository: FORK_REPOSITORY },
+      inputs: stableInputs,
+      needs: { "ensure-release": { result: "success" } },
+    }),
+    [],
   );
 });
 
@@ -401,6 +451,7 @@ test("a Nightly desktop dispatch builds every platform without creating or final
     event_name: "workflow_dispatch",
     ref: "refs/heads/main",
     ref_name: "main",
+    repository: UPSTREAM_REPOSITORY,
     event: { inputs },
   };
   const needs = { "create-release": { result: "skipped" } };
@@ -413,6 +464,11 @@ test("a Nightly desktop dispatch builds every platform without creating or final
     "publish-linux",
     "publish-windows",
   ]);
+  assert.deepEqual(
+    runningJobs(path, { github: { ...github, repository: FORK_REPOSITORY }, inputs, needs }),
+    [],
+  );
+  assert.equal(startedWorkflows({ name: "push", tag: "v0.21.4" }).includes(path), false);
   // Dispatching with publish=true still never creates or finalizes a GitHub release for a Nightly.
   const publishInputs = { ...inputs, publish: "true" };
   const publishGithub = { ...github, event: { inputs: publishInputs } };
@@ -432,27 +488,99 @@ test("a Nightly npm dispatch runs the publish job", () => {
     package: "@getpaseo/highlight",
     dry_run: false,
   };
-  const github = { event_name: "workflow_dispatch", ref: "refs/heads/main", ref_name: "main" };
+  const github = {
+    event_name: "workflow_dispatch",
+    ref: "refs/heads/main",
+    ref_name: "main",
+    repository: UPSTREAM_REPOSITORY,
+  };
+  assert.deepEqual(Object.keys(triggersOf(workflows.get(path))), ["workflow_dispatch"]);
   assert.deepEqual(runningJobs(path, { github, inputs }), ["publish"]);
+  assert.deepEqual(
+    runningJobs(path, { github: { ...github, repository: FORK_REPOSITORY }, inputs }),
+    [],
+  );
+  assert.equal(startedWorkflows({ name: "push", tag: "v0.21.4" }).includes(path), false);
 });
 
-test("a Stable tag still starts every production release workflow", () => {
+test("a Stable tag starts no GitHub Actions production workflow while EAS tag filters and upstream guards remain", () => {
   const tag = "v0.21.4";
+  const started = startedWorkflows({ name: "push", tag });
+  // EAS tag builds remain the separate GitHub App path; GitHub Actions stays manual-dispatch-only.
+  assert.deepEqual(started, ["packages/app/.eas/workflows/release-mobile.yml"]);
   assert.deepEqual(
-    startedWorkflows({ name: "push", tag }),
-    PRODUCTION_PUBLISHERS.filter((path) => !path.endsWith("deploy-website.yml")),
+    started.filter((path) => path.startsWith(GITHUB_WORKFLOW_PREFIX)),
+    [],
   );
-  const github = { event_name: "push", ref: `refs/tags/${tag}`, ref_name: tag };
-  assert.deepEqual(runningJobs(".github/workflows/npm-release.yml", { github }), ["publish"]);
+  for (const path of PRODUCTION_PUBLISHERS.filter((candidate) =>
+    candidate.startsWith(GITHUB_WORKFLOW_PREFIX),
+  )) {
+    assert.equal(started.includes(path), false, `${path} must not start on a Stable tag push`);
+    for (const [jobId, job] of Object.entries(workflows.get(path).jobs)) {
+      assert.match(
+        String(job.if ?? ""),
+        /github\.repository == 'getpaseo\/paseo'/,
+        `${path}: ${jobId} must require the upstream repository`,
+      );
+    }
+  }
+
+  const dispatchGithub = {
+    event_name: "workflow_dispatch",
+    ref: "refs/heads/main",
+    ref_name: "main",
+    repository: UPSTREAM_REPOSITORY,
+  };
+  const npmInputs = {
+    nightly_version: NIGHTLY_VERSION,
+    nightly_commit: "0123456789abcdef0123456789abcdef01234567",
+    package: "@getpaseo/highlight",
+    dry_run: false,
+  };
+  assert.deepEqual(
+    runningJobs(".github/workflows/npm-release.yml", { github: dispatchGithub, inputs: npmInputs }),
+    ["publish"],
+  );
+  assert.deepEqual(
+    runningJobs(".github/workflows/npm-release.yml", {
+      github: { ...dispatchGithub, repository: FORK_REPOSITORY },
+      inputs: npmInputs,
+    }),
+    [],
+  );
+  assert.equal(started.includes(".github/workflows/npm-release.yml"), false);
 
   const release = { tag_name: tag, prerelease: false, draft: false };
-  assert.deepEqual(startedWorkflows({ name: "release", action: "published" }), [
-    ".github/workflows/deploy-website.yml",
-  ]);
-  assert.ok(
+  assert.deepEqual(startedWorkflows({ name: "release", action: "published" }), []);
+  assert.deepEqual(
+    runningJobs(".github/workflows/deploy-website.yml", { github: dispatchGithub }),
+    ["deploy"],
+  );
+  assert.deepEqual(
     runningJobs(".github/workflows/deploy-website.yml", {
-      github: { event_name: "release", event: { action: "published", release } },
-    }).length > 0,
+      github: { ...dispatchGithub, repository: FORK_REPOSITORY },
+    }),
+    [],
+  );
+  assert.deepEqual(
+    runningJobs(".github/workflows/deploy-website.yml", {
+      github: {
+        event_name: "release",
+        repository: UPSTREAM_REPOSITORY,
+        event: { action: "published", release },
+      },
+    }),
+    ["deploy"],
+  );
+  assert.deepEqual(
+    runningJobs(".github/workflows/deploy-website.yml", {
+      github: {
+        event_name: "release",
+        repository: UPSTREAM_REPOSITORY,
+        event: { action: "published", release: { ...release, prerelease: true } },
+      },
+    }),
+    [],
   );
 });
 

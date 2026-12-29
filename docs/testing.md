@@ -1,8 +1,11 @@
 # Testing
 
-## Philosophy
+Tests prove user-visible or API-visible behavior. Work in vertical TDD slices (one test, one implementation, repeat), keep assertions deterministic (`toEqual`, no `toBeDefined` or conditional branches), and fix flaky tests instead of deleting them.
 
-Tests prove behavior, not structure. Every test should answer: "what user-visible or API-visible behavior does this verify?"
+## Two test categories
+
+1. **Unit tests with ports and adapters:** Inject external dependencies (DB, HTTP, process, clock, randomness, filesystem) and wire a typed in-memory fake. Do not use `vi.mock`, `vi.hoisted`, `vi.spyOn` on own exports, JSDOM, `@testing-library` component mounting, or the RN test renderer.
+2. **Real end-to-end tests:** Real daemon, real network, and a real browser or isolated server.
 
 For this workstation fork, run Node/npm checks through the pinned Docker wrapper
 described in [release.md](release.md#workstation-fork). Its staging checkout is
@@ -32,13 +35,7 @@ Writing all tests first then all implementation produces bad tests — you end u
 
 ## Fallible user actions
 
-Every user action that can fail must expose the complete operation state in the UI:
-
-- **Pending:** show immediate progress and prevent accidental duplicate submissions.
-- **Success:** show the requested result, or a clear success acknowledgement when the result is not otherwise visible.
-- **Failure:** keep an actionable error visible in the same context until the user retries or dismisses it.
-
-Logs, console output, and a reset button are not user feedback. Neither is a platform API unless it is verified on every supported platform: React Native Web's `Alert.alert()` is a no-op, so browser and Electron failures must use rendered app UI such as the shared alert component.
+Every action that can fail must show pending, success, and actionable failure states in rendered UI. React Native Web's `Alert.alert()` is a no-op, so browser and Electron failures must use rendered UI. Failure tests assert what the user sees and can do next, not internal fields or logs.
 
 Every fallible action needs behavioral coverage for success and failure. RPC-backed UI should use an app Playwright test with a real browser, network, and daemon whenever feasible. The failure test must assert what the user can see and do after the failure, not an internal response, state field, or log line. Add distinct timeout or disconnect cases when they produce distinct recovery behavior.
 
@@ -112,7 +109,11 @@ function createTestEmailSender() {
 
 When a test is labeled end-to-end, it calls the real service. No environment variable gates, no conditional skipping, no mocking the external dependency.
 
-### Packaged desktop smoke
+## Packaged desktop smoke
+
+The smoke harness is an external observer of the production launch path. Do not add a smoke-only branch to Electron main or start the daemon from the harness.
+
+Linux CI runs on Ubuntu 24.04 twice: once with AppArmor user namespace restrictions enabled, once with user namespaces available. It tests `.deb`, AppImage (`--appimage-extract-and-run`), extracted tar, and RPM (`rpm --install --nodeps`, verifying payload and postinstall). Never `chmod 4755 chrome-sandbox` in the harness; run installers as root and launches as an ordinary user so restricted-host regressions stay visible.
 
 The local builder records the build, unpacked smoke and publication inspection. Release acceptance
 also requires an installed-package smoke in a disposable Linux guest/root with the pinned builder's
@@ -162,8 +163,6 @@ plugin result or a mismatched package/plugin pair fails acceptance.
 Incomplete acceptance inputs, a wrong package/app binding and an absent required
 plugin result are incomplete release evidence, not a pass with a note.
 
-The packaged desktop smoke is an external observer of the production launch path. It must not add a smoke-only branch to Electron main or start the daemon itself.
-
 The harness launches the packaged app with isolated user data and daemon state, connects to the real renderer over Chromium's debugging protocol, and requires all of these outcomes:
 
 - the `paseo://app/` renderer mounts into `#root`;
@@ -183,9 +182,8 @@ Smoke jobs upload renderer screenshots and desktop/daemon diagnostics, including
 To exercise the smoke locally on Linux:
 
 ```bash
-PASEO_DESKTOP_SMOKE=1 \
-PASEO_DESKTOP_SMOKE_ARTIFACT_DIR=/tmp/paseo-desktop-smoke \
-npm run build:desktop -- --publish never --linux --x64 --dir
+PASEO_DESKTOP_SMOKE=1 PASEO_DESKTOP_SMOKE_ARTIFACT_DIR=/tmp/paseo-desktop-smoke \
+  npm run build:desktop -- --publish never --linux --x64 --dir
 ```
 
 The workstation fork also accepts an optional prepared Codium plugin directory in
@@ -257,68 +255,42 @@ approval. The existing renderer screenshot captures this browser when the option
 fixture is enabled. Never mount live Paseo or Codium state or a host runtime socket
 into these checks.
 
-### Undeclared peer dependencies break app.asar
+### Undeclared peer dependencies break `app.asar`
 
-electron-builder packs `node_modules` by walking declared production `dependencies`. A package that imports something it only lists as a `peerDependency` resolves fine in this hoisted workspace, passes every test, and then throws `ERR_MODULE_NOT_FOUND` inside `app.asar` — killing the desktop daemon at startup. That shipped twice from `@replit/codemirror-lang-*` grammars, which are interactive editor extensions published as if they were bare parsers.
+`electron-builder` only walks declared production `dependencies`. A package importing a `peerDependency` passes hoisted workspace tests and then throws `ERR_MODULE_NOT_FOUND` inside `app.asar`. `packages/highlight/src/__tests__/dependency-closure.test.ts` catches this statically for `@getpaseo/highlight`. Keep web editor grammars under `packages/app/src/file-panels/source/editor/language/` (`.web` imports only), vendoring editor-extension parsers when needed.
 
 The packaged smoke catches it after merge. The fast dependency-closure test below exists because packaging is validated in a separate delayed smoke rather than ordinary PR CI.
 
-`packages/highlight/src/__tests__/dependency-closure.test.ts` replicates the packer's traversal statically and runs with the normal unit tests. It is scoped to `@getpaseo/highlight` on purpose: that tree is small and pure, so the check is exact. Running the same walk over `@getpaseo/server` produces dozens of false positives from optional dependencies loaded behind `try`/`catch`.
+## Desktop browser regression
 
-Prefer a `@lezer/*` grammar. When a language only ships inside an editor extension, vendor the grammar into `packages/highlight/src/<lang>/` — see `svelte/`, `nix/`, and `csharp/`.
-
-### Desktop browser regression
-
-On Linux, install `xvfb` and `xauth`. The full suite also requires `xdotool`. The Ctrl+W test uses `xdotool` to send native keystrokes to Electron on a private Xvfb display.
-
-The desktop browser E2E launches an isolated real daemon, Metro, and Electron app. It forces workspace LRU eviction to reparent the original tab and replace its guest `WebContents`, then makes one MCP call each for tab listing, snapshot, and click against that original browser id. A final MCP wait proves the real target page received the click.
-
-Run it locally with the same command owned by the Ubuntu `desktop-tests` required check:
+On Linux, install `xvfb`, `xauth`, and `xdotool` (required for `Ctrl+W` delivery). Run:
 
 ```bash
 npm run test:e2e:browser-tabs --workspace=@getpaseo/desktop
 ```
 
-Its last step is the per-tab browser profile journey. It creates colored profiles inline, verifies isolation across an Electron relaunch and `target="_blank"` profile inheritance, then tests clearing, renaming, and removing profiles through Settings. Run only that journey with `PASEO_DESKTOP_BROWSER_PROFILES_ONLY=1`. Set `PASEO_DESKTOP_BROWSER_E2E_ARTIFACT_DIR` to keep its screenshots and `profiles.json`.
+Set `PASEO_DESKTOP_BROWSER_PROFILES_ONLY=1` to run only the per-tab profile journey, and `PASEO_DESKTOP_BROWSER_E2E_ARTIFACT_DIR` to keep artifacts.
 
-## Test organization
+## File naming
 
-- Collocate tests with implementation: `thing.ts` + `thing.test.ts`
-- Extract complex setup into reusable helpers
-- Test bodies should read like plain English
-- Build a vocabulary of test helpers that make complex flows simple
+| Suffix                | Purpose                                                                |
+| --------------------- | ---------------------------------------------------------------------- |
+| `*.test.ts(x)`        | Unit test (fast, no daemon)                                            |
+| `*.posix.test.ts`     | POSIX-only unit test (skipped on Windows)                              |
+| `*.browser.test.ts`   | Vitest browser mode test (Playwright, headless Chromium)               |
+| `*.e2e.test.ts`       | Real-daemon E2E test                                                   |
+| `*.real.e2e.test.ts`  | Real-provider E2E test (CI uses `OPENROUTER_API_KEY` only)             |
+| `*.local.e2e.test.ts` | Local-only E2E test (local models, CLI logins, or non-OpenRouter APIs) |
 
-### File naming
+## Real-provider tests and agent auth
 
-Vitest picks up tests by suffix. The suffix tells the runner which category it belongs to.
+Agent providers handle their own authentication. Never add auth checks, environment gates, or conditional skips to tests.
 
-| Suffix                | What it is                                                                                                | Where it runs                                                                        |
-| --------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `*.test.ts(x)`        | Unit test — pure, fast, no daemon                                                                         | `npm run test:unit`                                                                  |
-| `*.posix.test.ts`     | Unit test that needs POSIX-only behavior                                                                  | unit, skipped on Windows                                                             |
-| `*.browser.test.ts`   | App test that needs a real browser (DOM)                                                                  | `npm run test:browser` (Vitest browser mode, Playwright provider, headless Chromium) |
-| `*.e2e.test.ts`       | End-to-end against a real daemon                                                                          | `npm run test:e2e`                                                                   |
-| `*.real.e2e.test.ts`  | E2E that hits a real provider (Claude/Codex/Copilot/OpenCode/Pi) — needs `OPENROUTER_API_KEY` (see below) | `npm run test:integration:real` / `test:e2e:real`                                    |
-| `*.local.e2e.test.ts` | E2E that needs a local-only resource                                                                      | `npm run test:integration:local` / `test:e2e:local`                                  |
+`packages/server/src/server/daemon-e2e/real-provider-test-config.ts` routes Claude, Codex, OpenCode, Pi, and OMP through `OPENROUTER_API_KEY` (the only provider secret CI permits, enforced by `scripts/ci-workflow.test.mjs`). Local-only exceptions:
 
-Browser Playwright specs live in `packages/app/e2e/browser/`. Desktop Playwright and real-Electron E2E live in `packages/desktop/e2e/`. Harness code shared by both suites lives in `packages/app/e2e/support/`; neither suite may place specs there. App Playwright specs that hit real providers use `*.real.spec.ts` and run through `npm run test:e2e:real --workspace=@getpaseo/app`; the default browser project ignores that suffix so CI does not need provider credentials.
-
-Live provider smoke tests belong in `*.real.e2e.test.ts`, not `*.test.ts`, even when guarded by environment variables. Default unit suites must use deterministic provider adapters/fakes so missing credits, auth outages, and upstream model drift do not block normal CI.
-
-Real-provider tests get their inference from OpenRouter, except Pi and OMP on a machine with a local Codex login (below). `daemon-e2e/real-provider-test-config.ts` owns the wiring: Claude Code uses OpenRouter's Anthropic-compatible endpoint (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`), Codex uses OpenRouter's OpenAI-compatible endpoint, and OpenCode, Pi, and OMP use their native OpenRouter providers. Claude, Codex, and OpenCode tests are enabled by `OPENROUTER_API_KEY` alone; `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, and `OPENAI_API_KEY` from the shell are cleared or ignored. CI passes only `OPENROUTER_API_KEY`, a credit-limited inference-only key, and `scripts/ci-workflow.test.mjs` fails if `ci.yml` references any other provider secret. CI does not run `*.real.*` tests today.
-
-Two groups cannot use OpenRouter and stay local-only:
-
-- Voice speech tests in `daemon-client.e2e.test.ts` run on local speech models or a developer's own `OPENAI_API_KEY`. OpenRouter's speech-to-text endpoint takes a JSON body with base64 audio, not the multipart upload the OpenAI SDK sends, so Paseo's OpenAI STT client cannot point at it unchanged.
-- Pi and OMP tests need only their CLI binary. When `~/.codex/auth.json` has tokens they run on that Codex login instead of OpenRouter, and the OpenRouter key is read from the Pi auth store before `OPENROUTER_API_KEY`.
-- Real tests that do not import `real-provider-test-config.ts` (for example Copilot, Muse, and some Claude/Codex history tests) use the CLI login on the developer's machine.
-
-Codex MultiAgentV2 real tests use local Codex authentication rather than the OpenRouter-compatible test provider. OpenRouter does not accept Codex collaboration-history items on the parent follow-up request, so it cannot verify a complete native sub-agent turn.
-
-### Test setup
-
-- Server: `packages/server/src/test-utils/vitest-setup.ts` loads `.env.test`, sets `PASEO_SUPERVISED=0`, and disables Git/SSH prompts. Add new global env shims here, not in individual tests.
-- App: `packages/app/vitest.setup.ts` provides `expo`/`__DEV__` shims and stubs a few native-only modules (`react-native-unistyles`, `react-native-svg`, `expo-linking`, `@xterm/addon-ligatures`). Stubbing here is for modules that have no meaningful Node behavior — not a license to mock app code.
+- **Voice STT (`daemon-client.e2e.test.ts`):** OpenRouter expects a JSON body with base64 audio rather than the multipart upload the OpenAI SDK sends.
+- **Codex MultiAgentV2:** OpenRouter rejects Codex collaboration-history items on parent follow-ups.
+- **Pi and OMP:** When `~/.codex/auth.json` has tokens, those tests use that login instead of OpenRouter.
 
 ## Running tests locally
 
@@ -333,6 +305,7 @@ bash scripts/fork-build.sh check --all-linux
 ```
 
 - Use an actual file or test-name selector owned by the package. Zero matches, skipped cases and interrupted runs are not evidence.
+- For a server unit file, use `npm run test:unit --workspace=@getpaseo/server -- FILE` inside the wrapper. A unit filename passed to the aggregate server `test` script does not narrow every command it chains.
 - Before broad validation, map each changed behavior to existing unit/browser scenarios. Inspect their setup and assertions, including new upstream callers of retained fork behavior, and run affected scenarios first. Distinguish a product regression from an incidental test assumption; retain meaningful upstream assertions. Record focused results and coverage limits alongside the existing selector output.
 - Changed unit or browser test files select their own project and real prerequisites. Shared helpers, configuration, lockfiles, protocol/persistence/provider and plugin API changes remain conservatively broader.
 - Use `--all-linux` deliberately for a settled candidate. A broad sweep redirects output to a file and reads it afterwards when direct output is unwieldy.
@@ -348,16 +321,30 @@ bash scripts/fork-build.sh check --all-linux
 - The app Playwright harness boots on Windows as well as POSIX. Spawn Node entrypoints through `process.execPath`, not `npx` or `node_modules/.bin` shims: Node refuses to spawn `.cmd` or `.bat` without `shell: true`, and shell mode concatenates argv without escaping and sends kill signals to `cmd.exe` instead of the real child.
 - Teardown kills the process tree, because a Windows signal reaches only the direct child and leaves forked workers holding the listening port.
 - The `asdf`-backed local Elixir relay stays POSIX-only, so the `relay-deployment` Playwright project is unavailable on Windows.
+- Do not run full workspace or full Playwright suites locally. Run the targeted file through the pinned wrapper (for example the selected check plan or `npx vitest run <path> --bail=1` in the check container) and leave broad sweeps to the deliberate `--all-linux` selection or CI.
 
 ## CI test routing
 
 This fork runs CI by manual dispatch with `affected`, `full-linux`, or `compatibility` scope. The affected scope routes checks by the behavior each suite proves, using `.github/ci-paths.yml`. A package does not inherit every test suite of its runtime consumers: app changes do not run CLI or Electron-wrapper tests, and protocol changes do not run every package that imports the protocol. Cross-package static compatibility belongs to `typecheck`; choose explicit full Linux or cross-platform coverage through the [fork CI scopes](release.md#workstation-fork). CLI end-to-end tests exercise the real daemon and also run for server and builtin plugin changes. Changes to the workflows workspace select its SDK checks.
 
-Required matrix legs are declared as statically named jobs. Their shared steps use YAML anchors, while job-level `if` conditions let GitHub report an unaffected leg as genuinely skipped without allocating a runner or losing the exact required-check name.
+App unit tests under `packages/app/(src|modules|bundler)/` route to the focused unit project; shared configuration and source helpers broaden to the app suites. The experimental GPUI/Ghostty host, Cargo and static-library checks are outside the local Linux Electron/DEB selector; the upstream `ghostty-vt.yml` workflow is manual-only. The local `workflow-contracts` command mirrors `ci.yml`'s contract list, including the enriched-markdown highlight resolver and minisign tests.
 
 The smallest meaningful contract wins over package ownership. Tiny structural invariants such as daemon launch supervision run unconditionally in the always-running routing job instead of maintaining a transitive file list; this check reads source entrypoints and builds no product. Routed integration contracts use stable domain directories. Browser changes select the required Playwright shards; desktop changes select the existing required desktop jobs, with renderer and real-Electron coverage together in the Ubuntu leg. Publication scanner, ignore and hook policy changes select the workflow and publication-policy contracts instead of every browser suite. Upstream packaging jobs remain available in the Desktop Packages, Docker and Nix workflows but stay guarded to `getpaseo/paseo` and are not part of fork validation; use the local pinned builder and package acceptance commands for fork artifacts. CLI-side Hub changes select one focused test inside the existing required server jobs. The CLI source suite runs once in the third required CLI job; only the separate local E2E runner is sharded, and that runner owns its dependency build. Other repository scripts and the shared Vitest configuration select the full applicable contract set because they affect the toolchain.
 
-## Agent authentication in tests
+## Ad-hoc daemon testing
+
+Use `createTestPaseoDaemon` and `DaemonClient` from `packages/server/src/server/test-utils/` to drive an isolated in-process daemon in tests. Never restart the main daemon on port `6767` or the dev daemon on port `6768`.
+
+- Pass `appVersion: "0.1.45"` or newer to `DaemonClient` when testing non-legacy providers; older or missing versions hide them.
+- Call `client.fetchAgents({ subscribe: {} })` when a test needs agent subscriptions; `daemon-test-context.ts` runs it automatically.
+- Pass `providerOverrides` on `createTestPaseoDaemon` to override provider configuration in isolation.
+- `createTestPaseoDaemon` is test-only. Executable daemon processes boot through `scripts/supervisor-entrypoint.ts` (which launches `daemon-worker.ts` and calls `createPaseoDaemon`).
+
+## Server integration tests on Windows
+
+CI runs the files in `test:integration:files` (`packages/server/package.json`). Ubuntu runs all of them plus `test:integration:named`; Windows runs the same list minus the `--exclude` entries in `.github/workflows/ci.yml` plus `test:integration:named:windows`.
+
+A new file runs on Windows by default. Exclude a file only when every assertion is OS-independent WebSocket, RPC, or JSON behavior. Keep it on Windows when it covers process spawning or shutdown, PTYs, Git or worktrees, paths, file watching, or shells, when it caught a Windows-only bug, or when you are unsure.
 
 Default suites use deterministic adapters and do not require production
 credentials. Run explicitly selected provider/credential-publication acceptance

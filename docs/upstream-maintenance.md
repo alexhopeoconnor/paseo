@@ -6,7 +6,47 @@ Keep upstream backports separate from fork features. Remove a patch only after i
 replacement passes the listed behavioral checks. The release process is in
 [release.md](release.md#workstation-fork).
 
-## v0.22.4 workstation reconciliation
+## v0.23.0 workstation reconciliation
+
+The source candidate starts from deployed
+`059f82cebc2474838d6361300e490eb049b097ff` and integrates the fixed stable
+`fc41231441ead66050e0158499a823b1e9ffa8d0` (`v0.23.0`). Its intended runtime
+version is `0.23.0-workstation.1`. Review endpoint changes against the prior
+stable `c0accf5796c054f3c5a7efb20db2e85ea9af049e`; upstream stable
+cherry-picks mean the merge base alone is insufficient.
+
+| Decision        | Contract and verification                                                                                                                                                                                                                                                                               |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Adopt and adapt | Native rich-text editor and paged timeline. Preserve exact clipboard text, item-only image MIME, preparing-occurrence fences, canonical prompt identities, overflow replacement and cached/live continuation reconciliation. Mounted browser tests must exercise the actual contenteditable editor.     |
+| Retain          | Durable drafts and complete prepared payloads, final target-bound admission after every asynchronous boundary, uncertain-outcome inspection and sticky acceptance. Queue Edit retains withdrawn work while preserving newer drafts and provider choices. Recovery never resends an uncertain item.      |
+| Adapt           | Native imperative provider switching with guarded writes and legacy compound fallback. A successful switch followed by an unsent or ambiguous prompt is a composite outcome, not a wholly failed operation. Preserve both the receipt and the newer draft.                                              |
+| Adapt           | Reviewed #15352 and #15388 delivery changes: persist direct preparation before awaits, keep provisional rows inspectable, mark dispatch immediately before provider effects, and use passive stored evidence. Timeout after handoff remains uncertain; receipt completion precedes queue-owner removal. |
+| Adapt           | SQLite agent/creation storage and breaking queue schema v3 import both fork and upstream v2 layouts. Preserve opaque fields, rejected-row evidence boundaries, durable receipt identities, archive-stop intent and legacy subscription journal bytes. Downgrade requires a matching whole-state backup. |
+| Adapt           | Reviewed #15431 rejects failed Claude preparation before SDK input, preserves the original cause, and allows a deliberate retry on the same session. The fork exposes explicit known-unsent rejection; startup cancellation stays distinct.                                                             |
+| Correct         | The #15387 Claude identity risk is covered by a bounded fork correction: a later non-init event cannot replace an established native session ID. A new init can establish a rotation. Fake-provider/SQLite reopen checks do not establish real-provider acceptance.                                     |
+| Correct         | The reviewed #15476 legacy workspace-parent adaptation accepts absent/null legacy parents while retaining linked children. This is a selected correction, not a claim that the open upstream proposal shipped in this tag.                                                                              |
+| Correct         | Prefer complete canonical daemon-upload image references during live reconciliation, so an unavailable local preview blob cannot mask the durable upload. Retain live, catch-up and fresh-history preview regressions; the original browser blob-loss trigger remains unknown.                          |
+| Combine         | Native workspace/pane model and scoped plugin runtime with confirmed file opening, retained clean editors, fresh dirty-close guards, operation-bound Undo, request-bound placement and passive provider-child snapshots. All seven editor capabilities remain explicit.                                 |
+| Retain          | Logical host/project grouping, cached offline presentation, real Z.ai quotas and narrow OpenCode wrapper/remote attribution rules. Failed refreshes cannot become fresh successful readings.                                                                                                            |
+| Adapt           | Codium 0.4.8 and Overview 0.13.3 admit 0.23.0 while retaining older supported ranges. Bridge 0.2.0/protocol 2 remains unchanged. Existing RPCs retain the upstream daemon.manage default; collaborator access is not implied by host-version admission.                                                 |
+| Reconcile       | Move fork browser assertions into the native consolidated specs, preserving the assertions and source mapping. Removing duplicate old files is not permission to discard their regression cases or execute worktree/provider fixtures.                                                                  |
+
+Retain reviewed dependency overrides and verify the resolved lock and installed
+layout, including i18next 26.3.4, KaTeX 0.19.0, Mermaid 11.16.1 and DOMPurify
+3.5.1. The generated Mermaid runtime also carries upstream's label-width
+wrapping correction. Root peer/type dependencies bind one compatible installed
+layout; a manifest declaration alone is not proof. The Nix dependency hash is
+not verified for this lock and remains a separate build gate.
+
+The workstation target remains Electron/Linux DEB. Experimental GPUI/Ghostty
+builds and their manual workflows are separate. Source checks use pinned
+containers and audited fake-provider fixtures. Signed commits, package checks,
+companion interoperability, copied destination state, physical devices and
+rollout require their own evidence and authority. Historical failures and old
+PC acceptance obligations remain recorded; this source reconciliation does not
+close them.
+
+## v0.22.4 workstation reconciliation (historical)
 
 The source candidate merges published workstation.6
 `72e2201cef47918c1d1def0aa4775e9b44ca3367` with stable

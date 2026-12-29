@@ -10,6 +10,7 @@ import {
   type UseAgentFormStateResult,
 } from "@/hooks/use-agent-form-state";
 import { useDraftProviderOptions } from "@/hooks/use-draft-provider-options";
+import { useKeyedState } from "@/hooks/use-keyed-state";
 import {
   buildDraftAgentControls,
   resolveDraftKey,
@@ -126,25 +127,10 @@ export interface DraftSubmissionBinding {
   releaseAccepted: (snapshot: DraftSubmissionSnapshot) => Promise<ReleaseAcceptedDraftResult>;
 }
 
-export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDraft {
-  const composerOptions = input.composer ?? null;
-  const workingDir = composerOptions?.lockedWorkingDir?.trim() || "";
-  const formState = useAgentFormState({
-    workingDir,
-    serverId: composerOptions?.initialServerId ?? null,
-    initialValues: composerOptions?.initialValues,
-    isVisible: composerOptions?.isVisible ?? false,
-    isCreateFlow: true,
-  });
-  const draftKey = useMemo(
-    () =>
-      resolveDraftKey({
-        draftKey: input.draftKey,
-        selectedServerId: formState.selectedServerId,
-      }),
-    [formState.selectedServerId, input.draftKey],
-  );
-  const draftAttachments = useDraftStore(
+type BaseAgentInputDraft = Omit<AgentInputDraft, "composerState">;
+
+function useDraftInputCore(draftKey: string): BaseAgentInputDraft {
+  const attachments = useDraftStore(
     useShallow((state) =>
       state.drafts[draftKey]?.lifecycle === "active"
         ? (state.drafts[draftKey].input.attachments ?? [])
@@ -195,11 +181,21 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
   const [hydratedDraftKey, setHydratedDraftKey] = useState<string | null>(null);
   const isHydrated = hydratedDraftKey === draftKey;
   const textReplacementRevisionRef = useRef(0);
-  const [textReplacement, setTextReplacement] = useState<TextReplacement>(() => ({
-    kind: "initial",
-    key: `${draftKey}:0`,
-    text: textSource.getSnapshot(),
-  }));
+  // The input shows another draft from the first render with its key: a composer that stays
+  // mounted never draws the text of the draft it left.
+  const initialTextReplacement = useMemo<TextReplacement>(
+    () => ({
+      kind: "initial",
+      key: `${draftKey}:0`,
+      documentKey: draftKey,
+      text: textSource.getSnapshot(),
+    }),
+    [draftKey, textSource],
+  );
+  const [textReplacement, setTextReplacement] = useKeyedState<TextReplacement>(
+    draftKey,
+    initialTextReplacement,
+  );
 
   const publishTextReplacement = useCallback(
     (kind: "hydrated" | "replace", nextText: string) => {
@@ -207,10 +203,11 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
       setTextReplacement({
         kind,
         key: `${draftKey}:${textReplacementRevisionRef.current}`,
+        documentKey: draftKey,
         text: nextText,
       });
     },
-    [draftKey],
+    [draftKey, setTextReplacement],
   );
 
   const saveDraft = useCallback(
@@ -229,6 +226,8 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     const shown = shownReplacementRequestRef.current;
     if (shown.draftKey === draftKey && shown.request === replacementRequest) return;
     shownReplacementRequestRef.current = { draftKey, request: replacementRequest };
+    // Another draft's text is already on screen, as that draft's initial text.
+    if (shown.draftKey !== draftKey) return;
     publishTextReplacement("replace", textSource.getSnapshot());
   }, [draftKey, publishTextReplacement, replacementRequest, textSource]);
 
@@ -295,13 +294,6 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
       void flushDraftPersistStorage();
     },
     [draftKey, saveDraft],
-  );
-
-  const metadata = useDraftStore((state) => state.metadataByDraftKey[draftKey] ?? NO_METADATA);
-  const setMetadata = useCallback(
-    (patch: Record<string, JsonValue>) =>
-      useDraftStore.getState().patchDraftMetadata({ draftKey, patch }),
-    [draftKey],
   );
 
   const getRevision = useCallback(
@@ -435,6 +427,63 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     };
   }, [draftKey, publishTextReplacement]);
 
+  return {
+    textSource,
+    editText,
+    replaceText,
+    restoreIfEmpty,
+    textReplacement,
+    attachments,
+    setAttachments,
+    getRevision,
+    clear,
+    startFreshDraft,
+    submissionBinding,
+    submissionSnapshot,
+    isHydrated,
+    attachmentFocusRequestId,
+  };
+}
+
+/**
+ * Draft text and attachment state for a live agent composer, without the create-agent form state
+ * and provider-option subscriptions needed by draft/new-workspace composers.
+ */
+export function useLiveAgentInputDraft(draftKey: string): AgentInputDraft {
+  const baseDraft = useDraftInputCore(draftKey);
+  return {
+    ...baseDraft,
+    composerState: null,
+  };
+}
+
+export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDraft {
+  const composerOptions = input.composer ?? null;
+  const workingDir = composerOptions?.lockedWorkingDir?.trim() || "";
+  const formState = useAgentFormState({
+    workingDir,
+    serverId: composerOptions?.initialServerId ?? null,
+    initialValues: composerOptions?.initialValues,
+    isVisible: composerOptions?.isVisible ?? false,
+    isCreateFlow: true,
+  });
+  const draftKey = useMemo(
+    () =>
+      resolveDraftKey({
+        draftKey: input.draftKey,
+        selectedServerId: formState.selectedServerId,
+      }),
+    [formState.selectedServerId, input.draftKey],
+  );
+  const baseDraft = useDraftInputCore(draftKey);
+
+  const metadata = useDraftStore((state) => state.metadataByDraftKey[draftKey] ?? NO_METADATA);
+  const setMetadata = useCallback(
+    (patch: Record<string, JsonValue>) =>
+      useDraftStore.getState().patchDraftMetadata({ draftKey, patch }),
+    [draftKey],
+  );
+
   const providerSelection = useMemo<ProviderSelectionState>(
     () => ({
       provider: formState.selectedProvider,
@@ -567,20 +616,7 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
   ]);
 
   return {
-    textSource,
-    editText,
-    replaceText,
-    restoreIfEmpty,
-    textReplacement,
-    attachments: draftAttachments,
-    setAttachments,
-    getRevision,
-    clear,
-    startFreshDraft,
-    submissionBinding,
-    submissionSnapshot,
-    isHydrated,
-    attachmentFocusRequestId,
+    ...baseDraft,
     composerState,
   };
 }

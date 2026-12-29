@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProjectHostEntry, ProjectSummary, WorkspaceSummary } from "@/utils/projects";
 import type { ProjectHostError, UseProjectsResult } from "@/hooks/use-projects";
 
-const { projectsState, push } = vi.hoisted(() => ({
+const { projectsState } = vi.hoisted(() => ({
   projectsState: {
     current: {
       projects: [],
@@ -19,7 +19,6 @@ const { projectsState, push } = vi.hoisted(() => ({
       refetch: vi.fn(),
     } as UseProjectsResult,
   },
-  push: vi.fn(),
 }));
 
 vi.mock("react-native", async (importOriginal) => {
@@ -84,10 +83,6 @@ vi.mock("react-native", async (importOriginal) => {
     },
   };
 });
-
-vi.mock("expo-router", () => ({
-  router: { push },
-}));
 
 vi.mock("@/components/ui/loading-spinner", () => ({
   LoadingSpinner: ({ size }: { size?: string | number }) =>
@@ -183,6 +178,7 @@ function hostEntry(overrides: Partial<ProjectHostEntry> = {}): ProjectHostEntry 
     isOnline: true,
     repoRoot: "/home/me/proj",
     workspaceCount: 1,
+    worktreeSupport: "supported" as const,
     workspaces: [workspaceSummary()],
     ...overrides,
   };
@@ -236,7 +232,6 @@ describe("ProjectsScreen", () => {
     document.body.appendChild(container);
     root = createRoot(container);
     setProjectsState({});
-    push.mockReset();
   });
 
   afterEach(() => {
@@ -251,9 +246,15 @@ describe("ProjectsScreen", () => {
     vi.unstubAllGlobals();
   });
 
-  function render(serverId = "host-a") {
+  function render(serverId = "host-a", onOpenProject: (projectId: string) => void = () => {}) {
     act(() => {
-      root?.render(<ProjectsScreen serverId={serverId} />);
+      root?.render(
+        <ProjectsScreen
+          serverId={serverId}
+          selectedProjectId={null}
+          onOpenProject={onOpenProject}
+        />,
+      );
     });
   }
 
@@ -277,12 +278,13 @@ describe("ProjectsScreen", () => {
     expect(container?.textContent).not.toContain("github.com");
   });
 
-  it("navigates to the project detail route when the row is pressed", () => {
+  it("opens the project of the pressed row", () => {
+    const opened: string[] = [];
     setProjectsState({
       projects: [project({ viewKey: "remote:github.com/acme/app" })],
     });
 
-    render();
+    render("host-a", (projectId) => opened.push(projectId));
 
     const row = findRow(container!, "remote:github.com/acme/app");
     const button = row.querySelector<HTMLElement>('[role="button"]');
@@ -291,8 +293,7 @@ describe("ProjectsScreen", () => {
       button!.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
     });
 
-    expect(push).toHaveBeenCalledTimes(1);
-    expect(push).toHaveBeenCalledWith("/settings/hosts/host-a/projects/project-a");
+    expect(opened).toEqual(["project-a"]);
   });
 
   it("does not render a kebab menu on the row", () => {

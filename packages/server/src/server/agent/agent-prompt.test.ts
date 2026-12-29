@@ -8,11 +8,13 @@ import { createTestLogger } from "../../test-utils/test-logger.js";
 import { AgentManager } from "./agent-manager.js";
 import {
   startAgentRun,
+  AgentTurnStartRejectedError,
+  waitForQueuedRunStart,
   AgentModeUnavailableError,
   sendPreparedPromptToAgent,
   waitForAgentRunStartWithTimeout,
 } from "./agent-prompt.js";
-import { AgentStorage } from "./agent-storage.js";
+import { TestAgentStorage as AgentStorage } from "../test-utils/agent-storage.js";
 import { ForegroundPromptStart } from "./agent-run-state.js";
 import type {
   AgentClient,
@@ -339,5 +341,18 @@ test("a provider's refusal of an unlisted session mode reaches delivery as Agent
   } finally {
     await agentManager.closeAgent(snapshot.id);
     rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("queued start preserves explicit no-write refusals and generic uncertainty", async () => {
+  const refused = new AgentTurnStartRejectedError("failed before write");
+  const unknown = new Error("lost after write");
+  for (const error of [refused, unknown]) {
+    const wait = waitForQueuedRunStart(
+      { getAgent: () => null },
+      "recipient",
+      Promise.reject(error),
+    );
+    await expect(wait).rejects.toBe(error);
   }
 });

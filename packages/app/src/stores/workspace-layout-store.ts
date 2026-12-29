@@ -31,6 +31,10 @@ import {
   EXPLORER_SIDEBAR_PANE_ID,
   findPaneById,
   findPaneContainingTab,
+  findPaneTabs,
+  findTabById,
+  findTabMatching,
+  findTabWithPane,
   focusPaneInLayout,
   focusTabInLayout,
   getFocusedBrowserId,
@@ -77,6 +81,7 @@ import { createValidatedPersistStorage } from "@/storage/validated-persist-stora
 import { panelTargetSupportsHostForWorkspaceKey } from "@/plugins/workspace-panels/locations";
 import {
   resolveInitialWorkspaceLayoutMode,
+  resolveWorkspaceLayoutMode,
   type WorkspaceLayoutMode,
 } from "@/shell-layout/layout-mode";
 import {
@@ -95,6 +100,8 @@ export {
   FOCUSED_PANE_PLACEMENT,
   findPaneById,
   findPaneContainingTab,
+  findTabById,
+  findTabMatching,
   getFocusedBrowserId,
   getTreeDepth,
   insertSplit,
@@ -142,8 +149,9 @@ export interface OpenWorkspaceTabInput {
   state?: JsonValue;
 }
 
-/** Retain the link for archived-workspace recovery after opening it on a cached workspace. */
+/** Kept until the host confirms the workspace, so archived recovery still knows what was asked for. */
 interface PendingWorkspaceOpen extends OpenWorkspaceTabInput {
+  /** Its tab already opened on the cached workspace. */
   opened?: true;
 }
 
@@ -191,6 +199,7 @@ export interface WorkspaceLayoutStore {
   layoutMode: WorkspaceLayoutMode;
   pendingOpenByWorkspace: Record<string, PendingWorkspaceOpen>;
   deferOpenTab: (input: OpenWorkspaceTabInput) => null;
+  /** Opens the queued tab at most once. Returns its id only from the call that opened it. */
   consumePendingOpen: (
     workspaceKey: string,
     input?: { workspaceConfirmed: boolean },
@@ -632,6 +641,18 @@ export function selectSheetTab(
   });
 }
 
+const NO_TABS: readonly WorkspaceTab[] = [];
+
+/** A pane's tabs, stable enough to subscribe to. Empty for a pane the layout does not hold. */
+export function selectPaneTabs(
+  state: Pick<WorkspaceLayoutStore, "layoutByWorkspace">,
+  workspaceKey: string,
+  paneId: string,
+): readonly WorkspaceTab[] {
+  const layout = state.layoutByWorkspace[workspaceKey];
+  return layout ? findPaneTabs(layout.root, paneId) : NO_TABS;
+}
+
 /** Focused pane id, falling back to the parked restoration pane while focus is suspended. */
 export function selectFocusedPaneId(
   state: Pick<WorkspaceLayoutStore, "layoutByWorkspace" | "focusRestorationByWorkspace">,
@@ -927,15 +948,15 @@ export interface CloseWorkspaceTabTarget {
 
 function applySingleTabCloseToLayout(input: {
   layout: WorkspaceLayout;
-  tabId: string;
+  match: { pane: SplitPane; tab: WorkspaceTab };
   explorerSidebarPaneId: string | null;
 }): WorkspaceLayout | null {
-  const { layout, tabId, explorerSidebarPaneId } = input;
-  const closingPane = findPaneContainingTab(layout.root, tabId);
-  const closingTab = collectAllTabs(layout.root).find((tab) => tab.tabId === tabId);
-  if (!closingPane || !closingTab) {
-    return null;
-  }
+  const {
+    layout,
+    match: { pane: closingPane, tab: closingTab },
+    explorerSidebarPaneId,
+  } = input;
+  const tabId = closingTab.tabId;
   if (closingPane.tabIds.length === 1 && closingTab.target.kind === "new_tab") {
     return closingPane.id === explorerSidebarPaneId
       ? setPaneHiddenInLayout({
@@ -1210,7 +1231,9 @@ function collectProtectedTabIds(
 function isTargetOpenAsTab(layout: WorkspaceLayout | undefined, target: WorkspaceTabTarget) {
   if (!layout) return false;
   const resourceKey = panelResourceKey(target);
-  return collectAllTabs(layout.root).some((tab) => panelResourceKey(tab.target) === resourceKey);
+  return Boolean(
+    findTabMatching(layout.root, (tab) => panelResourceKey(tab.target) === resourceKey),
+  );
 }
 
 function resolveSheetPolicy(
@@ -1919,9 +1942,11 @@ export function createWorkspaceLayoutStore(
               layout,
               state.explorerSidebarPaneIdByWorkspace[normalizedWorkspaceKey],
             );
+            const match = findTabWithPane(layout.root, normalizedTabId);
+            if (!match) return state;
             const nextLayout = applySingleTabCloseToLayout({
               layout,
-              tabId: normalizedTabId,
+              match,
               explorerSidebarPaneId,
             });
             if (!nextLayout) {
@@ -2025,17 +2050,15 @@ export function createWorkspaceLayoutStore(
             let layoutChanged = false;
             for (const spec of normalizedTargets) {
               if (closedSheetTabIds.has(spec.tabId)) continue;
-              const closingTab = collectAllTabs(workingLayout.root).find(
-                (tab) => tab.tabId === spec.tabId,
-              );
-              const updatedLayout = closingTab
-                ? applySingleTabCloseToLayout({
-                    layout: workingLayout,
-                    tabId: spec.tabId,
-                    explorerSidebarPaneId,
-                  })
-                : null;
-              if (!closingTab || !updatedLayout) continue;
+              const match = findTabWithPane(workingLayout.root, spec.tabId);
+              if (!match) continue;
+              const updatedLayout = applySingleTabCloseToLayout({
+                layout: workingLayout,
+                match,
+                explorerSidebarPaneId,
+              });
+              if (!updatedLayout) continue;
+              const closingTab = match.tab;
               workingLayout = updatedLayout;
               layoutChanged = true;
               if (closingTab.target.kind === "agent") {
@@ -2460,9 +2483,7 @@ export function createWorkspaceLayoutStore(
           if (normalizedTargetPaneId === explorerSidebarPaneId) {
             return null;
           }
-          const movingTab = collectAllTabs(currentLayout.root).find(
-            (tab) => tab.tabId === normalizedTabId,
-          );
+          const movingTab = findTabById(currentLayout.root, normalizedTabId);
           if (
             !movingTab ||
             !panelTargetSupportsHostForWorkspaceKey(
@@ -2558,9 +2579,7 @@ export function createWorkspaceLayoutStore(
 
           set((state) => {
             const layout = getWorkspaceLayout(state.layoutByWorkspace, normalizedWorkspaceKey);
-            const movingTab = collectAllTabs(layout.root).find(
-              (tab) => tab.tabId === normalizedTabId,
-            );
+            const movingTab = findTabById(layout.root, normalizedTabId);
             const explorerSidebarPaneId = resolveExplorerSidebarPaneId(
               layout,
               state.explorerSidebarPaneIdByWorkspace[normalizedWorkspaceKey],
@@ -3253,6 +3272,11 @@ export function createWorkspaceLayoutStore(
 
 export const useWorkspaceLayoutStore = createWorkspaceLayoutStore();
 
+/** Keeps workspace layout mode aligned with `ShellLayout.canDockSidebars` before React commits. */
+export function syncWorkspaceLayoutMode(canDockSidebars: boolean): void {
+  useWorkspaceLayoutStore.getState().setLayoutMode(resolveWorkspaceLayoutMode({ canDockSidebars }));
+}
+
 /**
  * The agent tabs that exist right now, including sheet tabs, across every workspace of this host,
  * independently of which workspace views are mounted. Timeline sync uses this to release a chat
@@ -3321,15 +3345,26 @@ export function useWorkspaceLayoutStoreHydrated(): boolean {
 }
 
 interface PendingWorkspaceOpenReadiness {
-  workspaceKey: string | null;
+  workspaceKey: string;
   hasHydratedWorkspaces: boolean;
   workspaceExists: boolean;
-  onOpened: (workspaceKey: string, tabId: string | null) => void;
+  onOpened: (workspaceKey: string, tabId: string) => void;
   onFileOpen?: (input: OpenWorkspaceTabInput) => void;
   fileOpenReady?: boolean;
 }
 
-export function usePendingWorkspaceOpen({
+/** The tab asked for in this workspace, until the host confirms the workspace. */
+export function usePendingWorkspaceOpenTarget(workspaceKey: string): WorkspaceTabTarget | null {
+  return useWorkspaceLayoutStore(
+    (state) => state.pendingOpenByWorkspace[workspaceKey]?.target ?? null,
+  );
+}
+
+/**
+ * Opens the queued tab as soon as the workspace, cached or live, and its persisted layout exist.
+ * That is when its tabs become clickable, so opening any later could override the user's choice.
+ */
+export function useConsumePendingWorkspaceOpen({
   workspaceKey,
   hasHydratedWorkspaces,
   workspaceExists,

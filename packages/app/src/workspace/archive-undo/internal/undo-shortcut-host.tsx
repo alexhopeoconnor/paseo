@@ -10,7 +10,7 @@ import { hasUndoableWorkspaceArchive, undoLatestWorkspaceArchive } from "./undo-
  */
 export function WorkspaceArchiveUndoShortcutHost() {
   useActionHandler(
-    "paseo/workspace.archive.undo",
+    "paseo.workspace.archive.undo",
     () => (undoLatestWorkspaceArchive() ? undefined : { handled: false }),
     { enabled: hasUndoableWorkspaceArchive },
   );
